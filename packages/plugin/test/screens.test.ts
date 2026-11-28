@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   SENSITIVE_CONSENT_TEXT,
+  SEED_REGISTRY,
   applyPatch,
   chooseVault,
+  collectWrite,
   connectHub,
   emptyOnboarding,
   enqueueMerges,
@@ -27,9 +29,14 @@ import {
   rejectTypingAction,
   rejectVerbAction,
   reviewView,
+  typingHint,
   updateOnboarding,
 } from "../src/screens.js";
 import { fakeVault } from "./fakes.js";
+import { emptyCollectState } from "../../core/src/collect.js";
+import { attachSourceMeta } from "../../core/src/source-meta.js";
+import { emptySourceStates, saveSourceStates, sourceIssueMd } from "../../core/src/sources.js";
+import { applyLocal } from "../src/sync.js";
 
 async function openTestVault() {
   const io = obsidianFileIo(fakeVault().adapter);
@@ -167,5 +174,68 @@ describe("S2 검토함 — 수락·기각만이 정본을 움직인다 (이슈 #
 
     await rejectVerbAction(io, PLUGIN_VAULT_DIR, "스친다");
     expect((await reviewView(io, PLUGIN_VAULT_DIR)).verbs).toHaveLength(0);
+  });
+});
+
+// 소스 메타 줄 (ISSUE-856) — 옵시디언 검토함 쪽 확정 경로. 콘솔(허브)과 같은 코어 함수를 탄다.
+describe("소스 메타 원문 확정 — 재적용과 카드 닫힘 (ISSUE-856)", () => {
+  it("API 소스의 「작성」 관측이 동사 제안으로 서고, 확정하면 같은 원문의 폴백 엣지가 재적용된다", async () => {
+    const { io, store, registry } = await openTestVault();
+    const state = emptyCollectState();
+    const changes = [
+      { path: "github:/i-1/로그인 오류.md", md: sourceIssueMd({ author: "alice", assignees: ["bob"], body: "재현" }, []) },
+      { path: "github:/i-2/검색 느림.md", md: sourceIssueMd({ author: "alice", body: "색인" }, []) },
+    ].map(({ path, md }) => {
+      const before = new Map(Object.entries(state.files).map(([p, f]) => [p, f.body]));
+      const change = collectWrite(state, path, md, { mtime: 1, size: md.length })!;
+      return attachSourceMeta([change], before, state)[0]!;
+    });
+    await saveSourceStates(io, PLUGIN_VAULT_DIR, { ...emptySourceStates(), sources: { github: state } });
+
+    // 미확정 — 현행 그대로(폴백 + 타이핑) + 「작성」 관측이 두 번 쌓여 제안이 선다 (AC1).
+    await applyLocal(io, PLUGIN_VAULT_DIR, store, registry, changes);
+    const view = await reviewView(io, PLUGIN_VAULT_DIR);
+    expect(view.verbs.map((v) => v.verbRaw)).toEqual(["작성"]);
+    expect(view.typings.filter((t) => t.o === "alice")).toHaveLength(2);
+
+    const grown = await confirmVerbAction(
+      io,
+      PLUGIN_VAULT_DIR,
+      "작성",
+      { id: "authored-by", label: "작성", superclass: "연관" },
+      store,
+    );
+    expect(grown.verbs.find((v) => v.id === "authored-by")?.raws).toEqual(["작성"]);
+    for (const note of ["github:/i-1/로그인 오류.md", "github:/i-2/검색 느림.md"]) {
+      const edges = projectionDataFor(store, note).edges.filter((e) => e.to === "alice");
+      expect(edges.map((e) => e.v)).toEqual(["authored-by"]); // 재적용 (AC3)
+    }
+    expect(projectionDataFor(store, "github:/i-1/로그인 오류.md").edges.find((e) => e.to === "bob")?.v).toBe(
+      "related-to", // 다른 원문은 그대로 (AC5)
+    );
+    const after = await reviewView(io, PLUGIN_VAULT_DIR);
+    expect(after.typings.filter((t) => t.o === "alice")).toEqual([]); // 카드가 닫혔다
+    expect(after.typings.filter((t) => t.o === "bob")).toHaveLength(1);
+  });
+});
+
+describe("다듬기 추천 줄 (ISSUE-857 · Henry 판정 「힌트 한 줄」)", () => {
+  const item = { s: "흡연", o: "폐암", note: "건강.md", status: "pending" as const };
+  const template = "추천 「{verb}」 · 노트의 표현 「{raw}」";
+
+  it("후보를 등록부 이름(label)으로 보이고 노트의 표현을 곁들인다", () => {
+    expect(typingHint({ ...item, suggestedVerb: "causes", verbRaw: "악화시킨다" }, SEED_REGISTRY, template)).toBe(
+      "추천 「유발한다」 · 노트의 표현 「악화시킨다」",
+    );
+  });
+
+  it("후보가 없거나 근거가 없으면 줄이 서지 않는다 — 위키링크 카드·옛 큐 파일", () => {
+    expect(typingHint(item, SEED_REGISTRY, template)).toBeNull();
+    expect(typingHint({ ...item, suggestedVerb: "causes" }, SEED_REGISTRY, template)).toBeNull();
+  });
+
+  it("⛔ 고를 수 없는 동사는 권하지 않는다 — 등록부에서 빠진 동사·폴백", () => {
+    expect(typingHint({ ...item, suggestedVerb: "worsens", verbRaw: "악화시킨다" }, SEED_REGISTRY, template)).toBeNull();
+    expect(typingHint({ ...item, suggestedVerb: "related-to", verbRaw: "악화시킨다" }, SEED_REGISTRY, template)).toBeNull();
   });
 });

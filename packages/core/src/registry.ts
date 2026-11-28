@@ -34,6 +34,14 @@ export interface Verb {
   id: string;
   superclass: Superclass;
   label: string;
+  /**
+   * 확정 원문 (ISSUE-856) — 사람이 이 동사로 확정한 동사 원문들(제안 수명주기의 verbRaw).
+   * 「한 판단의 재적용」의 열쇠다: 수집기는 소스 메타 줄의 원문이 여기 있으면 이 동사로
+   * 직발행하고, 확정 시에는 같은 원문의 폴백 엣지가 이 동사로 재적용된다. 원문을 빼면
+   * (`withdrawRaw`) 직발행이 멈추고 폴백으로 돌아간다 — 이미 선 엣지는 건드리지 않는다.
+   * 없으면 재적용 0(옛 등록부 · 씨앗 동사).
+   */
+  raws?: string[];
 }
 
 export interface Registry {
@@ -94,6 +102,7 @@ function validate(doc: unknown): Registry {
     problems.push("verbs 는 목록이어야 한다");
   } else {
     const seen = new Set<string>();
+    const rawOwner = new Map<string, string>(); // 확정 원문 → 동사 id (한 원문은 한 동사에만)
     raw.verbs.forEach((v: unknown, i: number) => {
       if (typeof v !== "object" || v === null) {
         problems.push(`verbs[${i}] 가 매핑이 아니다`);
@@ -116,8 +125,25 @@ function validate(doc: unknown): Registry {
       if (typeof label !== "string" || label.length === 0) {
         problems.push(`verbs[${i}](${id}).label 이 비어 있다`);
       }
+      // 확정 원문 (ISSUE-856) — 선택 칸. 꼴이 틀리면 임의 보정 없이 거부한다(스펙 AC23 규율).
+      const raws = (v as Record<string, unknown>).raws;
+      let rawList: string[] | undefined;
+      if (raws !== undefined) {
+        if (!Array.isArray(raws) || raws.some((r) => typeof r !== "string" || r.trim().length === 0)) {
+          problems.push(`verbs[${i}](${id}).raws 는 비지 않은 문자열 목록이어야 한다`);
+        } else if (id === FALLBACK_VERB_ID) {
+          problems.push(`폴백 동사 ${FALLBACK_VERB_ID} 에는 확정 원문을 둘 수 없다 — 폴백은 확정이 아니다`);
+        } else {
+          rawList = (raws as string[]).map((r) => r.trim());
+          for (const r of rawList) {
+            const owner = rawOwner.get(r);
+            if (owner !== undefined && owner !== id) problems.push(`확정 원문 "${r}" 이 두 동사(${owner} · ${id})에 걸려 있다`);
+            rawOwner.set(r, id);
+          }
+        }
+      }
       if (isSuperclass(superclass) && typeof label === "string" && label.length > 0) {
-        verbs.push({ id, superclass, label });
+        verbs.push(rawList === undefined ? { id, superclass, label } : { id, superclass, label, raws: rawList });
       }
     });
     const fallback = verbs.find((v) => v.id === FALLBACK_VERB_ID);
@@ -164,6 +190,11 @@ export interface Observation {
   verbRaw: string; // 관계 서술의 동사 원문
   superclassHint?: Superclass; // 추출이 실어 온 상위분류 추천
   note: string; // 관측 출처 노트 (vault 상대 경로)
+  /**
+   * 이 원문이 선 폴백 엣지의 끝점들 (ISSUE-853) — 엣지 단위 귀속: (note, s, o) 로 폴백
+   * 엣지에서 동사 원문이 복원된다. 옛 데이터·위키링크 폴백에는 없다(선택 필드).
+   */
+  pairs?: { s: string; o: string }[];
 }
 
 export interface Proposal {
@@ -242,15 +273,48 @@ export function confirmProposal(
   if (verb.label.length === 0) {
     throw new RegistryError(["동사 label 은 비어 있을 수 없다"]);
   }
+  const owner = verbForRaw(registry, target.verbRaw);
+  if (owner !== null) {
+    throw new RegistryError([`원문 "${target.verbRaw}" 은 이미 ${owner.id} 로 확정돼 있다`]);
+  }
+  // 확정 원문을 박는다 (ISSUE-856) — 이 확정이 이후 수집·재적용에서 재사용되는 「한 판단」이다.
+  const raws = [...new Set([...(verb.raws ?? []), target.verbRaw])];
   return {
     registry: {
       ...registry,
       version: registry.version + 1, // 버전 업이 재색인 경로의 트리거다
-      verbs: [...registry.verbs, { ...verb }],
+      verbs: [...registry.verbs, { ...verb, raws }],
     },
     proposals: proposals.map((p) =>
       p.verbRaw === target.verbRaw ? { ...p, status: "confirmed" as const } : p,
     ),
+  };
+}
+
+/** 확정 원문의 주인 동사 (ISSUE-856) — 없으면 null(미확정 · 철회됨 · 폴백). */
+export function verbForRaw(registry: Registry, verbRaw: string): Verb | null {
+  const raw = verbRaw.trim();
+  if (raw.length === 0) return null;
+  return registry.verbs.find((v) => v.id !== FALLBACK_VERB_ID && (v.raws ?? []).includes(raw)) ?? null;
+}
+
+/**
+ * 확정 철회 (ISSUE-856 AC4) — 그 원문을 동사에서 뗀다. 동사 자체와 이미 선 엣지는 그대로다
+ * (소급 변경 0): 이후 수집부터 직발행이 멈추고 폴백으로 돌아갈 뿐이다. 걸린 동사가 없으면
+ * 등록부 무변(버전도 그대로) — 같은 철회를 두 번 해도 무해하다.
+ */
+export function withdrawRaw(registry: Registry, verbRaw: string): Registry {
+  const raw = verbRaw.trim();
+  if (verbForRaw(registry, raw) === null) return registry;
+  return {
+    ...registry,
+    version: registry.version + 1,
+    verbs: registry.verbs.map((v) => {
+      if (!(v.raws ?? []).includes(raw)) return v;
+      const rest = (v.raws ?? []).filter((r) => r !== raw);
+      const bare: Verb = { id: v.id, superclass: v.superclass, label: v.label };
+      return rest.length === 0 ? bare : { ...bare, raws: rest };
+    }),
   };
 }
 

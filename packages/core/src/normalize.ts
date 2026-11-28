@@ -93,9 +93,67 @@ export const ENGINE_FAILURE_FUSE = 10;
 // 포함 유사(0.5)로 딸려 온 연쇄다. 꼴이 다르면 어휘가 아무리 비슷해도 후보가 아니다 —
 // 같은 꼴끼리(경로↔경로·평문↔평문)는 종전대로 판정에 선다.
 export const CODE_SHAPE_RE = /[/\\`]|^https?:\/\//i;
-const shapeOf = (s: string): "code" | "plain" => (CODE_SHAPE_RE.test(s) ? "code" : "plain");
+
+// 작품 제목 꼴 가드 (ISSUE-597 후보 1) — 『』「」《》〈〉 로 싸인 표기는 평문 개념과 같은
+// 종이 아니다. 축 실측(#602): 「깊은 집중」이 확신도 0.8+ 로 「『딥 워크』」에 흡수 —
+// 개념↔작품은 related-to 로 이어질 관계지 한 노드가 아니다. 예외 하나 — 괄호를 벗긴 꼴이
+// 같으면(『딥 워크』↔딥 워크) 같은 대상의 표기 변형이라 종전대로 판정에 선다.
+export const TITLE_SHAPE_RE = /^[『「《〈].+[』」》〉]$/;
+
+const shapeOf = (s: string): "code" | "title" | "plain" =>
+  CODE_SHAPE_RE.test(s) ? "code" : TITLE_SHAPE_RE.test(s) ? "title" : "plain";
 
 const strippedOf = (s: string): string => s.toLowerCase().replace(/\s+/g, "");
+const titleStrippedOf = (s: string): string => strippedOf(s.replace(/^[『「《〈]|[』」》〉]$/g, ""));
+
+// 교차 스크립트 다리 (ISSUE-606) — #604 첫 재현율 실측에서 「Obsidian↔옵시디언」만 빗나갔다:
+// 어휘 유사(바이그램)가 교차 스크립트에서 정확히 0 이라, 후보 상한 컷(#512)의 유사 0 동률에서
+// 가나다/알파벳 앞머리만 실리고 음차 쌍은 판정대에 서 보지도 못한다(재연으로 확정 — 후보 16
+// 전부 유사 0 동률). 한글 음절을 로마자로 전개해 영문 원어 철자와 바이그램을 겹친다 —
+// 옵시디언↔Obsidian·노션↔Notion·원노트↔OneNote 류의 음차 외래어 일반이 과녁이다.
+// 표준 로마자 표기가 아니라 **영문 철자와의 겹침**을 노린 전개다(종성도 유성형) — 정확성이
+// 아니라 유사 0 탈출이 목적이고, 순위만 돌린다: 판정은 끝까지 엔진 몫(#512 계약 무변),
+// 같은 스크립트 쌍의 순위는 이 다리를 타지 않아 종전과 같다.
+const RR_INITIAL = ["g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"];
+const RR_MEDIAL = ["a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i"];
+const RR_FINAL = ["", "g", "kk", "gs", "n", "nj", "nh", "d", "l", "lg", "lm", "lb", "ls", "lt", "lp", "lh", "m", "b", "bs", "s", "ss", "ng", "j", "ch", "k", "t", "p", "h"];
+const HANGUL_RE = /[가-힣]/;
+
+export function romanizedOf(s: string): string {
+  let out = "";
+  for (const ch of s) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0xac00 && code <= 0xd7a3) {
+      const idx = code - 0xac00;
+      out += `${RR_INITIAL[Math.floor(idx / 588)]}${RR_MEDIAL[Math.floor((idx % 588) / 28)]}${RR_FINAL[idx % 28]}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+// 꼴 호환 — 같은 꼴끼리는 종전대로, 제목↔평문은 괄호 벗긴 꼴이 같을 때만 후보다.
+function shapesCompatible(a: string, b: string): boolean {
+  const sa = shapeOf(a);
+  const sb = shapeOf(b);
+  if (sa === sb) return true;
+  if ((sa === "title" && sb === "plain") || (sa === "plain" && sb === "title")) {
+    return titleStrippedOf(a) === titleStrippedOf(b);
+  }
+  return false;
+}
+
+// 어근 포함 변형 (ISSUE-597 후보 2 — 실측 재설계) — 「제텔카스텐」⊂「제텔카스텐 방식」꼴은
+// 어느 방향으로 병합해도 본문 어휘와 어긋나는 쪽이 생긴다: 축 실측(#602)에서 방향 규칙은
+// 깨짐을 옮길 뿐이었다(골드가 두 표면을 다 쓴다). 보수 기본(AC16)의 연장 — 자동 병합 0,
+// 판정이 임계를 넘어도 S2 제안으로만: 확정은 사람 몫이다. 괄호 벗긴 꼴이 같은 표기 변형
+// (『딥 워크』↔딥 워크)은 포함이 아니라 동일이라 이 강등을 지나지 않는다.
+function isRootVariant(a: string, b: string): boolean {
+  const x = titleStrippedOf(a);
+  const y = titleStrippedOf(b);
+  return x !== y && x.length !== y.length && (x.includes(y) || y.includes(x));
+}
 
 const bigramsOf = (s: string): Set<string> => {
   const out = new Set<string>();
@@ -103,12 +161,27 @@ const bigramsOf = (s: string): Set<string> => {
   return out;
 };
 
+// 포함 0.5 + 바이그램 Dice 의 최대 — 아래 본 척도와 같은 꼴의 보조 척도 (로마자 전개용).
+function diceWithContain(a: string, b: string): number {
+  let score = a.length > 0 && b.length > 0 && (a.includes(b) || b.includes(a)) ? 0.5 : 0;
+  const ag = bigramsOf(a);
+  const bg = bigramsOf(b);
+  if (ag.size > 0 && bg.size > 0) {
+    let hit = 0;
+    for (const g of bg) if (ag.has(g)) hit++;
+    score = Math.max(score, (2 * hit) / (ag.size + bg.size));
+  }
+  return score;
+}
+
 // 문자 바이그램 Dice + 포함 관계 — 표면명 변형(띄어쓰기·어미·축약)이 높게 서는 싼 척도.
 function lexicalSimilarity(
   name: string,
   grams: ReadonlySet<string>,
   cand: { name: string; aliases: string[]; degree?: number },
 ): number {
+  const nameHangul = HANGUL_RE.test(name);
+  let romanName: string | null = null; // 지연 전개 — 다리를 타는 후보가 있을 때만
   let best = 0;
   for (const surface of [cand.name, ...cand.aliases]) {
     const s = strippedOf(surface);
@@ -120,6 +193,11 @@ function lexicalSimilarity(
       let hit = 0;
       for (const g of sg) if (grams.has(g)) hit++;
       score = Math.max(score, (2 * hit) / (grams.size + sg.size));
+    }
+    // 교차 스크립트 다리 (ISSUE-606) — 한쪽만 한글일 때만 탄다: 같은 스크립트 쌍 순위는 무변.
+    if (HANGUL_RE.test(surface) !== nameHangul) {
+      romanName ??= strippedOf(romanizedOf(name));
+      score = Math.max(score, diceWithContain(romanName, strippedOf(romanizedOf(surface))));
     }
     if (score > best) best = score;
   }
@@ -210,10 +288,9 @@ export async function normalizeEntities(
     // 2) 후보 — 분리 박제된 쌍은 후보에서 빠진다: 재병합 제안 0 (AC5). 상한(ISSUE-512)은
     //    어휘 유사 순위로 자른다 — K 이하 사전에서는 자르지 않아 종전과 같다.
     //    지시어 노드(기존 오염 그래프의 「이 티켓」류)는 누구의 병합 후보도 되지 않는다 (ISSUE-519).
-    //    꼴이 다른 노드(경로↔평문)도 후보가 아니다 (ISSUE-554 — 위 CODE_SHAPE_RE).
-    const nameShape = shapeOf(name);
+    //    꼴이 다른 노드(경로↔평문 — ISSUE-554 · 제목↔평문 — ISSUE-597, 표기 변형 예외)도 후보가 아니다.
     let candidates = [...working.values()].filter(
-      (c) => !distinct.has(pairKey(name, c.name)) && !DEICTIC_NAME_RE.test(c.name) && shapeOf(c.name) === nameShape,
+      (c) => !distinct.has(pairKey(name, c.name)) && !DEICTIC_NAME_RE.test(c.name) && shapesCompatible(name, c.name),
     );
     if (candidates.length > MAX_JUDGMENT_CANDIDATES) {
       const grams = bigramsOf(strippedOf(name));
@@ -265,7 +342,7 @@ export async function normalizeEntities(
       asNew();
       continue;
     }
-    if (judgment.confidence < threshold) {
+    if (judgment.confidence < threshold || isRootVariant(name, judgment.match)) {
       result.proposals.push({
         kind: "merge",
         name,

@@ -49,6 +49,8 @@ export interface TypingProposal {
   s: string;
   o: string;
   note: string;
+  /** 링크가 선 줄의 발췌 (ISSUE-853) — 타이핑 카드의 재료. 사용자 자리에만 산다. */
+  excerpt?: string;
 }
 
 // 수집 산출 한 건 — 그대로 증분 호출 입력 큐의 원소다(AC1).
@@ -61,6 +63,13 @@ export interface CollectedChange {
   wikilinkAdds: EdgeWrite[];
   wikilinkRetracts: EdgeRetract[];
   typingProposals: TypingProposal[];
+  /**
+   * 소스 메타 링크 (ISSUE-856) — 수집기가 스스로 합성한 메타 줄(`작성:`·`담당:`·코멘트 머리글)
+   * 에서 선 링크의 대상 → 원문. `now` 는 새 본문, `before` 는 옛 본문의 것이다. 사실만 싣는다 —
+   * 등록부로 해석(직발행·관측)하는 것은 `resolveSourceMeta` 의 몫이다. 메타 줄을 합성하는 API
+   * 소스에만 선다(사용자가 쓴 노트·파일 소스는 부재 — 일반 위키링크 자동 타이핑은 범위 밖).
+   */
+  sourceMeta?: { now: Record<string, string>; before: Record<string, string> };
 }
 
 export function emptyCollectState(): CollectState {
@@ -113,7 +122,7 @@ export function isCollectable(path: string, excluded?: string | readonly string[
   return !roots.some((r) => r !== "" && path.startsWith(`${r}/`));
 }
 
-function noteName(path: string): string {
+export function noteName(path: string): string {
   const base = path.split("/").pop() ?? path;
   return base.replace(/\.md$/, "");
 }
@@ -168,6 +177,32 @@ export function extractWikilinks(body: string): string[] {
   return [...out];
 }
 
+// 발췌 상한 — 한 줄이 이보다 길면 접는다: 카드 재료지 본문 사본이 아니다.
+export const TYPING_EXCERPT_CAP = 160;
+
+// 링크 주변 문장 발췌 (ISSUE-853) — 그 링크가 처음 선 줄을 담는다. 펜스·임베드 규칙은
+// extractWikilinks 와 같다(펜스 안은 서술이 아니고, 임베드는 참조가 아니다).
+export function wikilinkExcerpts(body: string): Map<string, string> {
+  const out = new Map<string, string>();
+  let inFence = false;
+  for (const line of body.split("\n")) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    for (const match of line.matchAll(/(!?)\[\[([^\]]+)\]\]/g)) {
+      if (match[1] === "!") continue;
+      const target = (match[2] ?? "").split("|")[0]?.split("#")[0]?.trim();
+      if (!target || out.has(target)) continue;
+      const text = line.trim();
+      out.set(target, text.length > TYPING_EXCERPT_CAP ? `${text.slice(0, TYPING_EXCERPT_CAP)}…` : text);
+    }
+  }
+  return out;
+}
+
 function wikilinkEdge(s: string, o: string, note: string): EdgeWrite {
   return {
     s,
@@ -185,6 +220,7 @@ function linkDelta(
   note: string,
   oldLinks: string[],
   newLinks: string[],
+  excerpts?: ReadonlyMap<string, string>,
 ): Pick<CollectedChange, "wikilinkAdds" | "wikilinkRetracts" | "typingProposals"> {
   const oldSet = new Set(oldLinks);
   const newSet = new Set(newLinks);
@@ -195,8 +231,13 @@ function linkDelta(
   return {
     wikilinkAdds: adds,
     wikilinkRetracts: retracts,
-    typingProposals: adds.map((e) => ({ kind: "typing", s: e.s, o: e.o, note })),
+    typingProposals: adds.map((e) => typingProposal(e.s, e.o, note, excerpts)),
   };
+}
+
+function typingProposal(s: string, o: string, note: string, excerpts?: ReadonlyMap<string, string>): TypingProposal {
+  const excerpt = excerpts?.get(o);
+  return { kind: "typing", s, o, note, ...(excerpt !== undefined ? { excerpt } : {}) };
 }
 
 /**
@@ -223,7 +264,7 @@ export function collectWrite(
     note: path,
     kind: prev ? "modified" : "created",
     diff: createPatch(path, prev?.body ?? "", body),
-    ...linkDelta(name, path, prev ? extractWikilinks(prev.body) : [], extractWikilinks(body)),
+    ...linkDelta(name, path, prev ? extractWikilinks(prev.body) : [], extractWikilinks(body), wikilinkExcerpts(body)),
   };
 }
 
@@ -272,7 +313,7 @@ export function collectRename(
     wikilinkRetracts: oldLinks.map((o) => ({ s: noteName(from), v: FALLBACK_VERB_ID, o, note: from })),
     typingProposals: adds
       .filter((e) => genuinelyNew.has(e.o))
-      .map((e) => ({ kind: "typing" as const, s: e.s, o: e.o, note: to })),
+      .map((e) => typingProposal(e.s, e.o, to, wikilinkExcerpts(body))),
   };
 }
 

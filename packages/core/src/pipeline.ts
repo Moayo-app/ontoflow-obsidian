@@ -2,6 +2,8 @@
 // (이슈 #47 · CLAUDE.md §1 「필수 파이프라인 단계」 — #270 재현율 갭 0.27 이 전부 표면명
 // 변형이었다). hub.ts(추출)와 normalize.ts(정규화 판정)를 순수 조립한다 — 두 모듈은 서로를
 // 모른다(순환 의존 0). API1·API2 의 서빙 경로는 extract* 가 아니라 이 모듈의 process* 다.
+// 정규화 뒤에 폴백 동사 승격 2차 패스(promote.ts — ISSUE-857)가 선다: 산출은 S2 타이핑
+// 제안뿐이라 엣지(add·edges)는 그 단을 지나도 한 글자도 바뀌지 않는다.
 import {
   extractIncremental,
   extractReindex,
@@ -11,7 +13,14 @@ import {
   type ReindexRequest,
   type ReindexResponse,
 } from "./hub.js";
-import { applyResolutions, normalizeEntities, resolveDeixis, type MergeProposal } from "./normalize.js";
+import {
+  applyResolutions,
+  normalizeEntities,
+  resolveDeixis,
+  type MergeProposal,
+  type NameResolution,
+} from "./normalize.js";
+import { promoteFallbacks, type PromotionCandidate } from "./promote.js";
 import type { EdgeRetract, EdgeWrite, NormalizationDictionary } from "./store.js";
 
 // 정규화가 응답에 더하는 것 — 둘 다 정본 면의 입력 재료다.
@@ -22,17 +31,25 @@ export interface NormalizedExtras {
   merges: MergeProposal[];
 }
 
+// 승격 패스가 응답에 더하는 것 (ISSUE-857) — 폴백 엣지의 닫힌 동사 후보와 근거(동사 원문).
+// S2 타이핑 제안으로만 간다: 그래프 직행 0 (#80 AC2). 이 모듈의 process* 는 언제나 싣지만,
+// 선택 칸인 이유는 **선 너머의 꼴**이라서다 — 플러그인은 배포 판이 제각각인 허브와 말하고,
+// 옛 허브 응답에는 이 칸이 없다. 소비 측은 부재를 빈 목록으로 읽는다.
+export interface PromotionExtras {
+  promotions?: PromotionCandidate[];
+}
+
 // 허브는 무상태라 별칭 사전도 요청에 실려 온다 (설계 결정 ⓐ — 출처는 언제나 정본).
 // 안 실리면 빈 사전으로 돈다 — 배치 안 변형 병합과 문맥 노드 대조는 그래도 선다.
 export interface PipelineIncrementalRequest extends IncrementalRequest {
   dictionary?: NormalizationDictionary;
 }
-export type PipelineIncrementalResponse = IncrementalResponse & NormalizedExtras;
+export type PipelineIncrementalResponse = IncrementalResponse & NormalizedExtras & PromotionExtras;
 
 export interface PipelineReindexRequest extends ReindexRequest {
   dictionary?: NormalizationDictionary;
 }
-export type PipelineReindexResponse = ReindexResponse & NormalizedExtras;
+export type PipelineReindexResponse = ReindexResponse & NormalizedExtras & PromotionExtras;
 
 // 문맥 엣지의 s·o 는 정본 노드명이다(projectionDataFor 출처) — 사전이 부분적이어도
 // 문맥에 보이는 노드는 병합 후보가 된다 (AC1 의 「문맥에 있고」).
@@ -71,13 +88,15 @@ async function normalizeOutputs(
   add: EdgeWrite[],
   retract: EdgeRetract[],
   onName?: (done: number, total: number) => void,
-): Promise<{ add: EdgeWrite[]; retract: EdgeRetract[] } & NormalizedExtras> {
+): Promise<{ add: EdgeWrite[]; retract: EdgeRetract[]; resolutions: NameResolution[] } & NormalizedExtras> {
   // 지시어 해소 (ISSUE-519) — 「이 티켓」이 이름으로 판정대에 오르기 전에 출처 노트 제목으로
   // 풀린다. 결정 연산(엔진 0)이라 이 단의 비용은 0 이고, 지시어 없는 입력은 그대로 지난다.
   const addResolved = resolveDeixis(add, (e) => e.src.note ?? "");
   const retractResolved = resolveDeixis(retract, (e) => e.note ?? "");
   const names = [...addResolved, ...retractResolved].flatMap((e) => [e.s, e.o]);
-  if (names.length === 0) return { add: addResolved, retract: retractResolved, aliases: [], merges: [] };
+  if (names.length === 0) {
+    return { add: addResolved, retract: retractResolved, aliases: [], merges: [], resolutions: [] };
+  }
   // 판정 실패는 normalize.ts 의 보수 기본(미병합 통과·기록)이 삼킨다 (#9 AC4) — 여기서
   // 추출 산출이 유실되는 경로는 없다.
   const result = await normalizeEntities(engine, { names, dictionary }, onName);
@@ -92,6 +111,7 @@ async function normalizeOutputs(
     ),
     aliases: result.aliases,
     merges: result.proposals,
+    resolutions: result.resolutions,
   };
 }
 
@@ -104,13 +124,28 @@ export async function processIncremental(
   onNote?: (done: number, total: number) => void,
   /** 이름 진행 (ISSUE-517) — 정규화 단은 분모가 다르다(노트가 아니라 고유 이름): 제 콜백이 있다. */
   onName?: (done: number, total: number) => void,
+  /**
+   * 노트 동시성 (ISSUE-855) — 추출 단과 승격 단(ISSUE-857 — 판정끼리 독립)에 전달한다.
+   * 정규화 단은 사전 순서 의존이라 비범위.
+   */
+  concurrency?: number,
 ): Promise<PipelineIncrementalResponse> {
-  const extracted = await extractIncremental(engine, request, onNote);
+  const extracted = await extractIncremental(engine, request, onNote, concurrency);
   const dictionary = withNames(
     request.dictionary ?? emptyDictionary(),
     (request.context ?? []).flatMap((e) => [e.s, e.o]),
   );
   const normalized = await normalizeOutputs(engine, dictionary, extracted.add, extracted.retract, onName);
+  // 승격 판정은 정규화가 끝난 엣지 위에 선다 — 후보의 (s, o, note) 가 정본에 박힐 그 엣지라,
+  // 수락 패치(폴백 철회 + 사람이 고른 동사)가 엇나갈 자리가 없다. 실패는 후보 0 으로 접힌다.
+  const promoted = await promoteFallbacks(
+    engine,
+    request.registry,
+    normalized.add,
+    extracted.proposals,
+    normalized.resolutions,
+    concurrency,
+  );
   return {
     add: normalized.add,
     retract: normalized.retract,
@@ -118,10 +153,35 @@ export async function processIncremental(
     held: extracted.held,
     aliases: normalized.aliases,
     merges: normalized.merges,
+    promotions: promoted.candidates,
   };
 }
 
 // ---- API2 서빙 경로 — 재색인도 같은 단을 지난다 ----
+
+// 재색인 정규화 단의 공개 꼴 (ISSUE-597) — processReindex 가 지나는 바로 그 단이다. 품질
+// 게이트의 정규화 포함 측정축이 서빙 경로를 재구현하지 않고 이 함수를 같이 쓴다. resolutions
+// 는 축 디프가 엣지 단위 전후를 짝짓는 재료 — 서빙 응답(PipelineReindexResponse)에는 싣지
+// 않아 API2 꼴 무변이다.
+export interface ReindexNormalization extends NormalizedExtras {
+  edges: EdgeWrite[];
+  resolutions: NameResolution[];
+}
+
+export async function normalizeReindexEdges(
+  engine: Engine,
+  edges: readonly EdgeWrite[],
+  dictionary?: NormalizationDictionary,
+  onName?: (done: number, total: number) => void,
+): Promise<ReindexNormalization> {
+  const normalized = await normalizeOutputs(engine, dictionary ?? emptyDictionary(), [...edges], [], onName);
+  return {
+    edges: normalized.add,
+    aliases: normalized.aliases,
+    merges: normalized.merges,
+    resolutions: normalized.resolutions,
+  };
+}
 
 export async function processReindex(
   engine: Engine,
@@ -130,21 +190,29 @@ export async function processReindex(
   onNote?: (done: number, total: number) => void,
   /** 이름 진행 (ISSUE-517) — 최초 색인의 정규화는 수십 분이다: 침묵이 멈춤으로 읽히지 않게. */
   onName?: (done: number, total: number) => void,
+  /**
+   * 노트 동시성 (ISSUE-855) — 추출 단과 승격 단(ISSUE-857)에 전달한다. 정규화 단은 사전 순서
+   * 의존이라 비범위.
+   */
+  concurrency?: number,
 ): Promise<PipelineReindexResponse> {
-  const extracted = await extractReindex(engine, request, onNote);
-  const normalized = await normalizeOutputs(
+  const extracted = await extractReindex(engine, request, onNote, concurrency);
+  const normalized = await normalizeReindexEdges(engine, extracted.edges, request.dictionary, onName);
+  const promoted = await promoteFallbacks(
     engine,
-    request.dictionary ?? emptyDictionary(),
-    extracted.edges,
-    [],
-    onName,
+    request.registry,
+    normalized.edges,
+    extracted.proposals,
+    normalized.resolutions,
+    concurrency,
   );
   return {
-    edges: normalized.add,
+    edges: normalized.edges,
     proposals: extracted.proposals,
     held: extracted.held,
     versions: extracted.versions,
     aliases: normalized.aliases,
     merges: normalized.merges,
+    promotions: promoted.candidates,
   };
 }

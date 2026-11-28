@@ -59,6 +59,7 @@ export interface PluginStrings {
   usage100: string;
   noHeld: string;
   heldProcessed: string;
+  extractionHeld: string;
   // 가져오기 소스 (#55 · ISSUE-364)
   noSources: string;
   bearMacOnly: string;
@@ -107,6 +108,11 @@ export interface PluginStrings {
   confidenceMid: string;
   confidenceLow: string;
   sourceNotePrefix: string;
+  /**
+   * 다듬기 카드의 추천 줄 (ISSUE-857 · Henry 판정 2026-11-28 「힌트 한 줄」) — 기계가 노트의
+   * 표현을 보고 댄 관계. 고르는 칸은 채우지 않는다(미리 채움 아님 — #797 cut 유지).
+   */
+  typingHint: string;
   contradictionDesc: string;
   gapDesc: string;
   retractEdgeBtn: string;
@@ -144,6 +150,8 @@ export interface PluginStrings {
   highlightContradiction: string;
   highlightGap: string;
   highlightConnection: string;
+  /** 하이라이트 맺음 한 줄 (ISSUE-615) — 귀속의 사실 서술: 산출이 있을 때만 선다 (AC2 분기 안). */
+  highlightsClose: string;
   // 설정 탭
   settingsNetworkNote: string;
   hubUrlName: string;
@@ -165,6 +173,7 @@ export interface PluginStrings {
   myWorkspacesBtn: string;
   noWorkspaces: string;
   workspaceListFailed: string;
+  vaultAllowedTag: string;
   byoUrlName: string;
   byoUrlDesc: string;
   byoModelName: string;
@@ -190,6 +199,15 @@ export interface PluginStrings {
   registerBtn: string;
   sourceRegistered: string;
   sourceRegisterFailed: string;
+  pickFolderBtn: string;
+  pickFolderFailed: string;
+  pickedNone: string;
+  pickedHeading: string;
+  pickedHeadingDesc: string;
+  registerAllBtn: string;
+  discardPickBtn: string;
+  sourcesRegistered: string;
+  bearDefaultRoot: string;
   synthesisDirName: string;
   synthesisDirDesc: string;
   synthesisDirPlaceholder: string;
@@ -205,7 +223,8 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     cmdExportJsonld: "JSON-LD 내보내기",
     cmdExportGraphml: "GraphML 내보내기",
     cmdRetryHeld: "보류된 추출 재시도",
-    cmdImportSources: "가져오기 소스 따라잡기",
+    // 커맨드 팔레트 검색성 (ISSUE-577) — 「따라잡기」는 은유라 검색에 안 걸린다: 행동 그대로.
+    cmdImportSources: "연결한 소스 지금 가져오기",
     cmdSynthesize: "소스 정리 노트 합성",
     cmdSyncNotion: "Notion 으로 동기화",
     cmdSyncPostgres: "PostgreSQL 로 동기화",
@@ -226,26 +245,27 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     workspaceProjectionFailed: "워크스페이스 동기화에 실패했습니다: {msg}",
     heldTail: "노트 {n}건이 보류로 쌓였습니다(유실 없음) — 「보류된 추출 재시도」 커맨드로 다시 보낼 수 있습니다",
     walletClosedFallback: "크레딧 지갑이 닫혀 있습니다",
-    hubUnreachableHeld: "허브에 닿지 않습니다 — {held}",
-    usage80: "크레딧 지갑의 80% 를 썼습니다 — 잔량·소진 예측은 허브 콘솔 「사용량」에서 보실 수 있습니다",
-    usage100: "크레딧 지갑이 소진됐습니다 — 이후 추출·합성은 보류로 쌓입니다(유실 없음). 팩 충전·업그레이드는 허브 콘솔에서 하실 수 있습니다",
+    hubUnreachableHeld: "서버에 닿지 않습니다 — {held}",
+    usage80: "크레딧 지갑의 80% 를 썼습니다 — 잔량·소진 예측은 OntoFlow 콘솔 「사용량」에서 보실 수 있습니다",
+    usage100: "크레딧 지갑이 소진됐습니다 — 이후 추출·합성은 보류로 쌓입니다(유실 없음). 팩 충전·업그레이드는 OntoFlow 콘솔에서 하실 수 있습니다",
     noHeld: "보류된 추출이 없습니다",
     heldProcessed: "보류 {n}건을 처리했습니다 — 엣지 +{added}",
+    extractionHeld: "추출 {n}건이 지금은 보류됐습니다(유실 없음) — 잠시 뒤 자동으로 다시 보냅니다",
     noSources: "등록된 가져오기 소스가 없습니다",
-    bearMacOnly: "Bear 가져오기({id})는 macOS 전용입니다 — 이 기기에서는 쉽니다",
+    bearMacOnly: "Bear 가져오기({id})는 macOS 전용입니다 — 이 기기에서는 건너뜁니다",
     bearMissing: "Bear 를 찾지 못했습니다({id}) — 설치·권한을 확인해 주세요: {path}",
     bearEncryptedSkipped: "Bear 암호화 노트 {n}건은 가져오지 않습니다",
     sourcesCollected: "소스 {n}곳 — 변경 {changes}건을 가져왔습니다",
     sourceReaderMissing: "리더가 없는 소스입니다: {id}",
     sourceListFailed: "연결된 소스 조회에 실패했습니다: {msg}",
-    sourceIdCollision: "소스 id 충돌 — 로컬 소스 \"{id}\" 와 이름이 같아 API 가져오기를 쉽니다",
+    sourceIdCollision: "소스 id 충돌 — 로컬 소스 \"{id}\" 와 이름이 같아 API 가져오기를 건너뜁니다",
     apiSourceCollected: "{kind} — 변경 {n}건을 가져왔습니다",
     apiSourceFailed: "{kind} 가져오기에 실패했습니다: {msg}",
     nothingToSynthesize: "합성할 소스가 없습니다",
     synthesized: "합성했습니다: {path}",
     synthesizeFailed: "합성에 실패했습니다({id}): {msg}",
     insightNotDue: "인사이트 주기가 아직 돌아오지 않았습니다 — 강제 실행 오류입니다 (버그)",
-    weeklyReportReady: "주간 리포트가 섰습니다: {path}",
+    weeklyReportReady: "주간 리포트를 만들었습니다: {path}",
     insightPendingSuffix: " · 확인 대기 +{n}",
     nothingToSay: "전할 것이 없습니다 — 새 변화·모순·공백이 없어 리포트를 생략합니다",
     insightFailed: "인사이트 생성에 실패했습니다: {msg}",
@@ -264,7 +284,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     reviewTitle: "OntoFlow 검토함",
     reviewFailed: "검토 처리에 실패했습니다: {msg}",
     mergeHeading: "병합 제안 ({n})",
-    typingHeading: "타이핑 제안 ({n})",
+    typingHeading: "다듬기 ({n})",
     insightQueueHeading: "인사이트 확인 대기 ({n})",
     verbHeading: "동사 제안 ({n})",
     confidencePrefix: "확신 {band} ({v})",
@@ -272,6 +292,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     confidenceMid: "중간",
     confidenceLow: "낮음",
     sourceNotePrefix: "출처 {note}",
+    typingHint: "추천 「{verb}」 · 노트의 표현 「{raw}」",
     contradictionDesc: "모순 — 한쪽을 철회하시거나 둘 다 유지하실 수 있습니다",
     gapDesc: "공백 — 확인하시면 다시 묻지 않습니다",
     retractEdgeBtn: "「{edge}」 철회",
@@ -282,10 +303,10 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     verbObservedDesc: "관측 {n}회 · 추천 상위분류 {superclass}",
     verbIdPlaceholder: "동사 id (예: refers-to)",
     onboardingTitle: "OntoFlow 온보딩",
-    stepHubConnect: "허브 연결 {state}",
-    stepHubConnectDesc: "설정 탭에서 허브 주소와 API 키(허브 콘솔 「계정」에서 발급)를 먼저 넣어 주세요.",
+    stepHubConnect: "서버 연결 {state}",
+    stepHubConnectDesc: "설정 탭에서 서버 주소와 API 키(OntoFlow 콘솔 「계정」에서 발급)를 먼저 넣어 주세요.",
     openSettingsBtn: "설정 열기",
-    openHubConsoleBtn: "허브 콘솔 열기",
+    openHubConsoleBtn: "OntoFlow 콘솔 열기",
     checkConnectionBtn: "연결 확인",
     connectionCheckFailed: "연결 확인에 실패했습니다: {msg}",
     stepChooseVault: "vault 선택 {state}",
@@ -304,52 +325,54 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     highlightContradiction: "모순",
     highlightGap: "공백",
     highlightConnection: "의외의 연결",
+    highlightsClose: "전부 당신의 데이터베이스에 있습니다.",
     settingsNetworkNote:
-      "기본값은 외부 전송 0 입니다 — 허브 주소·API 키를 넣고 민감정보 동의를 마칠 때까지 노트는 이 기기를 떠나지 않습니다. " +
-      "연결한 뒤에는 추출을 위해 노트 본문이 모아요 허브(보관 0 · zero-retention)로 갑니다. " +
+      "기본값은 외부 전송 0 입니다 — 서버 주소·API 키를 넣고 민감정보 동의를 마칠 때까지 노트는 이 기기를 떠나지 않습니다. " +
+      "연결한 뒤에는 추출을 위해 노트 본문이 OntoFlow 서버(저장하지 않음)로 갑니다. " +
       "BYO 엔드포인트를 설정하면 추출은 그 주소로만 가고 본문은 기기를 떠나지 않습니다. 텔레메트리·사용 분석은 없습니다.",
-    hubUrlName: "허브 주소",
-    hubKeyName: "허브 API 키",
+    hubUrlName: "서버 주소",
+    hubKeyName: "API 키",
     hubKeyDesc:
-      "허브 콘솔 「계정」에서 발급한 API 키(ofk_…) — 만료가 없어 한 번 넣으면 됩니다. 키는 이 플러그인 설정 저장소에만 살고 로그·노트 본문에 실리지 않습니다.",
+      "OntoFlow 콘솔 「계정」에서 발급한 API 키(ofk_…) — 만료가 없어 한 번 넣으면 됩니다. 키는 이 플러그인 설정 저장소에만 있고 로그·노트 본문에 실리지 않습니다.",
     graphHomeName: "그래프 홈 지정",
-    graphHomeDesc: "데이터베이스(.ontoflow)의 보관 자리 — vault 안 경로만 가능합니다(모바일은 vault 밖에 닿지 않습니다).",
+    graphHomeDesc: "데이터베이스(.ontoflow)를 두는 위치 — vault 안 경로만 가능합니다(모바일은 vault 밖에 닿지 않습니다).",
     graphHomePlaceholder: "예: 90-시스템/ontoflow",
     moveBtn: "이동",
     homeMoved: "홈 이동이 끝났습니다 — 옮긴 파일 {n}",
     homeMoveFailed: "홈 이동에 실패했습니다: {msg}",
-    dbPlaceName: "데이터베이스 자리",
+    dbPlaceName: "데이터베이스 위치",
     dbPlaceDesc:
-      "sqlite = 그래프 홈 파일(기본) · pg = 사용자 소유 PostgreSQL — 허브 금고에 postgres 자격증명 등록이 먼저입니다. 전환 시 자동 이관은 없습니다(내보내기·가져오기 경유).",
+      "sqlite = 그래프 홈 파일(기본) · pg = 사용자 소유 PostgreSQL. PostgreSQL 접속 정보는 OntoFlow 콘솔 「내 데이터베이스」에서 먼저 등록하세요. 전환 시 자동 이관은 없습니다 — 내보내기·가져오기로 옮깁니다.",
     dbSqliteOption: "SQLite (기본)",
     dbPgOption: "PostgreSQL (사용자 소유)",
-    dbPlaceChanged: "데이터베이스 자리를 바꿨습니다 — 플러그인 재시작(비활성/활성) 시 적용됩니다",
+    dbPlaceChanged: "데이터베이스 위치를 바꿨습니다 — 플러그인 재시작(비활성/활성) 시 적용됩니다",
     workspaceName: "워크스페이스",
     workspaceDesc:
-      "멤버로 일할 워크스페이스 id — 비우면 개인입니다. 서 있으면 추출·합성 크레딧이 워크스페이스 풀에서 나가고, 그래프 사본이 워크스페이스 데이터베이스의 내 자리로 동기화됩니다(워크스페이스가 보는 것은 공유로 표시한 것뿐입니다). 「내 워크스페이스」가 id 를 보여 줍니다.",
+      "멤버로 일할 워크스페이스 id — 비우면 개인입니다. 적어 두면 추출·합성 크레딧이 워크스페이스 풀에서 나갑니다. 그래프 사본은 워크스페이스 데이터베이스의 내 영역(멤버별로 분리됩니다)으로 동기화되고, 워크스페이스가 보는 것은 공유로 표시한 것뿐입니다. vault 노트 추출은 관리자가 콘솔에서 옵시디언 vault 가져오기를 허용한 워크스페이스에서만 돕니다. 허용 전에는 보류로 쌓였다가 허용 뒤 따라잡기에 다시 보내집니다. 「내 워크스페이스」가 id 와 허용 여부를 보여 줍니다.",
     myWorkspacesBtn: "내 워크스페이스",
-    noWorkspaces: "소속된 워크스페이스가 없습니다 — 초대·가입은 허브 콘솔에서 하실 수 있습니다",
+    noWorkspaces: "소속된 워크스페이스가 없습니다 — 초대·가입은 OntoFlow 콘솔에서 하실 수 있습니다",
     workspaceListFailed: "워크스페이스 조회에 실패했습니다: {msg}",
+    vaultAllowedTag: "vault 가져오기 허용",
     byoUrlName: "BYO 추출 엔드포인트",
     byoUrlDesc:
-      "OpenAI 호환 주소(예: http://localhost:11434 — Ollama·vLLM·LM Studio). 모델명과 함께 설정하면 추출이 이 엔드포인트로만 갑니다 — 노트 본문이 기기를 떠나지 않습니다. 품질 게이트 밖(비보증)이며, 비우면 모아요 서빙(기본)입니다.",
+      "OpenAI 호환 주소입니다(예: http://localhost:11434 · Ollama·vLLM·LM Studio). 모델명과 함께 설정하면 추출이 이 엔드포인트로만 가고, 노트 본문은 기기를 떠나지 않습니다. 품질 게이트 밖(비보증)이며, 비우면 모아요 서빙(기본)입니다.",
     byoModelName: "BYO 모델명",
     byoModelDesc: "엔드포인트에 떠 있는 모델 이름 — 선택은 사용자 몫입니다(품질 비보증).",
     byoKeyName: "BYO API 키 (선택)",
     byoKeyDesc:
-      "로컬 엔드포인트는 보통 비워 둡니다. 키는 이 설정 저장소에만 살고 BYO 호출 헤더로만 흐릅니다 — 허브에 실리지 않습니다.",
+      "로컬 엔드포인트는 보통 비워 둡니다. 키는 이 설정 저장소에만 있고 BYO 호출 헤더로만 흐릅니다 — OntoFlow 서버에는 실리지 않습니다.",
     externalSourcesName: "외부 소스 연결",
     externalSourcesDesc:
-      "OneNote·Notion·Google Drive·Dropbox 등을 토큰 발급 없이 연결합니다 — 허브 콘솔의 「연결」 버튼이 동의 화면으로 안내하고, 토큰은 금고로 직행합니다(이 플러그인은 토큰을 보지 않습니다).",
+      "OneNote·Notion·Google Drive·Dropbox 등을 토큰 발급 없이 연결합니다. OntoFlow 콘솔의 「연결」 버튼이 동의 화면으로 안내하고, 접속 정보는 암호화되어 서버에 보관됩니다(이 플러그인은 토큰을 보지 않습니다).",
     openConsoleBtn: "연결 관리 열기",
-    hubUrlFirst: "허브 주소를 먼저 설정해 주세요",
+    hubUrlFirst: "서버 주소를 먼저 설정해 주세요",
     sourcesHeading: "가져오기 소스",
     sourcesHeadingDesc: "vault 밖 md 폴더(일반·Logseq·클라우드 동기화 폴더) — 읽기 전용 가져오기, 데스크톱 전용입니다.",
     unregisterBtn: "해제",
     sourceUnregistered: "소스를 해제했습니다: {id} — 이후 변경은 가져오지 않습니다",
     sourceUnregisterFailed: "소스 해제에 실패했습니다: {msg}",
     registerSourceName: "소스 등록",
-    registerSourceDesc: "id 는 소문자·숫자·하이픈, 경로는 폴더 절대 경로입니다.",
+    registerSourceDesc: "「폴더 선택」으로 고르면 id 와 종류를 제안해 드립니다. 직접 적으실 수도 있습니다.",
     sourceIdPlaceholder: "id (예: logseq-main)",
     sourceKindMd: "md 폴더",
     sourceKindLogseq: "Logseq",
@@ -358,11 +381,20 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     registerBtn: "등록",
     sourceRegistered: "소스를 등록했습니다: {id}",
     sourceRegisterFailed: "소스 등록에 실패했습니다: {msg}",
-    synthesisDirName: "합성 자리 지정",
-    synthesisDirDesc: "정리 노트(기계 소유물)가 서는 폴더 — 기본 ontoflow-notes. 이동 시 기존 합성 노트도 함께 옮깁니다.",
+    pickFolderBtn: "폴더 선택",
+    pickFolderFailed: "폴더 선택에 실패했습니다: {msg}",
+    pickedNone: "고른 폴더가 없습니다",
+    pickedHeading: "고른 폴더 {n}곳",
+    pickedHeadingDesc: "id 와 종류를 확인하신 뒤 등록하세요. 등록 전에는 아무것도 가져오지 않습니다.",
+    registerAllBtn: "전부 등록",
+    discardPickBtn: "빼기",
+    sourcesRegistered: "폴더 {n}곳을 등록했습니다",
+    bearDefaultRoot: "Bear 기본 위치",
+    synthesisDirName: "합성 노트 위치 지정",
+    synthesisDirDesc: "정리 노트(OntoFlow 가 씁니다)가 모이는 폴더 — 기본 ontoflow-notes. 이동 시 기존 합성 노트도 함께 옮깁니다.",
     synthesisDirPlaceholder: "예: 90-시스템/정리",
-    synthesisDirMoved: "합성 자리를 옮겼습니다 — {dir} (노트 {n})",
-    synthesisDirMoveFailed: "합성 자리 이동에 실패했습니다: {msg}",
+    synthesisDirMoved: "합성 노트 위치를 옮겼습니다 — {dir} (노트 {n})",
+    synthesisDirMoveFailed: "합성 노트 위치 이동에 실패했습니다: {msg}",
   },
   en: {
     cmdOnboarding: "Onboarding",
@@ -371,7 +403,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     cmdExportJsonld: "Export JSON-LD",
     cmdExportGraphml: "Export GraphML",
     cmdRetryHeld: "Retry held extractions",
-    cmdImportSources: "Catch up import sources",
+    cmdImportSources: "Import connected sources now",
     cmdSynthesize: "Synthesize source digest notes",
     cmdSyncNotion: "Sync to Notion",
     cmdSyncPostgres: "Sync to PostgreSQL",
@@ -392,20 +424,21 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     workspaceProjectionFailed: "Workspace sync failed: {msg}",
     heldTail: "{n} note(s) are held (nothing lost) — run “Retry held extractions” to send them again",
     walletClosedFallback: "Your credit wallet is closed",
-    hubUnreachableHeld: "The hub is unreachable — {held}",
-    usage80: "You have used 80% of your credit wallet — see balance and forecast in the hub console under Usage",
+    hubUnreachableHeld: "The server is unreachable — {held}",
+    usage80: "You have used 80% of your credit wallet — see balance and forecast in the OntoFlow console under Usage",
     usage100:
-      "Your credit wallet is used up — further extraction and synthesis are held (nothing lost). Buy a pack or upgrade in the hub console",
+      "Your credit wallet is used up — further extraction and synthesis are held (nothing lost). Buy a pack or upgrade in the OntoFlow console",
     noHeld: "No held extractions",
     heldProcessed: "Processed {n} held note(s) — edges +{added}",
+    extractionHeld: "Extraction for {n} note(s) is held for now (nothing lost) — they will be sent again automatically shortly",
     noSources: "No import sources registered",
-    bearMacOnly: "Bear import ({id}) is macOS-only — it rests on this device",
+    bearMacOnly: "Bear import ({id}) is macOS-only — it is skipped on this device",
     bearMissing: "Could not find Bear ({id}) — check installation and permissions: {path}",
     bearEncryptedSkipped: "{n} encrypted Bear note(s) are not imported",
     sourcesCollected: "{n} source(s) — imported {changes} change(s)",
     sourceReaderMissing: "Source has no reader: {id}",
     sourceListFailed: "Could not list connected sources: {msg}",
-    sourceIdCollision: "Source id collision — a local source is also named \"{id}\", so API import rests",
+    sourceIdCollision: "Source id collision — a local source is also named \"{id}\", so API import is skipped",
     apiSourceCollected: "{kind} — imported {n} change(s)",
     apiSourceFailed: "{kind} import failed: {msg}",
     nothingToSynthesize: "Nothing to synthesize",
@@ -431,7 +464,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     reviewTitle: "OntoFlow review inbox",
     reviewFailed: "Review action failed: {msg}",
     mergeHeading: "Merge proposals ({n})",
-    typingHeading: "Typing proposals ({n})",
+    typingHeading: "Refine ({n})",
     insightQueueHeading: "Insights awaiting review ({n})",
     verbHeading: "Verb proposals ({n})",
     confidencePrefix: "confidence {band} ({v})",
@@ -439,6 +472,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     confidenceMid: "medium",
     confidenceLow: "low",
     sourceNotePrefix: "source {note}",
+    typingHint: "suggested “{verb}” · the note says “{raw}”",
     contradictionDesc: "Contradiction — retract one side, or keep both",
     gapDesc: "Gap — confirm it and it will not be asked again",
     retractEdgeBtn: "Retract “{edge}”",
@@ -449,10 +483,10 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     verbObservedDesc: "observed {n}× · suggested superclass {superclass}",
     verbIdPlaceholder: "verb id (e.g. refers-to)",
     onboardingTitle: "OntoFlow onboarding",
-    stepHubConnect: "Connect hub {state}",
-    stepHubConnectDesc: "Enter the hub address and an API key (issued in the hub console under Account) in the settings tab first.",
+    stepHubConnect: "Connect to the server {state}",
+    stepHubConnectDesc: "Enter the server address and an API key (issued in the OntoFlow console under Account) in the settings tab first.",
     openSettingsBtn: "Open settings",
-    openHubConsoleBtn: "Open hub console",
+    openHubConsoleBtn: "Open the OntoFlow console",
     checkConnectionBtn: "Check connection",
     connectionCheckFailed: "Connection check failed: {msg}",
     stepChooseVault: "Choose vault {state}",
@@ -471,14 +505,15 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     highlightContradiction: "Contradiction",
     highlightGap: "Gap",
     highlightConnection: "Unexpected connection",
+    highlightsClose: "All of it is in your database.",
     settingsNetworkNote:
-      "The default is zero outbound transfer — until you enter the hub address and API key and complete the sensitive-data consent, your notes never leave this device. " +
-      "Once connected, note bodies go to the Moayo hub (zero retention) for extraction. " +
+      "The default is zero outbound transfer. Notes stay on this device until you enter the server address and API key and complete the sensitive-data consent. " +
+      "Once connected, note bodies go to the OntoFlow server (nothing stored) for extraction. " +
       "With a BYO endpoint configured, extraction goes only to that address and bodies never leave the device. No telemetry or usage analytics.",
-    hubUrlName: "Hub address",
-    hubKeyName: "Hub API key",
+    hubUrlName: "Server address",
+    hubKeyName: "API key",
     hubKeyDesc:
-      "An API key issued in the hub console under Account (ofk_…) — it does not expire, so you enter it once. It lives only in this plugin's settings store and never appears in logs or note bodies.",
+      "An API key issued in the OntoFlow console under Account (ofk_…) — it does not expire, so you enter it once. It stays in this plugin's settings store and never appears in logs or note bodies.",
     graphHomeName: "Set graph home",
     graphHomeDesc: "Where the database (.ontoflow) lives — a path inside the vault only (mobile cannot reach outside the vault).",
     graphHomePlaceholder: "e.g. 90-system/ontoflow",
@@ -487,36 +522,37 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     homeMoveFailed: "Moving home failed: {msg}",
     dbPlaceName: "Database home",
     dbPlaceDesc:
-      "sqlite = a file in the graph home (default) · pg = your own PostgreSQL — register the postgres credential in the hub vault first. No automatic migration on switch (go through export/import).",
+      "sqlite = a file in the graph home (default) · pg = your own PostgreSQL. Register the PostgreSQL credential in the OntoFlow console under “Your database” first. There is no automatic migration on switch — move it with export and import.",
     dbSqliteOption: "SQLite (default)",
     dbPgOption: "PostgreSQL (your own)",
     dbPlaceChanged: "Database home changed — takes effect when the plugin restarts (disable/enable)",
     workspaceName: "Workspace",
     workspaceDesc:
-      "The workspace id you work in as a member — leave empty for personal. When set, extraction and synthesis credits come from the workspace pool, and a copy of your graph syncs to your seat in the workspace database (the workspace sees only what you mark as shared). “My workspaces” shows the ids.",
+      "The workspace id you work in as a member — leave empty for personal. When set, extraction and synthesis credits come from the workspace pool. A copy of your graph syncs to your own area in the workspace database, which is separate for each member. The workspace sees only what you mark as shared. Vault note extraction runs only in workspaces whose owner has allowed Obsidian vault import in the console. Before that it is held, and resent on the catch-up after allowance. “My workspaces” shows the ids and the allowance.",
     myWorkspacesBtn: "My workspaces",
-    noWorkspaces: "You are not in any workspace — invites and joining happen in the hub console",
+    noWorkspaces: "You are not in any workspace — invites and joining happen in the OntoFlow console",
     workspaceListFailed: "Could not list workspaces: {msg}",
+    vaultAllowedTag: "vault import allowed",
     byoUrlName: "BYO extraction endpoint",
     byoUrlDesc:
-      "An OpenAI-compatible address (e.g. http://localhost:11434 — Ollama, vLLM, LM Studio). With a model name set, extraction goes only to this endpoint — note bodies never leave the device. Outside the quality gate (no guarantee); leave empty for Moayo serving (default).",
+      "An OpenAI-compatible address (e.g. http://localhost:11434 · Ollama, vLLM, LM Studio). With a model name set, extraction goes only to this endpoint and note bodies never leave the device. It is outside the quality gate (no guarantee); leave it empty for Moayo serving (default).",
     byoModelName: "BYO model name",
     byoModelDesc: "The model served at the endpoint — the choice is yours (no quality guarantee).",
     byoKeyName: "BYO API key (optional)",
     byoKeyDesc:
-      "Usually empty for local endpoints. The key lives only in this settings store and flows only in BYO request headers — it never reaches the hub.",
+      "Usually empty for local endpoints. The key stays in this settings store and flows only in BYO request headers — it never reaches the OntoFlow server.",
     externalSourcesName: "Connect external sources",
     externalSourcesDesc:
-      "Connect OneNote, Notion, Google Drive, Dropbox and more without issuing tokens — the hub console's Connect button walks you through consent, and tokens go straight to the vault (this plugin never sees them).",
+      "Connect OneNote, Notion, Google Drive, Dropbox and more without issuing tokens. The OntoFlow console's Connect button walks you through consent. Tokens are stored encrypted on the server, and this plugin never sees them.",
     openConsoleBtn: "Open connection manager",
-    hubUrlFirst: "Set the hub address first",
+    hubUrlFirst: "Set the server address first",
     sourcesHeading: "Import sources",
     sourcesHeadingDesc: "md folders outside the vault (plain, Logseq, cloud-sync folders) — read-only import, desktop only.",
     unregisterBtn: "Remove",
     sourceUnregistered: "Source removed: {id} — further changes are not imported",
     sourceUnregisterFailed: "Removing the source failed: {msg}",
     registerSourceName: "Register a source",
-    registerSourceDesc: "The id is lowercase letters, digits and hyphens; the path is an absolute folder path.",
+    registerSourceDesc: "Choose a folder and we suggest an id and a kind. You can also type them in yourself.",
     sourceIdPlaceholder: "id (e.g. logseq-main)",
     sourceKindMd: "md folder",
     sourceKindLogseq: "Logseq",
@@ -525,6 +561,15 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     registerBtn: "Register",
     sourceRegistered: "Source registered: {id}",
     sourceRegisterFailed: "Registering the source failed: {msg}",
+    pickFolderBtn: "Choose folder",
+    pickFolderFailed: "Choosing a folder failed: {msg}",
+    pickedNone: "No folder was chosen",
+    pickedHeading: "{n} chosen folder(s)",
+    pickedHeadingDesc: "Check the id and the kind, then register. Nothing is imported before you register.",
+    registerAllBtn: "Register all",
+    discardPickBtn: "Drop",
+    sourcesRegistered: "Registered {n} folder(s)",
+    bearDefaultRoot: "Bear default location",
     synthesisDirName: "Set synthesis home",
     synthesisDirDesc: "The folder where digest notes (machine-owned) live — default ontoflow-notes. Moving relocates existing digest notes too.",
     synthesisDirPlaceholder: "e.g. 90-system/digests",

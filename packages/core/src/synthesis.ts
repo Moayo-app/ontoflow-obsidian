@@ -99,6 +99,14 @@ export const SYNTHESIS_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
 };
 
+/**
+ * 합성 프롬프트 버전 (#616) — 작성 규칙의 정본은 `docs/guides/synthesis-note-style.md` 다:
+ * 프롬프트·가이드 개정은 한 커밋으로 가고, 버전을 올리면 합성 축 record 재실측이 따른다
+ * (추출 PROMPT_VERSION 과 같은 기구). 소급은 재색인이 아니라 **다음 합성의 자연 덮어쓰기**다 —
+ * 소스별 고정 경로(AC4)라 버전 업 뒤 첫 동기화가 구판을 덮는다.
+ */
+export const SYNTHESIS_PROMPT_VERSION = "s1";
+
 export function buildSynthesisCall(input: SynthesisInput): EngineCall {
   const lines = input.edges.map(
     (e) => `- ${e.s} —${e.v}→ ${e.o} (신뢰도 ${e.confidence}${e.fallback ? " · 폴백" : ""})`,
@@ -127,7 +135,11 @@ export function decideSynthesis(engineText: string, input: SynthesisInput): Synt
   try {
     parsed = JSON.parse(engineText);
   } catch (e) {
-    throw new SynthesisError([`엔진 출력이 JSON 이 아닙니다: ${(e as Error).message}`]);
+    // ⚠️ `(e as Error).message` 를 싣지 않는다 (보안 리뷰 P2 ②) — V8 의 JSON.parse 거절 문안은
+    //    **입력 조각을 인용한다**(`Unexpected token 'ㅇ', "오늘 회의에서 김"... is not valid JSON`).
+    //    그 입력은 사용자 그래프에서 합성된 본문이라, 이 문자열이 당김 장부(server.ts pullRuns)와
+    //    힙에 남아 「메모리뿐·내용 0」 계약을 깼다. 이름만으로 충분하다.
+    throw new SynthesisError([`엔진 출력이 JSON 이 아닙니다 (${(e as Error).name})`]);
   }
   const doc = parsed as { title?: unknown; summary?: unknown; sections?: unknown };
   const problems: string[] = [];
@@ -182,6 +194,28 @@ export function emptySynthesisState(): SynthesisState {
   return { schema: SYNTHESIS_SCHEMA_VERSION, dir: SYNTHESIS_DIR, notes: {} };
 }
 
+/**
+ * vault 상대 경로의 공통 검사 (보안 리뷰 P7 ③) — designateSynthesisDir 과 **같은 규칙**이다:
+ * 절대경로·선행 `.`·`..` 마디를 거부한다. 적재 경로와 지정 경로가 한 규칙을 쓰는 것이 요점이다.
+ */
+function assertVaultRelativeDir(value: string, what: string): void {
+  // ⚠️ **IO 층과 같은 정규화를 먼저** 한다 (보안 리뷰 P9 ③). 옛 구현은 `/` 로만 쪼개 마디를 봤는데,
+  //    어댑터(`plugin/src/obsidian-io.ts` `vaultPath`)가 역슬래시를 `/` 로 바꾸는 것은 이 검사
+  //    **뒤**다 — 그래서 `x\..\..\evil` 이 관문을 지나 vault 밖에 섰다(플랫폼 무관). 짝인
+  //    designateSynthesisDir 은 `includes("..")` 라 그 꼴을 잡는데, 새 관문이 더 느슨했다.
+  // ⇒ 접은 뒤에 보고, 마디 검사도 짝과 같은 `includes("..")` 수준으로 올린다.
+  const trimmed = value.trim().replace(/\\/g, "/");
+  if (
+    trimmed === "" ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith(".") ||
+    trimmed.includes("..") ||
+    /^[A-Za-z]:/.test(trimmed)
+  ) {
+    throw new SynthesisError([`${what} 가 vault 밖을 가리킵니다: ${JSON.stringify(value)}`]);
+  }
+}
+
 export async function loadSynthesisState(io: FileIo, vaultDir: string): Promise<SynthesisState> {
   const home = await resolveHome(io, vaultDir);
   const text = await io.readText(`${home.dir}/${SYNTHESIS_STATE_FILE}`);
@@ -201,6 +235,20 @@ export async function loadSynthesisState(io: FileIo, vaultDir: string): Promise<
     state.notes === null
   ) {
     throw new SynthesisError([`${SYNTHESIS_STATE_FILE} 스키마가 맞지 않습니다 (기대 ${SYNTHESIS_SCHEMA_VERSION})`]);
+  }
+  // ⚠️ 이 파일은 **vault 안의 신뢰 못 할 입력**이다 (보안 리뷰 P7 ③) — 공유 vault·템플릿·Git
+  //    클론·동기화 폴더로 남이 심을 수 있다. 그런데 검사가 위의 꼴 검사뿐이어서, `dir` 에
+  //    `../../../..` 를 심으면 writeSynthesisNote 가 vault **밖**에 폴더를 만들고 파일을 썼다
+  //    (`notes[].path` 를 쓰면 파일명까지 고른다). 같은 모듈의 designateSynthesisDir 은 사용자가
+  //    타이핑하는 경로에 바로 이 검사를 세워 두는데, 적재 경로는 그 문을 지나지 않았다.
+  // ⇒ 적재도 같은 검사를 지난다 — 심긴 상태 파일은 쓰기 전에 선다.
+  assertVaultRelativeDir(state.dir, `${SYNTHESIS_STATE_FILE} 의 dir`);
+  for (const [sourceId, entry] of Object.entries(state.notes)) {
+    const path = (entry as { path?: unknown } | undefined)?.path;
+    if (typeof path !== "string" || path.trim() === "") {
+      throw new SynthesisError([`${SYNTHESIS_STATE_FILE} 의 notes.${sourceId}.path 가 비어 있습니다`]);
+    }
+    assertVaultRelativeDir(path, `${SYNTHESIS_STATE_FILE} 의 notes.${sourceId}.path`);
   }
   return state;
 }

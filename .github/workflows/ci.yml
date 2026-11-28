@@ -1,0 +1,54 @@
+# 미러 CI — 푸시·PR 마다 선다 (보안 리뷰 P8b ③).
+#
+# ⛔ 전에는 미러에 **릴리스 워크플로 하나뿐**이었다(태그 트리거). 그 뜻은: 미러의
+#    `pnpm-lock.yaml` 이 **아무 게이트도 지나지 않는 빌드 입력**이었다는 것이다 — 모노리포에
+#    실물이 없어 여기 리뷰를 지나지 않고, 미러에는 검사가 없어 거기서도 지나지 않는다.
+#    그런데 그 잠금으로 설치한 의존이 사용자 기기의 `main.js` 를 만든다.
+# ⇒ 문 둘로 막는다: ① 동기화가 버전 드리프트를 거부한다
+#    (`scripts/sync-obsidian-mirror.mjs` — 모노리포가 푼 버전과 다르면 비0)
+#    ② **이 워크플로**가 미러의 모든 푸시·PR 에서 잠금 그대로 설치하고 빌드까지 돌린다.
+#    ①은 우리 손이 미는 길을, ②는 미러에 직접 닿는 길을 덮는다.
+#
+# ⚠️ `uses:` 는 전부 커밋 SHA 다 — 갱신은 SHA 와 꼬리 주석의 버전을 **함께** 바꾼다.
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: 타입 검사 + 테스트 + 빌드
+    runs-on: ubuntu-latest # 공개 리포에 셀프호스티드를 붙이지 않는다 (release.yml 과 같은 선)
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # 잠금 **그대로** 설치한다 — 잠금이 깨졌거나 package.json 과 어긋나면 여기서 선다.
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm --filter @ontoflow/plugin typecheck
+      - run: pnpm --filter @ontoflow/plugin test
+      - run: pnpm --filter @ontoflow/plugin build
+
+      # 산출물 검사 — 릴리스와 같은 선이다. 의존이 바뀌어 번들이 망가지면 태그 전에 안다.
+      - name: 산출물 검사
+        run: |
+          set -euo pipefail
+          cd packages/plugin/dist
+          test -f main.js
+          test -f manifest.json
+          grep -q "AGFzbQ" main.js || { echo "번들에 sql.js wasm 이 없다 — 설치 즉시 고장이다" >&2; exit 1; }
+          ! grep -q "sql-wasm.wasm" main.js || { echo "번들이 외부 wasm 파일을 참조한다" >&2; exit 1; }
+
+      - run: pnpm --filter @ontoflow/plugin smoke

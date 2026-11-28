@@ -44,6 +44,13 @@ export interface IngestSource {
 
 const ID_SHAPE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
+/**
+ * 소스 노트 경로 판별 — `<id>:/…` 접두(ID_SHAPE + `:`)면 소스, 아니면 vault 노트다. 옵시디언
+ * 경로에 `:` 가 금지라 겹침 0 (IngestSource.id 주석과 같은 사실). 워크스페이스 vault 소스
+ * 허용 판정(org.ts — ISSUE-495)이 과금 경로의 노트 id 에 이 판별을 쓴다.
+ */
+export const isSourceNotePath = (note: string): boolean => /^[a-z0-9][a-z0-9-]{0,63}:/.test(note);
+
 // ---- 소스 등록·해제 (AC4) — 연결 사실만이 수집의 근거다: 목록에 없으면 수집 자체가 없다 ----
 
 export function registerSource(list: readonly IngestSource[], source: IngestSource): IngestSource[] {
@@ -59,6 +66,57 @@ export function registerSource(list: readonly IngestSource[], source: IngestSour
 export function unregisterSource(list: readonly IngestSource[], id: string): IngestSource[] {
   if (!list.some((s) => s.id === id)) throw new IngestError([`등록되지 않은 소스다: "${id}"`]);
   return list.filter((s) => s.id !== id);
+}
+
+// ---- 폴더 선택의 제안 둘 (ISSUE-673) — 사람이 치던 것을 기계가 먼저 적어 준다 ----
+//
+// ⭐ 이 둘이 **코어에 있는 이유**: id 의 꼴을 정하는 `ID_SHAPE` 와 종류의 목록인 `SOURCE_KINDS`
+//    가 여기 살기 때문이다. 제안을 플러그인에 두면 꼴의 정본과 제안이 갈려, 제안이 거부당하는
+//    id 를 만드는 날이 온다(여기 두면 같은 파일 안에서 어긋날 수가 없다).
+// ⛔ 둘 다 **제안이고 확정이 아니다** — 호출부는 사람이 고칠 수 있는 자리에 내놓는다.
+
+/** 길의 마지막 칸 — 구분자는 `/`·`\` 둘 다 받는다(윈도 경로가 그대로 들어온다). */
+function folderBaseName(path: string): string {
+  const parts = path.split(/[/\\]+/).filter((p) => p !== "");
+  return parts[parts.length - 1] ?? "";
+}
+
+/**
+ * 폴더 경로 → 소스 id 제안. `ID_SHAPE` 를 **반드시** 만족하는 값만 돌려준다 — 제안이 곧바로
+ * `registerSource` 에 들어가도 거부되지 않는 것이 이 함수의 계약이다.
+ *
+ * 한글·일본어처럼 ASCII 밖 이름은 남는 글자가 없어 `folder` 로 떨어진다(음차하지 않는다 —
+ * 음차는 사람마다 답이 달라 제안이 못 된다). 이미 쓰인 id 면 `-2`·`-3` 으로 비켜 간다.
+ */
+export function sourceIdFromFolder(path: string, taken: readonly string[] = []): string {
+  // ⚠️ **자르기가 꼴 검사보다 먼저**다 — 뒤집으면 64 자를 넘는 폴더가 꼴을 어겼다고 판정돼
+  //    이름을 통째로 잃고 `folder` 로 떨어진다(테스트가 잡은 실결함).
+  const slug = folderBaseName(path)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/, ""); // 자른 자리에 남은 꼬리표
+  const base = ID_SHAPE.test(slug) ? slug : "folder";
+  if (!taken.includes(base)) return base;
+  for (let n = 2; n < 1000; n++) {
+    const suffix = `-${String(n)}`;
+    // 꼬리를 붙이느라 64 를 넘기지 않게 **앞을 자른다** — 자른 뒤 끝에 남은 `-` 는 걷는다.
+    const head = base.slice(0, 64 - suffix.length).replace(/-+$/, "");
+    const next = `${head === "" ? "folder" : head}${suffix}`;
+    if (!taken.includes(next)) return next;
+  }
+  throw new IngestError([`같은 이름의 소스가 너무 많다: "${base}"`]);
+}
+
+/**
+ * 폴더의 바로 아래 디렉터리 이름들 → 종류 제안. Logseq 는 `journals/` 와 `pages/` 를 **둘 다**
+ * 두는 것이 그 그래프의 꼴이라, 둘이 함께 있을 때만 그렇게 읽는다(하나만 있는 폴더는 그냥
+ * 노트 폴더인 쪽이 훨씬 흔하다). `bear` 는 폴더가 아니라 로컬 DB 라 제안에 오르지 않는다.
+ */
+export function guessSourceKind(childDirs: readonly string[]): SourceKind {
+  const names = new Set(childDirs.map((d) => folderBaseName(d).toLowerCase()));
+  return names.has("journals") && names.has("pages") ? "logseq" : "md";
 }
 
 // 설정 저장소(플러그인 data.json)에서 읽은 값의 복원 — 꼴이 어긋난 항목은 버린다 (임의 보정 0

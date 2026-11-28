@@ -178,8 +178,62 @@ export function adfToMd(adf: string | null): string {
   if (typeof doc !== "object" || doc === null || (doc as AdfNode).type !== "doc") {
     throw new AtlassianError(["본문 루트가 ADF doc 이 아니다 — 공급자 응답 꼴이 어긋난다"]);
   }
-  const content = (doc as AdfNode).content;
-  return (Array.isArray(content) ? content : []).flatMap((c) => blockMd(c, 0)).join("\n\n");
+  const raw = (doc as AdfNode).content;
+  const content = Array.isArray(raw) ? raw : [];
+  // 기계 마커 문단 (#617) — 첫 문단의 마커 자구를 frontmatter 마커로 접는다: 재수집이
+  // collect.isMachineAuthored 로 스스로 걸러진다 (OneNote 의 meta → frontmatter 접기와 같은
+  // 기전 — AC3 꼴). 이 자구를 첫 문단에 직접 쓴 사용자 페이지는 기계 소유물로 읽혀
+  // 가져오기에서 빠진다 — 마커 소유 의미론 그대로다.
+  const first = content[0] as AdfNode | undefined;
+  const machine = first?.type === "paragraph" && inlineText(first.content).trim() === CONFLUENCE_MARKER_TEXT;
+  const md = (machine ? content.slice(1) : content).flatMap((c) => blockMd(c, 0)).join("\n\n");
+  return machine ? `---\nwritten-by: ontoflow\n---\n${md}` : md;
+}
+
+// ---- Confluence 합성 출고 (#617) — 쓰기 방향: md → ADF. 수집(읽기 전용 결의 무변)과
+// 자격증명 분리이고, 메아리 차단은 마커 문단이다 (ADF 에는 숨은 메타 채널이 없다) ----
+
+export const CONFLUENCE_MARKER_TEXT = "written-by: ontoflow";
+
+/**
+ * 합성 노트(#59) md → Confluence ADF 문서 — 결정적 역변환: 마커 문단이 먼저 서고, 꼴은
+ * decideSynthesis 산출(제목·요약·섹션 머리글·불릿)의 블록 집합만 안다. 위키링크는 자구
+ * 그대로다 — 노드 이름은 원문 그대로가 작성 규칙 1(`docs/guides/synthesis-note-style.md`)이다.
+ */
+export function synthesisPageAdf(md: string): string {
+  const text = (t: string): { type: "text"; text: string }[] => [{ type: "text", text: t }];
+  const blocks: Record<string, unknown>[] = [{ type: "paragraph", content: text(CONFLUENCE_MARKER_TEXT) }];
+  let bullets: string[] = [];
+  const flushBullets = (): void => {
+    if (bullets.length === 0) return;
+    blocks.push({
+      type: "bulletList",
+      content: bullets.map((b) => ({ type: "listItem", content: [{ type: "paragraph", content: text(b) }] })),
+    });
+    bullets = [];
+  };
+  for (const raw of md.split("\n")) {
+    const line = raw.trim();
+    if (line === "") {
+      flushBullets();
+      continue;
+    }
+    if (line.startsWith("- ")) {
+      bullets.push(line.slice(2).trim());
+      continue;
+    }
+    flushBullets();
+    const h = /^(#{1,6}) (.*)$/.exec(line);
+    if (h !== null) blocks.push({ type: "heading", attrs: { level: h[1]?.length ?? 1 }, content: text(h[2] ?? "") });
+    else blocks.push({ type: "paragraph", content: text(line) });
+  }
+  flushBullets();
+  return JSON.stringify({ type: "doc", version: 1, content: blocks });
+}
+
+export interface AtlassianSynthesisClient {
+  /** 공간 키 아래 페이지 생성 — ADF 본문 그대로 싣는다. 공간 해석(키→id)·전송은 어댑터 몫이다. */
+  createPage(spaceKey: string, title: string, adf: string): Promise<{ id: string }>;
 }
 
 // ---- 내용 스탬프 (FNV-1a 32bit) — #312 위키와 같은 결: 결정적·무변 재수집 0 ----

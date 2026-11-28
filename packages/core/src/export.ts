@@ -2,6 +2,10 @@
 // AC25·AC26, #269 기대선 「데이터는 항상 로컬·무료로 나간다」).
 // JSON-LD 는 자체 어휘 + `@context` 표준 매핑의 평문 트리플(OWL 미채택 — #271 결의 11),
 // 엣지 메타(superclass·confidence·fallback·by)는 GraphML 속성이 싣는다.
+// 🔁 열린 후보 — Cypher 스크립트 (ISSUE-743 판정 ③, 2026-11-23 「검토 후보 등록」).
+// 콘솔 내보내기(#618)가 서는 때 함께 판정한다: 같은 그래프를 Relate(Neo4j 임베디드)·Aura 로
+// 그대로 여는 길이고, 우리가 그 엔진을 돌리지 않으므로 상시 돌봄 외부 표면 +0 이다(텍스트 생성).
+// ⚠️ 후보 기록이지 집합 변경이 아니다 — 판정 ① 로 v1 집합은 무변이고 형식은 지금 둘이다.
 import type { Registry } from "./registry.js";
 import { StoreError, type GraphStore } from "./store.js";
 

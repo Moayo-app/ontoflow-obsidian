@@ -68,12 +68,20 @@ export {
   IngestError,
   SOURCE_KINDS,
   collectRegisteredSources,
+  guessSourceKind,
+  loadSourceStates,
   parseIngestSources,
   registerSource,
   removeSourceState,
+  sourceIdFromFolder,
   unregisterSource,
 } from "../../core/src/sources.js";
 export type { IngestSource, SourceKind, SourceReader } from "../../core/src/sources.js";
+
+// 읽는 형식의 판정과 변환 (ISSUE-672) — 판정은 코어 한 자리, 변환은 클라이언트 몫이다.
+export { isSourceReadable, isSourceText, sourceFormatOf, stripSourceExt } from "../../core/src/formats.js";
+export { docTextOf } from "../../core/src/doc-text.js";
+export type { DocTextReason, DocTextResult, PdfLoader } from "../../core/src/doc-text.js";
 
 export {
   RESURFACE_NOTE_ID,
@@ -161,8 +169,16 @@ export {
   parseRegistry,
   rejectProposal,
   serializeRegistry,
+  verbForRaw,
+  withdrawRaw,
 } from "../../core/src/registry.js";
 export type { Observation, Proposal, Registry, Superclass, Verb } from "../../core/src/registry.js";
+export {
+  observationTargets,
+  reapplyPatch,
+  resolveSourceMeta,
+  sourceMetaTargets,
+} from "../../core/src/source-meta.js";
 
 export { collectProjectionEdits, parseProjection, projectionDataFor, projectNote } from "../../core/src/project.js";
 export type { ProjectionData } from "../../core/src/project.js";
@@ -191,3 +207,4 @@ export type { Engine } from "../../core/src/hub.js";
 export { SENSITIVE_CONSENT_TEXT, SENSITIVE_CONSENT_TEXT_EN } from "../../core/src/billing.js";
 
 export type { MergeProposal } from "../../core/src/normalize.js";
+export type { PromotionCandidate } from "../../core/src/promote.js";

@@ -5,7 +5,7 @@
 // 포맷이라 BYOAI 정본 직결(어느 도구로든 직접 연다)이 그대로 성립한다. 디스크 원자성은
 // 임시 파일 + rename 으로 진다.
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
-import { SEED_REGISTRY, serializeRegistry, verbEnum, type Registry } from "./registry.js";
+import { FALLBACK_VERB_ID, SEED_REGISTRY, serializeRegistry, verbEnum, type Registry } from "./registry.js";
 
 export const ONTOFLOW_DIR = ".ontoflow";
 export const DB_FILE = "graph.sqlite";
@@ -153,17 +153,31 @@ CREATE TABLE IF NOT EXISTS shares(
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-function ulid(now = Date.now()): string {
+function ulidTime(now: number): string {
   let time = "";
   let t = now;
   for (let i = 0; i < 10; i++) {
     time = CROCKFORD[t % 32] + time;
     t = Math.floor(t / 32);
   }
+  return time;
+}
+
+function ulid(now = Date.now()): string {
   const rand = crypto.getRandomValues(new Uint8Array(16));
   let out = "";
   for (let i = 0; i < 16; i++) out += CROCKFORD[(rand[i] as number) % 32];
-  return time + out;
+  return ulidTime(now) + out;
+}
+
+/**
+ * 어느 시각의 **바닥 id** (#675 ③) — 그 시각 이후에 생긴 행을 `id > floor` 로 가르는 경계다.
+ * ulid 의 앞 10글자가 밀리초를 Crockford 로 적은 것이라, 뒤 16글자를 가장 작은 글자로 채우면
+ * 그 시각의 어떤 실제 id 보다도 작거나 같다. ⭐ 이것이 「지난 7일」을 **상태 없이** 셀 수 있게
+ * 한다 — 마지막으로 본 id 를 어딘가에 적어 두지 않아도 기간을 말할 수 있다.
+ */
+export function idFloorAt(ms: number): string {
+  return ulidTime(ms) + CROCKFORD[0]!.repeat(16);
 }
 
 let sqlJs: Promise<SqlJsStatic> | null = null;
@@ -404,6 +418,28 @@ export async function applyPatch(
   return result;
 }
 
+/**
+ * 기계 폴백 엣지 하나 읽기 (ISSUE-856 재적용) — (s, 폴백, o, 출처 노트) 의 `by:auto` 엣지가
+ * 있으면 그 신뢰도·출처 꼴을 돌려준다. 사람이 만진 엣지(`by:user`)는 재적용 대상이 아니라
+ * null 이다 — 사용자 편집 항상 승(moayo-hq#271 결의 10). 읽기뿐이다.
+ */
+export function autoFallbackEdge(
+  store: GraphStore,
+  s: string,
+  o: string,
+  note: string | null,
+): { confidence: number; origin: EdgeWrite["src"]["origin"] } | null {
+  const sid = resolveNodeId(store.db, s.trim());
+  const oid = resolveNodeId(store.db, o.trim());
+  if (sid === null || oid === null) return null;
+  const row = one(
+    store.db,
+    "SELECT confidence, origin FROM edges WHERE s = ? AND v = ? AND o = ? AND src_note IS ? AND by = 'auto'",
+    [sid, FALLBACK_VERB_ID, oid, note],
+  );
+  return row ? { confidence: Number(row.confidence), origin: row.origin as EdgeWrite["src"]["origin"] } : null;
+}
+
 // 노트 삭제 — 그 노트 출처의 by:auto 는 철회, by:user 는 출처 소실 표시로 보존한다 (이슈 AC3).
 export async function retractNote(store: GraphStore, notePath: string): Promise<void> {
   const db = store.db;
@@ -417,6 +453,40 @@ export async function retractNote(store: GraphStore, notePath: string): Promise<
     throw e;
   }
   await persist(store);
+}
+
+/**
+ * 전체 재색인의 앞절반 (ISSUE-670) — **추출이 낳은 자동 엣지만** 걷는다.
+ *
+ * ⭐ 이 함수가 있어야 재색인이 「빈 정본에서만」을 벗어난다. 옛 재색인 길은 `rebuild`(빈
+ *    작업본)뿐이라 기존 그래프에 돌리면 **사용자의 판단이 함께 사라졌다** — 별칭 병합 확정,
+ *    분리 박제, 공유 비트, 투영 상태, 손으로 고친 엣지가 전부 추출 산출과 한 덩이였기 때문이다.
+ *    여기서는 그 셋을 가른다: 지우는 것은 `origin='extract' AND by='auto'` 뿐이고,
+ *    **사용자 확정(by='user')·위키링크·수동 엣지는 남는다**(`retractNote` 와 같은 규율).
+ *    노드·별칭·분리·공유·투영 테이블은 **손대지 않는다** — 재추출이 같은 노드를 다시 가리키고,
+ *    가리켜지지 않게 된 노드는 고아로 남을 뿐 판단을 지우지 않는다.
+ *
+ * 돌려주는 수는 걷은 엣지 수다(호출자의 보고용).
+ */
+export async function retractExtracted(store: GraphStore): Promise<number> {
+  const db = store.db;
+  let retracted = 0;
+  db.exec("BEGIN");
+  try {
+    const stmt = db.prepare("SELECT COUNT(*) AS n FROM edges WHERE origin = 'extract' AND by = 'auto'");
+    try {
+      if (stmt.step()) retracted = Number((stmt.getAsObject() as { n: number }).n ?? 0);
+    } finally {
+      stmt.free();
+    }
+    db.run("DELETE FROM edges WHERE origin = 'extract' AND by = 'auto'");
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+  await persist(store);
+  return retracted;
 }
 
 // 파일 노드 — vault 파일 1:1 (설계 결정 ⓑ). 같은 이름의 개념 노드는 파일 노드로 승격된다.

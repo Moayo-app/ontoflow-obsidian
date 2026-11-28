@@ -5,6 +5,7 @@
 import type { CollectState, VaultFileStat } from "./collect.js";
 import { sourceEntryPath, sourceKnownStats, type SourceReader } from "./sources.js";
 import { DROPBOX_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
+import { isSourceReadable, isSourceText, stripSourceExt } from "./formats.js"; // 형식 판정은 한 자리다 (ISSUE-672)
 
 export class DropboxError extends Error {
   constructor(readonly problems: string[]) {
@@ -60,19 +61,33 @@ export interface DropboxIngestClient {
   listFolderContinue(cursor: string): Promise<{ entryCount: number; cursor: string }>;
   /** md·txt 본문 직수. */
   downloadText(fileId: string): Promise<string>;
+  /**
+   * 변환 가능한 문서(docx·pptx·hwpx·텍스트 레이어 PDF) → 텍스트 (ISSUE-672 ⓑ · Drive 와 같은 꼴).
+   * 바이트를 받아 변환하는 것은 어댑터 몫이고(상한·저장하지 않음 스코프), 코어는 결과만 본다.
+   * `null` = 읽지 못했다(상한 초과·글자 0·깨짐) → 건너뛴 수. 없으면 그 형식은 건너뛴다.
+   */
+  downloadDocument?(file: { id: string; name: string }): Promise<string | null>;
 }
 
 // ---- 꼴 판별 — md·txt 만 들어온다 (AC1·AC3). Paper 문서는 별도 API 라 비범위다 ----
 
-const TEXT_EXT = /\.(md|markdown|txt)$/i;
-
 export function isDropboxDocument(entry: DropboxEntry): boolean {
-  return entry.tag === "file" && TEXT_EXT.test(entry.name);
+  return entry.tag === "file" && isSourceText(entry.name);
+}
+
+/**
+ * 꼴 판별 (ISSUE-672 ⓑ) — Dropbox 는 **확장자**가 길이다(목록 응답에 MIME 이 없다).
+ * `document` = 받아서 변환해 들이는 형식 · `skip` = 이미지·바이너리·표(#679).
+ */
+export function dropboxEntryKind(entry: DropboxEntry): "text" | "document" | "skip" {
+  if (entry.tag !== "file") return "skip";
+  if (isSourceText(entry.name)) return "text";
+  return isSourceReadable(entry.name) ? "document" : "skip";
 }
 
 /** 노트 경로의 꼴 — API 소스 공통: `<파일id>/<이름(확장자 제거)>.md`. */
 export function dropboxFilePath(file: { id: string; name: string }): string {
-  return sourceEntryPath({ id: file.id, title: file.name.replace(TEXT_EXT, "") });
+  return sourceEntryPath({ id: file.id, title: stripSourceExt(file.name) });
 }
 
 // ---- 커서 증분 (AC4) ----
@@ -120,7 +135,9 @@ export async function pullDropboxChanges(
   let skippedBinaries = 0;
   for (const entry of listed.entries) {
     if (entry.tag !== "file") continue; // folder 는 재귀 목록이 이미 폈고, deleted 는 부재가 가린다
-    if (!isDropboxDocument(entry)) {
+    const kind = dropboxEntryKind(entry);
+    // 변환 경로가 없는 클라이언트(구판·플러그인 직결)에서는 문서도 건너뛴다 — 닫힌 기본.
+    if (kind === "skip" || (kind === "document" && client.downloadDocument === undefined)) {
       skippedBinaries += 1;
       continue;
     }
@@ -130,12 +147,24 @@ export async function pullDropboxChanges(
     const mtime = Date.parse(entry.serverModified ?? "");
     if (Number.isNaN(mtime)) throw new DropboxError([`파일 수정 시각이 날짜가 아니다: ${entry.id}`]);
     const changed = known.files[entry.id] !== mtime;
-    files.push({
-      id: entry.id,
-      title: entry.name.replace(TEXT_EXT, ""),
-      mtime,
-      md: changed ? await client.downloadText(entry.id) : null,
-    });
+    let md: string | null = null;
+    if (changed) {
+      if (kind === "document") {
+        const text = await (client.downloadDocument as NonNullable<DropboxIngestClient["downloadDocument"]>)({
+          id: entry.id,
+          name: entry.name,
+        });
+        // 글자를 못 얻으면 목록에서 빼고 건너뛴 수에 더한다 — 빈 노트를 만들지 않는다.
+        if (text === null) {
+          skippedBinaries += 1;
+          continue;
+        }
+        md = text;
+      } else {
+        md = await client.downloadText(entry.id);
+      }
+    }
+    files.push({ id: entry.id, title: stripSourceExt(entry.name), mtime, md });
   }
   return { cursor: listed.cursor, unchanged: false, files, skippedBinaries };
 }

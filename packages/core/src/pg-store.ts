@@ -150,6 +150,13 @@ export function dumpCanonical(store: GraphStore, registry: Registry, rev: number
 // 검색)가 작업본 INSERT 의 CHECK 에서 맨 500 으로 죽었다. 수리는 「두 문이 같은 잣대」 —
 // flush 는 쓰기 전에, restore 는 작업본을 세우기 전에 같은 검사로 행을 짚어 422 를 낸다.
 
+/**
+ * 수신함 캡처 본문의 상한 (보안 리뷰 P6 ③). 1MB — 긴 회의록·웹 클립 한 장을 넉넉히 덮고,
+ * 제공 자리(모아요 공유 Postgres)를 한 호출로 채울 수는 없는 자리다. 전송단 상한(32MB)은
+ * 「더 크게는 못 보낸다」만 말하므로 여기가 캡처의 문이다.
+ */
+const INBOX_MD_CHARS_CAP = 1_000_000;
+
 const NODE_KINDS = new Set(["file", "concept"]);
 const EDGE_BY = new Set(["auto", "user"]);
 const EDGE_ORIGINS = new Set(["extract", "wikilink", "manual"]);
@@ -303,6 +310,70 @@ function ddl(schema: string): PgStatement[] {
       // 제외 AC5), 평결난 행은 지우기만 하면 재생성이 구조적으로 없다.
       sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_proposals(
         name TEXT NOT NULL, node TEXT NOT NULL, confidence REAL NOT NULL, at TEXT NOT NULL, PRIMARY KEY(name, node))`,
+    },
+    {
+      // 표 칼럼의 엣지 후보 보류함 (#679 ②) — 「담당」 칼럼의 값들이 이미 노드라면 가리킴일
+      // 수 있다. **자동 승격 0**(#540) 이라 수락 전까지 엣지는 서지 않고, 카드는 **칼럼 하나에
+      // 한 장**이다(행 단위면 1,000장이 된다). 덤프·flush 전량 교체의 밖이다 (TABLES 비포함).
+      // `declined` 는 기각의 기록이다 — 같은 표를 다시 들여도 그 칼럼은 다시 묻지 않는다
+      // (검토 큐의 규율 「기각은 기록이다」 · review.ts AC6 와 같은 결). 기각하면 쌍 꾸러미는
+      // 비운다: 묻지 않을 것의 본문을 들고 있을 이유가 없다.
+      sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_table_edges(
+        col TEXT PRIMARY KEY, pairs TEXT NOT NULL, rows INTEGER NOT NULL,
+        at TEXT NOT NULL, declined INTEGER NOT NULL DEFAULT 0)`,
+    },
+    {
+      // 타이핑 제안 보류함 ([#675](https://github.com/Moayo-app/OntoFlow/issues/675) ①) —
+      // 「이 위키링크는 어떤 관계인가」. 플러그인은 vault 의 review-queue.json 에 이것을 쌓지만,
+      // 옵시디언을 쓰지 않는 사용자에게는 쌓일 자리가 없어 허브 당김이 **세기만 하고 버렸다**.
+      // 보류함이 사용자 자리에 서면 콘솔이 그 판정을 받을 수 있다. 덤프·flush 전량 교체의
+      // 밖이다 (TABLES 비포함 — 병합 보류함과 같은 결).
+      // `resolved` 는 **확정한 지식**의 꼴이다 — 수락이든 기각이든 다시 묻지 않는다(재추출로
+      // 되살아나지 않는다 · review.ts AC6 와 같은 규율). `verb` 는 수락 때 사람이 고른 동사다
+      // (기각이면 NULL): 무엇을 물었고 무엇으로 답했는지가 한 행에 남는다.
+      sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_typing_proposals(
+        s TEXT NOT NULL, o TEXT NOT NULL, note TEXT NOT NULL, at TEXT NOT NULL,
+        resolved INTEGER NOT NULL DEFAULT 0, verb TEXT, excerpt TEXT, PRIMARY KEY(s, o, note))`,
+    },
+    {
+      // 발췌 칸의 소급 (ISSUE-853) — 위 CREATE IF NOT EXISTS 는 이미 선 테이블에 칸을 더하지
+      // 못한다. ADD COLUMN IF NOT EXISTS 라 멱등이고, 옛 행은 NULL(발췌 없음)로 남는다.
+      sql: `ALTER TABLE ${s}.canonical_typing_proposals ADD COLUMN IF NOT EXISTS excerpt TEXT`,
+    },
+    {
+      // 승격 후보 칸 (ISSUE-857) — 폴백 엣지에 기계가 댄 닫힌 동사(`suggested_verb`)와 그 근거인
+      // 동사 원문(`verb_raw`). `verb`(사람이 고른 동사)와 다른 칸이다: 무엇을 권했고 무엇으로
+      // 답했는지가 한 행에 갈라 남는다. 옛 행·위키링크 행은 NULL 이다. 발췌 칸과 같은 소급 꼴.
+      sql: `ALTER TABLE ${s}.canonical_typing_proposals ADD COLUMN IF NOT EXISTS suggested_verb TEXT`,
+    },
+    {
+      sql: `ALTER TABLE ${s}.canonical_typing_proposals ADD COLUMN IF NOT EXISTS verb_raw TEXT`,
+    },
+    {
+      // 재부상 평결 박제 (#799) — 콘솔 모순 평결(한쪽 철회·둘 다 유지)의 지문이 남아 같은
+      // 발견이 다시 서지 않는다(재노출 0 — review.ts 큐의 규율을 사용자 자리로 옮긴 꼴).
+      // 철회는 정본 엣지를 걷지만, 재추출이 같은 엣지를 되살려도 이 지문이 화면 재노출을
+      // 막는다. 덤프·flush 전량 교체의 밖이다 (TABLES 비포함 — 보류함들과 같은 결).
+      sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_inference_verdicts(
+        fingerprint TEXT PRIMARY KEY, verdict TEXT NOT NULL, at TEXT NOT NULL)`,
+    },
+    {
+      // 동사 제안 보류함 (#675 ① — 같은 결) — 등록부 밖 관계 원문의 **관측**이 쌓이는 자리다.
+      // 수명주기는 registry.ts 의 그것 그대로다: 같은 원문이 PROPOSAL_THRESHOLD 회 이상
+      // 관측돼야 사람 앞에 선다(`seen`). 한 번 본 것으로 사람을 부르지 않는다.
+      // `notes` 는 「어디서 봤나」 몇 개(JSON 배열 · 상한) — 카드가 근거를 보일 재료다.
+      sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_verb_proposals(
+        verb_raw TEXT PRIMARY KEY, superclass TEXT NOT NULL, notes TEXT NOT NULL,
+        seen INTEGER NOT NULL, at TEXT NOT NULL, resolved INTEGER NOT NULL DEFAULT 0)`,
+    },
+    {
+      // 동사 관측의 끝점 귀속 (ISSUE-856 — #853 이 미뤄 둔 허브 몫) — 원문이 선 폴백 엣지의
+      // (노트, s, o). 확정 순간의 재적용 대상이다. 위 보류함의 `notes`(상한 JSON)와 달리 행이라
+      // 당김을 건너 쌓여도 덮이지 않는다(ON CONFLICT DO NOTHING). 평결이 나면 그 원문 행을 걷는다.
+      // 덤프·flush 전량 교체의 밖이다 (TABLES 비포함 — 보류함들과 같은 결).
+      sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_verb_proposal_pairs(
+        verb_raw TEXT NOT NULL, note TEXT NOT NULL, s TEXT NOT NULL, o TEXT NOT NULL,
+        PRIMARY KEY(verb_raw, note, s, o))`,
     },
   ];
 }
@@ -486,6 +557,16 @@ export async function pushInbox(
   if (title.length === 0 || note.md.trim().length === 0) {
     throw new PgStoreError(422, ["캡처의 제목·본문이 비어 있다"]);
   }
+  // 본문 상한 (보안 리뷰 P6 ③) — 「캡처(수신함)는 행이 작아 [저장 용량] 문 밖이다」(server.ts
+  // assertSeatStorageOpen 주석)가 전제하는 「행이 작다」를 **코드로** 만든다. 전에는 제목만
+  // 200자로 잘리고 md 는 전송단 상한(32MB)까지 그대로 들어가, 제공 자리를 쓰는 계정의 에이전트가
+  // 플랜 쿼터(1/10/30GB)와 무관하게 모아요 공유 Postgres 를 채울 수 있었다 — 그리고 노트에 심긴
+  // 지시를 읽은 에이전트가 같은 호출을 반복하는 길이기도 하다.
+  if (note.md.length > INBOX_MD_CHARS_CAP) {
+    throw new PgStoreError(413, [
+      `캡처 본문이 ${String(INBOX_MD_CHARS_CAP)}자를 넘는다 — 나눠서 보내라 (현재 ${String(note.md.length)}자)`,
+    ]);
+  }
   const id = crypto.randomUUID();
   await session.transact([
     ...ddl(schema), // 멱등 — 첫 캡처가 적재(탄생)보다 먼저 올 수 있다
@@ -625,6 +706,34 @@ export async function saveMergeProposalsPg(
 }
 
 /** 영향도 상위 카드 재료 — 차수는 mapOf(#546)와 같은 한 패스 집계다. totals 는 「외 n건」 줄. */
+/**
+ * 개요 수치 (ISSUE-837) — SQL 직행 COUNT: 덤프 적재 0 이라 첫 화면이 열릴 때마다 불러도
+ * 비용이 COUNT 다섯이다. 다듬기 대기의 분모는 검토함 네 창구(병합·표 칼럼·타이핑·동사)의
+ * **그 WHERE 그대로**다 — 화면과 수가 갈리면 수치가 거짓말이 된다.
+ */
+export async function countCanonicalStatsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  verbThreshold: number,
+): Promise<{ nodes: number; edges: number; pending: number }> {
+  assertCanonicalSchema(schema);
+  const s = schema;
+  const one = async (sql: string, params: unknown[] = []): Promise<number> => {
+    const rows = await session.query(sql, params);
+    return Number((rows[0] as { c?: unknown } | undefined)?.c ?? 0);
+  };
+  const nodes = await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_nodes`);
+  const edges = await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_edges`);
+  const pending =
+    (await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_proposals`)) +
+    (await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_table_edges WHERE declined = 0`)) +
+    (await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_typing_proposals WHERE resolved = 0`)) +
+    (await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_verb_proposals WHERE resolved = 0 AND seen >= $1`, [
+      verbThreshold,
+    ]));
+  return { nodes, edges, pending };
+}
+
 export async function listMergeProposalsPg(
   session: PgCanonicalSession,
   schema: string,
@@ -740,4 +849,510 @@ export async function mergeNodesPg(
     { sql: `UPDATE ${s}.canonical_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rev'`, params: [] },
   ]);
   return { merged: true };
+}
+
+// ---- 표 칼럼의 엣지 후보 보류함 (#679 ②) — 검토함의 둘째 꼴 ----
+//
+// 병합 제안(canonical_proposals)과 같은 규율이다: 보류함은 **묻기 위한 자리**이고, 평결의
+// 영속은 다른 데 있다 — 수락은 엣지(정본), 기각은 이 표의 `declined` 비트다. 자동 승격 0 이라
+// 수락 전에는 그래프가 한 줄도 달라지지 않는다 (#540 판정 그대로).
+
+export interface TableEdgeProposalRow {
+  col: string;
+  pairs: { s: string; o: string }[];
+  rows: number;
+  at: string;
+}
+
+/**
+ * 표를 들일 때마다 upsert — 같은 칼럼은 최신 쌍으로 덮는다(행 증식 0).
+ * ⚠️ **기각한 칼럼은 다시 세우지 않는다** — `declined = 0` 인 행만 덮는 조건이 그 집행이다.
+ */
+export async function saveTableEdgeProposalsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  candidates: readonly { column: string; pairs: readonly { s: string; o: string }[]; rows: number }[],
+  now: string,
+): Promise<void> {
+  assertCanonicalSchema(schema);
+  if (candidates.length === 0) return;
+  await session.transact(
+    candidates.map((c) => ({
+      sql: `INSERT INTO ${schema}.canonical_table_edges(col, pairs, rows, at, declined) VALUES ($1,$2,$3,$4,0)
+        ON CONFLICT (col) DO UPDATE SET pairs = excluded.pairs, rows = excluded.rows, at = excluded.at
+        WHERE ${schema}.canonical_table_edges.declined = 0`,
+      params: [c.column, JSON.stringify(c.pairs), c.rows, now],
+    })),
+  );
+}
+
+/** 대기 중인 칼럼 카드 — 가리킴이 많은 칼럼이 앞이다. 기각분은 서지 않는다. */
+export async function listTableEdgeProposalsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  limit = 20,
+): Promise<TableEdgeProposalRow[]> {
+  assertCanonicalSchema(schema);
+  const rows = await session.query(
+    `SELECT col, pairs, rows, at FROM ${schema}.canonical_table_edges WHERE declined = 0 ORDER BY rows DESC, col LIMIT $1`,
+    [limit],
+  );
+  return rows.map((r) => {
+    const row = r as { col: string; pairs: string; rows: unknown; at: string };
+    let pairs: { s: string; o: string }[] = [];
+    try {
+      const parsed: unknown = JSON.parse(row.pairs);
+      if (Array.isArray(parsed)) pairs = parsed as { s: string; o: string }[];
+    } catch {
+      pairs = []; // 손편집으로 깨진 꾸러미 — 카드는 서되 수락이 0건으로 끝난다(열람은 막지 않는다)
+    }
+    return { col: row.col, pairs, rows: Number(row.rows), at: row.at };
+  });
+}
+
+/** 한 칼럼의 후보 꾸러미 — 수락 집행 직전에 읽는다. 없거나 기각분이면 null. */
+export async function getTableEdgeProposalPg(
+  session: PgCanonicalSession,
+  schema: string,
+  col: string,
+): Promise<TableEdgeProposalRow | null> {
+  assertCanonicalSchema(schema);
+  const rows = await session.query(
+    `SELECT col, pairs, rows, at FROM ${schema}.canonical_table_edges WHERE col = $1 AND declined = 0`,
+    [col],
+  );
+  if (rows.length === 0) return null;
+  const row = rows[0] as { col: string; pairs: string; rows: unknown; at: string };
+  let pairs: { s: string; o: string }[] = [];
+  try {
+    const parsed: unknown = JSON.parse(row.pairs);
+    if (Array.isArray(parsed)) pairs = parsed as { s: string; o: string }[];
+  } catch {
+    pairs = [];
+  }
+  return { col: row.col, pairs, rows: Number(row.rows), at: row.at };
+}
+
+/** 수락 뒤 — 행을 치운다(엣지가 정본에 섰으니 물을 것이 없다). */
+export async function clearTableEdgeProposalPg(
+  session: PgCanonicalSession,
+  schema: string,
+  col: string,
+): Promise<void> {
+  assertCanonicalSchema(schema);
+  await session.transact([{ sql: `DELETE FROM ${schema}.canonical_table_edges WHERE col = $1`, params: [col] }]);
+}
+
+/** 기각 — **기록**이다: 행은 남고 꾸러미만 비워, 같은 칼럼을 다시 묻지 않는다. */
+export async function declineTableEdgeProposalPg(
+  session: PgCanonicalSession,
+  schema: string,
+  col: string,
+  now: string,
+): Promise<void> {
+  assertCanonicalSchema(schema);
+  await session.transact([
+    {
+      sql: `INSERT INTO ${schema}.canonical_table_edges(col, pairs, rows, at, declined) VALUES ($1,'[]',0,$2,1)
+        ON CONFLICT (col) DO UPDATE SET pairs = '[]', rows = 0, at = excluded.at, declined = 1`,
+      params: [col, now],
+    },
+  ]);
+}
+
+// ---- 타이핑·동사 제안 보류함 ([#675](https://github.com/Moayo-app/OntoFlow/issues/675) ①) ----
+//
+// 코어 루프의 절반이 「판단까지 기록한다」인데, 옵시디언 없는 사용자에게는 그 절반이 닫혀
+// 있었다 — 허브 당김이 낸 타이핑·동사 제안을 **세기만 하고 버렸기** 때문이다(콘솔 문자열이
+// 「옵시디언 검토함 전용이라 접었습니다」라고 말하고 있었다). 플러그인이 vault 파일
+// (`review-queue.json`)에 쌓는 것과 같은 것을 사용자 자리의 표에 쌓는다 — 같은 의미론,
+// 다른 자리. 병합 보류함(canonical_proposals)·표 칼럼 보류함과 한 상자에 선다.
+//
+// ⭐ **확정한 지식** 규율 — 수락이든 기각이든 `resolved` 가 서고, 그 뒤로는 같은 것을 다시
+//    묻지 않는다(재추출로 되살아나지 않는다). 기각이 기록인 것은 review.ts AC6 그대로다.
+
+/** 동사 관측이 들고 다니는 출처 노트 수 상한 — 카드의 근거 줄이지 장부가 아니다. */
+export const VERB_PROPOSAL_NOTES_CAP = 5;
+
+export interface TypingProposalRow {
+  s: string;
+  o: string;
+  note: string;
+  at: string;
+  /** 링크가 선 줄의 발췌 (ISSUE-853) — 옛 행은 null. */
+  excerpt: string | null;
+  /** 기계가 댄 닫힌 동사 후보 (ISSUE-857) — 위키링크·옛 행은 null. 확정은 사람이다. */
+  suggestedVerb: string | null;
+  /** 후보의 근거 — 동사 원문 (ISSUE-857). */
+  verbRaw: string | null;
+}
+
+export interface VerbProposalRow {
+  verbRaw: string;
+  superclass: string;
+  notes: string[];
+  seen: number;
+  at: string;
+}
+
+/**
+ * 당김이 끝날 때마다 적재 — **이미 있는 행은 건드리지 않는다**(평결난 것을 되살리지 않고,
+ * 대기 중인 것의 시각도 흔들지 않는다). 같은 위키링크를 다시 봐도 질문은 한 번이다.
+ * 하나의 예외 (ISSUE-857) — 대기 중이고 후보가 빈 행에 승격 후보가 오면 후보·근거 칸만 채운다
+ * (위키링크 카드와 승격 후보가 한 엣지에 겹친 자리 · review.ts enqueueTypings 와 같은 규율).
+ */
+export async function saveTypingProposalsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  proposals: readonly { s: string; o: string; note: string; excerpt?: string; suggestedVerb?: string; verbRaw?: string }[],
+  now: string,
+): Promise<void> {
+  assertCanonicalSchema(schema);
+  if (proposals.length === 0) return;
+  await session.transact(
+    proposals.flatMap((p) => [
+      {
+        sql: `INSERT INTO ${schema}.canonical_typing_proposals(s, o, note, at, excerpt, suggested_verb, verb_raw)
+          VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (s, o, note) DO NOTHING`,
+        params: [p.s, p.o, p.note, now, p.excerpt ?? null, p.suggestedVerb ?? null, p.verbRaw ?? null],
+      },
+      ...(p.suggestedVerb === undefined
+        ? []
+        : [
+            {
+              sql: `UPDATE ${schema}.canonical_typing_proposals SET suggested_verb = $1, verb_raw = $2
+                WHERE s = $3 AND o = $4 AND note = $5 AND resolved = 0 AND suggested_verb IS NULL`,
+              params: [p.suggestedVerb, p.verbRaw ?? null, p.s, p.o, p.note],
+            },
+          ]),
+    ]),
+  );
+}
+
+/** 대기 중인 타이핑 카드 — 오래 기다린 것이 앞이다. 평결난 행은 서지 않는다. */
+export async function listTypingProposalsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  limit = 20,
+): Promise<{ typings: TypingProposalRow[]; total: number }> {
+  assertCanonicalSchema(schema);
+  const totalRows = await session.query(
+    `SELECT COUNT(*) AS c FROM ${schema}.canonical_typing_proposals WHERE resolved = 0`,
+    [],
+  );
+  const total = Number((totalRows[0] as { c?: unknown } | undefined)?.c ?? 0);
+  // 노트 단위 묶음·영향도 정렬 (#801 — #797 판정) — 카드는 노트별로 붙어 서고, 조망을 가장
+  // 크게 바꾸는 노트(두 끝 노드의 차수 합)가 앞이다(병합 카드 weight 와 같은 셈). 동률은
+  // note·at·s·o 로 결정론이다.
+  const rows = await session.query(
+    `WITH deg AS (
+       SELECT id, COUNT(*) AS c
+       FROM (SELECT s AS id FROM ${schema}.canonical_edges UNION ALL SELECT o AS id FROM ${schema}.canonical_edges WHERE o <> s) AS de
+       GROUP BY id),
+     pending AS (
+       SELECT s, o, note, at, excerpt, suggested_verb, verb_raw FROM ${schema}.canonical_typing_proposals WHERE resolved = 0),
+     notew AS (
+       SELECT p.note AS note, SUM(COALESCE(dn.c, 0) + COALESCE(dm.c, 0)) AS w
+       FROM pending p
+       LEFT JOIN ${schema}.canonical_nodes n ON n.name = p.s
+       LEFT JOIN deg dn ON dn.id = n.id
+       LEFT JOIN ${schema}.canonical_nodes m ON m.name = p.o
+       LEFT JOIN deg dm ON dm.id = m.id
+       GROUP BY p.note)
+     SELECT p.s, p.o, p.note, p.at, p.excerpt, p.suggested_verb, p.verb_raw
+     FROM pending p JOIN notew ON notew.note = p.note
+     ORDER BY notew.w DESC, p.note, p.at, p.s, p.o LIMIT $1`,
+    [limit],
+  );
+  return {
+    total,
+    typings: rows.map((r) => {
+      const row = r as {
+        s: string;
+        o: string;
+        note: string;
+        at: string;
+        excerpt: string | null;
+        suggested_verb?: string | null;
+        verb_raw?: string | null;
+      };
+      return {
+        s: row.s,
+        o: row.o,
+        note: row.note,
+        at: row.at,
+        excerpt: row.excerpt ?? null,
+        suggestedVerb: row.suggested_verb ?? null,
+        verbRaw: row.verb_raw ?? null,
+      };
+    }),
+  };
+}
+
+/**
+ * 평결 — 수락이면 사람이 고른 동사가, 기각이면 NULL 이 남는다. 둘 다 `resolved` 다:
+ * 무엇을 물었고 무엇으로 답했는지가 한 행에 남고, 다시 묻지 않는다.
+ * 대기 중인 행이 없으면 false — 호출자가 「낡은 카드」로 치운다(그래프는 무변).
+ */
+export async function resolveTypingProposalPg(
+  session: PgCanonicalSession,
+  schema: string,
+  key: { s: string; o: string; note: string },
+  verb: string | null,
+): Promise<boolean> {
+  assertCanonicalSchema(schema);
+  const rows = await session.query(
+    `SELECT s FROM ${schema}.canonical_typing_proposals WHERE s = $1 AND o = $2 AND note = $3 AND resolved = 0`,
+    [key.s, key.o, key.note],
+  );
+  if (rows.length === 0) return false;
+  await session.transact([
+    {
+      sql: `UPDATE ${schema}.canonical_typing_proposals SET resolved = 1, verb = $1
+        WHERE s = $2 AND o = $3 AND note = $4`,
+      params: [verb, key.s, key.o, key.note],
+    },
+  ]);
+  return true;
+}
+
+/**
+ * 동사 **관측**을 쌓는다 — registry.observe 와 같은 규율: 한 번 본 것으로 사람을 부르지
+ * 않고, 같은 원문이 쌓여야 제안이 된다. 평결난 원문(resolved)은 다시 쌓지 않는다.
+ * 출처 노트는 상한까지만 들고, 상위분류 추천은 처음 본 것을 지킨다(흔들리지 않게).
+ */
+
+// ---- 타이핑 일괄 기각 (#801 — #797 판정) — 「이 노트는 모두 정하지 않기」. 기각은 그래프를
+// 건드리지 않아 일괄이 안전하고, 영속은 1건 기각과 같은 행(resolved=1 · verb NULL)이라
+// 재추출로 되살아나지 않는다. 일괄 수락은 없다 — #797 ⓓ-2 cut.
+
+export async function declineTypingProposalsByNotePg(
+  session: PgCanonicalSession,
+  schema: string,
+  note: string,
+): Promise<number> {
+  assertCanonicalSchema(schema);
+  const rows = await session.query(
+    `SELECT s FROM ${schema}.canonical_typing_proposals WHERE note = $1 AND resolved = 0`,
+    [note],
+  );
+  if (rows.length === 0) return 0;
+  await session.transact([
+    {
+      sql: `UPDATE ${schema}.canonical_typing_proposals SET resolved = 1, verb = NULL WHERE note = $1 AND resolved = 0`,
+      params: [note],
+    },
+  ]);
+  return rows.length;
+}
+
+// ---- 재부상 평결 (#799) — 콘솔 모순 카드의 철회·유지가 남기는 지문. 평결은 번복하지
+// 않는다(확정한 지식 — 타이핑 resolved 와 같은 규율): 이미 있는 지문이면 false 를 돌려
+// 호출자가 「낡은 카드」로 치운다. 목록은 재부상 열람이 화면에서 거를 분모다.
+
+export async function recordInferenceVerdictPg(
+  session: PgCanonicalSession,
+  schema: string,
+  fingerprint: string,
+  verdict: "retracted" | "kept",
+  now: string,
+): Promise<boolean> {
+  assertCanonicalSchema(schema);
+  const rows = await session.query(
+    `SELECT fingerprint FROM ${schema}.canonical_inference_verdicts WHERE fingerprint = $1`,
+    [fingerprint],
+  );
+  if (rows.length > 0) return false;
+  await session.transact([
+    {
+      sql: `INSERT INTO ${schema}.canonical_inference_verdicts(fingerprint, verdict, at) VALUES ($1,$2,$3)
+        ON CONFLICT (fingerprint) DO NOTHING`,
+      params: [fingerprint, verdict, now],
+    },
+  ]);
+  return true;
+}
+
+/** 평결난 지문 전부 — 재부상 열람이 이 집합을 걸러 같은 발견을 다시 세우지 않는다. */
+export async function listInferenceVerdictFingerprintsPg(
+  session: PgCanonicalSession,
+  schema: string,
+): Promise<Set<string>> {
+  assertCanonicalSchema(schema);
+  const rows = await session.query(`SELECT fingerprint FROM ${schema}.canonical_inference_verdicts`, []);
+  return new Set(rows.map((r) => (r as { fingerprint: string }).fingerprint));
+}
+
+export async function saveVerbObservationsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  observations: readonly {
+    verbRaw: string;
+    superclassHint?: string;
+    note: string;
+    /** 끝점 귀속 (ISSUE-856) — 있으면 재적용 대상 행으로 쌓인다. */
+    pairs?: readonly { s: string; o: string }[];
+  }[],
+  now: string,
+): Promise<void> {
+  assertCanonicalSchema(schema);
+  if (observations.length === 0) return;
+  await saveVerbProposalPairsPg(session, schema, observations);
+  // 한 당김 안의 같은 원문은 먼저 접는다 — 왕복도 행 갱신도 원문 수만큼이면 족하다.
+  const folded = new Map<string, { superclass: string; notes: string[]; seen: number }>();
+  for (const o of observations) {
+    const raw = o.verbRaw.trim();
+    if (raw === "") continue;
+    const entry = folded.get(raw) ?? { superclass: o.superclassHint ?? "연관", notes: [], seen: 0 };
+    entry.seen += 1;
+    if (!entry.notes.includes(o.note) && entry.notes.length < VERB_PROPOSAL_NOTES_CAP) entry.notes.push(o.note);
+    folded.set(raw, entry);
+  }
+  if (folded.size === 0) return;
+  await session.transact(
+    [...folded].map(([raw, e]) => ({
+      sql: `INSERT INTO ${schema}.canonical_verb_proposals(verb_raw, superclass, notes, seen, at) VALUES ($1,$2,$3,$4,$5)
+        ON CONFLICT (verb_raw) DO UPDATE SET
+          seen = ${schema}.canonical_verb_proposals.seen + excluded.seen,
+          notes = excluded.notes, at = excluded.at
+        WHERE ${schema}.canonical_verb_proposals.resolved = 0`,
+      params: [raw, e.superclass, JSON.stringify(e.notes), e.seen, now],
+    })),
+  );
+}
+
+/** 임계를 넘겨 **사람 앞에 설 자격을 얻은** 동사 제안만. 많이 본 것이 앞이다. */
+export async function listVerbProposalsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  threshold: number,
+  limit = 20,
+): Promise<{ verbs: VerbProposalRow[]; total: number }> {
+  assertCanonicalSchema(schema);
+  const totalRows = await session.query(
+    `SELECT COUNT(*) AS c FROM ${schema}.canonical_verb_proposals WHERE resolved = 0 AND seen >= $1`,
+    [threshold],
+  );
+  const total = Number((totalRows[0] as { c?: unknown } | undefined)?.c ?? 0);
+  const rows = await session.query(
+    `SELECT verb_raw, superclass, notes, seen, at FROM ${schema}.canonical_verb_proposals
+     WHERE resolved = 0 AND seen >= $1 ORDER BY seen DESC, verb_raw LIMIT $2`,
+    [threshold, limit],
+  );
+  return {
+    total,
+    verbs: rows.map((r) => {
+      const row = r as { verb_raw: string; superclass: string; notes: string; seen: unknown; at: string };
+      let notes: string[] = [];
+      try {
+        const parsed: unknown = JSON.parse(row.notes);
+        if (Array.isArray(parsed)) notes = parsed.filter((n): n is string => typeof n === "string");
+      } catch {
+        notes = []; // 손편집으로 깨진 꾸러미 — 카드는 서되 근거 줄만 빈다
+      }
+      return { verbRaw: row.verb_raw, superclass: row.superclass, notes, seen: Number(row.seen), at: row.at };
+    }),
+  };
+}
+
+// 끝점 귀속 적재 (ISSUE-856) — 평결난 원문은 쌓지 않는다(보류함의 `resolved = 0` 규율과 같다).
+async function saveVerbProposalPairsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  observations: readonly { verbRaw: string; note: string; pairs?: readonly { s: string; o: string }[] }[],
+): Promise<void> {
+  const rows = observations.flatMap((ob) =>
+    (ob.pairs ?? []).map((p) => ({ raw: ob.verbRaw.trim(), note: ob.note, s: p.s, o: p.o })),
+  );
+  const candidates = rows.filter((r) => r.raw !== "" && r.s !== "" && r.o !== "");
+  if (candidates.length === 0) return;
+  const resolved = new Set(
+    ((await session.query(
+      `SELECT verb_raw FROM ${schema}.canonical_verb_proposals WHERE resolved = 1`,
+    )) as { verb_raw: string }[]).map((r) => r.verb_raw),
+  );
+  const live = candidates.filter((r) => !resolved.has(r.raw));
+  if (live.length === 0) return;
+  await session.transact(
+    live.map((r) => ({
+      sql: `INSERT INTO ${schema}.canonical_verb_proposal_pairs(verb_raw, note, s, o) VALUES ($1,$2,$3,$4)
+        ON CONFLICT DO NOTHING`,
+      params: [r.raw, r.note, r.s, r.o],
+    })),
+  );
+}
+
+/** 그 원문의 재적용 대상 (ISSUE-856) — 확정 순간에 한 번 읽는다. */
+export async function listVerbProposalPairsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  verbRaw: string,
+): Promise<{ s: string; o: string; note: string }[]> {
+  assertCanonicalSchema(schema);
+  const rows = (await session.query(
+    `SELECT s, o, note FROM ${schema}.canonical_verb_proposal_pairs WHERE verb_raw = $1`,
+    [verbRaw],
+  )) as { s: string; o: string; note: string }[];
+  return rows.map((r) => ({ s: r.s, o: r.o, note: r.note }));
+}
+
+/** 평결 뒤 귀속 행을 걷는다 (ISSUE-856) — 수락·기각 둘 다 다시 쓰일 일이 없다. */
+export async function clearVerbProposalPairsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  verbRaw: string,
+): Promise<void> {
+  assertCanonicalSchema(schema);
+  await session.transact([
+    { sql: `DELETE FROM ${schema}.canonical_verb_proposal_pairs WHERE verb_raw = $1`, params: [verbRaw] },
+  ]);
+}
+
+/**
+ * 재적용이 닿은 타이핑 제안의 평결 (ISSUE-856) — 그 링크는 이미 확정 동사로 섰다: 같은 질문을
+ * 다시 세우지 않는다. 대기 행만 고친다(이미 평결난 행은 사람의 답이 이긴다). 고친 행 수를 돌려준다.
+ */
+export async function resolveTypingProposalsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  keys: readonly { s: string; o: string; note: string }[],
+  verb: string,
+): Promise<number> {
+  assertCanonicalSchema(schema);
+  if (keys.length === 0) return 0;
+  const pending = (await session.query(
+    `SELECT s, o, note FROM ${schema}.canonical_typing_proposals WHERE resolved = 0`,
+  )) as { s: string; o: string; note: string }[];
+  const wanted = new Set(keys.map((k) => `${k.s}\u0000${k.o}\u0000${k.note}`));
+  const hits = pending.filter((p) => wanted.has(`${p.s}\u0000${p.o}\u0000${p.note}`));
+  if (hits.length === 0) return 0;
+  await session.transact(
+    hits.map((h) => ({
+      sql: `UPDATE ${schema}.canonical_typing_proposals SET resolved = 1, verb = $1
+        WHERE s = $2 AND o = $3 AND note = $4 AND resolved = 0`,
+      params: [verb, h.s, h.o, h.note],
+    })),
+  );
+  return hits.length;
+}
+
+/** 평결 — 수락(등록부에 섰다)·기각 둘 다 `resolved` 다. 대기 행이 없으면 false. */
+export async function resolveVerbProposalPg(
+  session: PgCanonicalSession,
+  schema: string,
+  verbRaw: string,
+): Promise<boolean> {
+  assertCanonicalSchema(schema);
+  const rows = await session.query(
+    `SELECT verb_raw FROM ${schema}.canonical_verb_proposals WHERE verb_raw = $1 AND resolved = 0`,
+    [verbRaw],
+  );
+  if (rows.length === 0) return false;
+  await session.transact([
+    {
+      sql: `UPDATE ${schema}.canonical_verb_proposals SET resolved = 1 WHERE verb_raw = $1`,
+      params: [verbRaw],
+    },
+  ]);
+  return true;
 }

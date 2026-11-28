@@ -121,13 +121,16 @@ describe("워크스페이스 문맥 (ISSUE-365)", () => {
   it("listWorkspaces 는 GET /v1/orgs 를 돌려 전환기 재료만 추린다", async () => {
     const { calls, fetchFn } = captureFetch(
       200,
-      JSON.stringify({ orgs: [{ orgId: "org-1", name: "모아요", role: "owner", seats: 3, presets: [] }] }),
+      JSON.stringify({
+        orgs: [{ orgId: "org-1", name: "모아요", role: "owner", seats: 3, presets: [], vaultSource: true }],
+      }),
     );
     const hub = hubClient("https://hub.test", async () => "tok", fetchFn);
     const orgs = await hub.listWorkspaces();
     expect(calls[0]!.init.method).toBe("GET");
     expect(calls[0]!.init.body).toBeUndefined();
-    expect(orgs).toEqual([{ orgId: "org-1", name: "모아요", role: "owner" }]);
+    // vaultSource(#495) 는 설정 탭 사용 조건 표시 재료 — 부재는 false 로 접힌다(아래 구세대 응답).
+    expect(orgs).toEqual([{ orgId: "org-1", name: "모아요", role: "owner", vaultSource: true }]);
   });
 });
 

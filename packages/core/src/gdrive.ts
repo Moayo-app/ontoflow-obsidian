@@ -8,6 +8,7 @@
 import type { CollectState, VaultFileStat } from "./collect.js";
 import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
 import { GDRIVE_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
+import { isSourceText, sourceFormatOfEntry, stripSourceExt } from "./formats.js"; // 형식 판정은 한 자리다 (ISSUE-672)
 
 export class GDriveError extends Error {
   constructor(readonly problems: string[]) {
@@ -86,27 +87,43 @@ export interface GDriveIngestClient {
   listChanges(pageToken: string): Promise<DriveChangesPage>;
   /** 파일 코멘트 (ISSUE-540) — **변경 파일에만** 불린다. 선택 구현 — 없으면 코멘트 절 없이 간다. */
   listComments?(fileId: string): Promise<DriveComment[]>;
+  /**
+   * 변환 가능한 문서(docx·pptx·hwpx·텍스트 레이어 PDF) → 텍스트 (ISSUE-672 ⓑ).
+   *
+   * ⭐ **변환 자리가 허브인 유일한 소스 갈래**다 — Drive 파일은 허브가 API 로 받아오므로
+   *    브라우저도 플러그인도 그 바이너리에 닿지 않는다(폴더 업로드·플러그인 폴더와 다른 점).
+   *    바이트를 받아 변환하는 것은 어댑터 몫이고(허브 `gdrive-http.ts` — 상한·저장하지 않음
+   *    스코프를 거기서 진다), 코어는 **결과만** 본다.
+   * ⚠️ `null` = 읽지 못했다(상한 초과 · 글자 0 · 깨짐) → 건너뛴 수로 센다. 이름·이유는
+   *    나르지 않는다. 선택 구현 — **없으면 그 형식은 통째로 건너뛴다**(닫힌 기본).
+   */
+  downloadDocument?(file: { id: string; name: string; mimeType: string }): Promise<string | null>;
 }
 
 // ---- 꼴 판별 — 문서만 들어온다 (AC3) ----
 
 const DOC_MIME = "application/vnd.google-apps.document";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
+// MIME 은 Drive 만의 길이다(이름 없는 파일·확장자 없는 업로드) — 확장자 판정은 코어 한 자리
+// (`formats.ts`)가 진다 (ISSUE-672: 같은 정규식이 네 군데 사본으로 살다 플러그인에서 갈렸다).
 const TEXT_MIMES = new Set(["text/markdown", "text/x-markdown", "text/plain"]);
-const TEXT_EXT = /\.(md|markdown|txt)$/i;
 
-type EntryKind = "doc" | "text" | "folder" | "skip";
+type EntryKind = "doc" | "text" | "document" | "folder" | "skip";
 
 export function driveEntryKind(entry: Pick<DriveEntry, "name" | "mimeType">): EntryKind {
   if (entry.mimeType === FOLDER_MIME) return "folder";
   if (entry.mimeType === DOC_MIME) return "doc";
-  if (TEXT_MIMES.has(entry.mimeType) || TEXT_EXT.test(entry.name)) return "text";
-  return "skip"; // 이미지·바이너리·숏컷·스프레드시트 — 산출 0, 건수만 (AC3)
+  if (TEXT_MIMES.has(entry.mimeType) || isSourceText(entry.name)) return "text";
+  // 변환해 들이는 형식 (ISSUE-672 ⓑ) — 이름이 먼저, 모르면 MIME 이 받는다(Drive 는 확장자
+  // 없는 업로드가 있다). 받아오는 것은 어댑터가 `downloadDocument` 로 하고, 없으면 skip 이다.
+  const format = sourceFormatOfEntry(entry.name, entry.mimeType);
+  if (format === "docx" || format === "pptx" || format === "hwpx" || format === "pdf") return "document";
+  return "skip"; // 이미지·바이너리·숏컷·스프레드시트(#679) — 산출 0, 건수만 (AC3)
 }
 
 /** 노트 경로의 꼴 — API 소스 공통: `<파일id>/<이름(확장자 제거)>.md`. */
 export function gdriveFilePath(file: { id: string; name: string }): string {
-  return sourceEntryPath({ id: file.id, title: file.name.replace(TEXT_EXT, "") });
+  return sourceEntryPath({ id: file.id, title: stripSourceExt(file.name) });
 }
 
 // ---- 증분 수집 (AC4) — 커서(changes 페이지 토큰)가 무변 판정의 싼 문이다 ----
@@ -183,7 +200,8 @@ export async function pullGDriveChanges(
         if (folder.depth + 1 <= MAX_WALK_DEPTH) stack.push({ id: entry.id, depth: folder.depth + 1 });
         continue;
       }
-      if (kind === "skip") {
+      // 변환 경로가 없는 클라이언트(구판·플러그인 직결)에서는 문서도 건너뛴다 — 닫힌 기본.
+      if (kind === "skip" || (kind === "document" && client.downloadDocument === undefined)) {
         skippedBinaries += 1;
         continue;
       }
@@ -193,13 +211,29 @@ export async function pullGDriveChanges(
       // 작성·코멘트 합성 (ISSUE-540) — #529 트래커 꼴 승계: 변경 파일만, 구 클라이언트는 본문 그대로.
       let md: string | null = null;
       if (changed) {
-        const body = kind === "doc" ? await client.exportDoc(entry.id) : await client.downloadText(entry.id);
+        let body: string;
+        if (kind === "document") {
+          // 글자를 못 얻으면(상한 초과·스캔본·깨짐) **목록에서 빼고** 건너뛴 수에 더한다 —
+          // 빈 노트를 그래프에 넣지 않는다 (폴더 업로드·플러그인 폴더와 같은 규율).
+          const text = await (client.downloadDocument as NonNullable<GDriveIngestClient["downloadDocument"]>)({
+            id: entry.id,
+            name: entry.name,
+            mimeType: entry.mimeType,
+          });
+          if (text === null) {
+            skippedBinaries += 1;
+            continue;
+          }
+          body = text;
+        } else {
+          body = kind === "doc" ? await client.exportDoc(entry.id) : await client.downloadText(entry.id);
+        }
         const comments = client.listComments === undefined ? [] : await client.listComments(entry.id);
         md = sourceIssueMd({ author: entry.owner, body }, comments);
       }
       files.push({
         id: entry.id,
-        title: entry.name.replace(TEXT_EXT, ""),
+        title: stripSourceExt(entry.name),
         mtime,
         md,
       });

@@ -77,6 +77,8 @@ export interface WorkspaceSummary {
   orgId: string;
   name: string;
   role: string;
+  /** 옵시디언 vault 소스 허용 (ISSUE-495) — 설정 탭 목록의 사용 조건 표시 재료. */
+  vaultSource: boolean;
 }
 
 /** 동기화 판정 응답 (ISSUE-372) — Notion·PostgreSQL 공통 꼴: 매핑 반영 재료가 전부다. */
@@ -94,7 +96,7 @@ export interface HubClient extends Extractor {
   /** 합성 판정 (#59) — 소스 부분 그래프 → 정리 노트 (파일 자리 쓰기는 호출자 몫). */
   synthesize(input: SynthesisInput): Promise<SynthesisNote>;
   /** 합성 API 출고 (#56·#57 쓰기 경로) — 마커는 허브가 목적지 메타로 입힌다. */
-  synthesizeTo(dest: "onenote" | "evernote", title: string, md: string): Promise<void>;
+  synthesizeTo(dest: "onenote" | "evernote" | "confluence", title: string, md: string): Promise<void>;
   /** PG 정본 (#63) — 적재·반영: 자격증명은 금고의 postgres 꼴, 내용은 사용자 PG 에만 산다. */
   canonicalLoad(): Promise<CanonicalDump>;
   canonicalFlush(dump: CanonicalDump): Promise<{ rev: number }>;
@@ -213,11 +215,15 @@ export function hubClient(
     ingestPull: (kind, known, anchor) =>
       post(`/v1/ingest/${kind}`, billed(anchor === undefined ? { known } : { known, anchor })),
     listWorkspaces: async () => {
-      const doc = await call<{ orgs?: { orgId?: unknown; name?: unknown; role?: unknown }[] }>("GET", "/v1/orgs");
+      const doc = await call<{ orgs?: { orgId?: unknown; name?: unknown; role?: unknown; vaultSource?: unknown }[] }>(
+        "GET",
+        "/v1/orgs",
+      );
       return (doc.orgs ?? []).map((o) => ({
         orgId: String(o.orgId ?? ""),
         name: String(o.name ?? ""),
         role: String(o.role ?? "member"),
+        vaultSource: o.vaultSource === true,
       }));
     },
   };

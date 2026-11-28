@@ -4,6 +4,7 @@
 import {
   dismissInference,
   acceptInferenceRetract,
+  FALLBACK_VERB_ID,
   SENSITIVE_CONSENT_TEXT,
   acceptMerge,
   acceptTyping,
@@ -11,6 +12,8 @@ import {
   confirmProposal,
   loadOnboarding,
   loadReviewQueue,
+  loadSourceStates,
+  observationTargets,
   pendingItems,
   progressLabel,
   recordAliases,
@@ -18,13 +21,16 @@ import {
   rejectMerge,
   rejectProposal,
   rejectTyping,
+  reapplyPatch,
   saveOnboarding,
   saveReviewQueue,
+  sourceMetaTargets,
   type FileIo,
   type GraphStore,
   type OnboardingState,
   type PendingView,
   type Registry,
+  type TypingItem,
   type Verb,
 } from "./core.js";
 import { loadRegistryFile, saveRegistryFile } from "./registry-io.js";
@@ -99,6 +105,19 @@ export async function rejectMergeAction(
   await saveReviewQueue(io, vaultDir, queue);
 }
 
+/**
+ * 다듬기 카드의 추천 줄 (ISSUE-857 · Henry 판정 2026-11-28 「힌트 한 줄」) — 기계가 노트의
+ * 표현(동사 원문)을 보고 댄 관계를 등록부의 이름(label)으로 보인다. 고르는 칸은 채우지 않는다
+ * (미리 채움 아님 — #797 cut 유지). 후보가 없거나, 등록부에서 빠졌거나 폴백인 동사면 null —
+ * 줄이 서지 않는다(고를 수 없는 것을 권하지 않는다).
+ */
+export function typingHint(item: TypingItem, registry: Registry, template: string): string | null {
+  if (item.suggestedVerb === undefined || item.verbRaw === undefined) return null;
+  const verb = registry.verbs.find((v) => v.id === item.suggestedVerb && v.id !== FALLBACK_VERB_ID);
+  if (verb === undefined) return null;
+  return template.replace("{verb}", verb.label).replace("{raw}", item.verbRaw);
+}
+
 // 타이핑 수락 → 폴백 엣지가 사람이 고른 동사로 바뀐다 (by:user — 사용자 편집 항상 승).
 export async function acceptTypingAction(
   io: FileIo,
@@ -146,17 +165,38 @@ export async function retractInferenceAction(
 }
 
 // 동사 확정 → 등록부 버전 업 — 재색인 경로의 트리거다 (moayo-hq#271 결의 2).
+// 그래프가 주어지면 같은 원문의 기존 폴백 엣지에 그 동사를 재적용한다 (ISSUE-856 AC3) — 대상은
+// 그 제안의 관측 귀속(#853)과 API 소스 수집 상태의 메타 링크다. 사람이 만진 엣지는 지나가고,
+// 재적용이 닿은 링크의 타이핑 카드는 같은 답으로 닫힌다(이미 그 동사로 섰다).
 export async function confirmVerbAction(
   io: FileIo,
   vaultDir: string,
   verbRaw: string,
   verb: Verb,
+  store?: GraphStore,
 ): Promise<Registry> {
   const queue = await loadReviewQueue(io, vaultDir);
   const registry = await loadRegistryFile(io, vaultDir);
   const result = confirmProposal(registry, queue.verbs, verbRaw, verb);
   await saveRegistryFile(io, vaultDir, result.registry);
-  await saveReviewQueue(io, vaultDir, { ...queue, verbs: result.proposals });
+  let next = { ...queue, verbs: result.proposals };
+  if (store !== undefined) {
+    const proposal = queue.verbs.find((p) => p.verbRaw === verbRaw.trim());
+    const states = await loadSourceStates(io, vaultDir);
+    const { patch, applied } = reapplyPatch(store, verb.id, [
+      ...observationTargets(proposal?.observations ?? []),
+      ...sourceMetaTargets(states.sources, verbRaw),
+    ]);
+    if (patch.add.length > 0) await applyPatch(store, result.registry, patch);
+    const hit = new Set(applied.map((t) => `${t.s}\u0000${t.o}\u0000${t.note}`));
+    next = {
+      ...next,
+      typings: next.typings.map((t) =>
+        t.status === "pending" && hit.has(`${t.s}\u0000${t.o}\u0000${t.note}`) ? { ...t, status: "accepted" as const } : t,
+      ),
+    };
+  }
+  await saveReviewQueue(io, vaultDir, next);
   return result.registry;
 }
 

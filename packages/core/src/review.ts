@@ -32,7 +32,19 @@ export interface TypingItem {
   o: string;
   note: string;
   status: ReviewStatus;
+  /** 링크가 선 줄의 발췌 (ISSUE-853) — 카드의 재료. 옛 큐 파일에는 없다(선택 필드). */
+  excerpt?: string;
+  /**
+   * 기계가 댄 닫힌 동사 후보 (ISSUE-857 승격 패스) — 확정은 사람이다: 이 칸을 읽어 엣지를
+   * 바꾸는 경로는 없다(자동 적용 0). 위키링크 제안·옛 큐 파일에는 없다(선택 필드).
+   */
+  suggestedVerb?: string;
+  /** 후보의 근거 — 그 서술의 동사 원문 (ISSUE-857). 출처는 `note`. */
+  verbRaw?: string;
 }
+
+/** 적재 입력 — 수집의 타이핑 제안(위키링크)에 승격 후보·근거가 더해질 수 있다 (ISSUE-857). */
+export type TypingInput = TypingProposal & { suggestedVerb?: string; verbRaw?: string };
 
 /** 재부상 판정(#80)의 대기 항목 — 모순은 철회 후보 엣지를 들고, 공백은 확인(기각)만 받는다. */
 export interface InferenceItem {
@@ -108,17 +120,38 @@ export function enqueueMerges(queue: ReviewQueue, proposals: readonly MergePropo
   return { ...queue, merges: [...queue.merges, ...added] };
 }
 
-export function enqueueTypings(queue: ReviewQueue, proposals: readonly TypingProposal[]): ReviewQueue {
-  const seen = new Set(queue.typings.map(typingKey));
-  const added: TypingItem[] = [];
+export function enqueueTypings(queue: ReviewQueue, proposals: readonly TypingInput[]): ReviewQueue {
+  const at = new Map(queue.typings.map((t, i) => [typingKey(t), i]));
+  const typings = [...queue.typings];
   for (const p of proposals) {
     const key = typingKey(p);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    added.push({ s: p.s, o: p.o, note: p.note, status: "pending" });
+    const i = at.get(key);
+    if (i !== undefined) {
+      // 같은 엣지의 대기 카드에 후보가 비었으면 채운다 (ISSUE-857 — 위키링크 카드와 승격 후보가
+      // 한 엣지에 겹친 자리). 상태·발췌는 건드리지 않고, 평결난 카드는 그대로다(재노출 0).
+      const cur = typings[i];
+      if (cur !== undefined && cur.status === "pending" && cur.suggestedVerb === undefined && p.suggestedVerb !== undefined) {
+        typings[i] = { ...cur, ...suggestionOf(p) };
+      }
+      continue;
+    }
+    at.set(key, typings.length);
+    typings.push({
+      s: p.s,
+      o: p.o,
+      note: p.note,
+      status: "pending",
+      ...(p.excerpt !== undefined ? { excerpt: p.excerpt } : {}),
+      ...suggestionOf(p),
+    });
   }
-  return { ...queue, typings: [...queue.typings, ...added] };
+  return { ...queue, typings };
 }
+
+const suggestionOf = (p: TypingInput): Pick<TypingItem, "suggestedVerb" | "verbRaw"> => ({
+  ...(p.suggestedVerb !== undefined ? { suggestedVerb: p.suggestedVerb } : {}),
+  ...(p.verbRaw !== undefined ? { verbRaw: p.verbRaw } : {}),
+});
 
 // 동사 제안 관측 — registry.observe 의 임계·기각 기록 규율을 그대로 쓴다.
 export function observeVerbs(queue: ReviewQueue, observations: readonly Observation[]): ReviewQueue {

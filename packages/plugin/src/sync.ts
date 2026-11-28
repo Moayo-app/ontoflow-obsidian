@@ -34,6 +34,7 @@ import {
   loadSynthesisState,
   restoreCanonical,
   observeVerbs,
+  resolveSourceMeta,
   openAiCompatEngine,
   processIncremental,
   processReindex,
@@ -63,6 +64,7 @@ import {
   type HeldNote,
   type MergeProposal,
   type NormalizationDictionary,
+  type PromotionCandidate,
   type PatchResult,
   type Registry,
   type ReindexNote,
@@ -361,8 +363,11 @@ export async function applyLocal(
   vaultDir: string,
   store: GraphStore,
   registry: Registry,
-  changes: readonly CollectedChange[],
+  collected: readonly CollectedChange[],
 ): Promise<LocalEffects> {
+  // 소스 메타 줄 해석 (ISSUE-856) — 확정 원문은 그 동사로 직발행(타이핑 제안 0), 미확정은 현행
+  // 폴백 + 원문 관측. 허브 당김(pull.ts)과 같은 함수다 — 결정론 · 엔진 0 · 크레딧 0.
+  const { changes, observations } = resolveSourceMeta(collected, registry);
   const retractedNotes: string[] = [];
   for (const c of changes) {
     if (c.kind === "deleted") {
@@ -375,9 +380,9 @@ export async function applyLocal(
   const patch =
     add.length + retract.length > 0 ? await applyPatch(store, registry, { add, retract }) : zeroPatch();
   const typings = changes.flatMap((c) => c.typingProposals);
-  if (typings.length > 0) {
+  if (typings.length + observations.length > 0) {
     const queue = await loadReviewQueue(io, vaultDir);
-    await saveReviewQueue(io, vaultDir, enqueueTypings(queue, typings));
+    await saveReviewQueue(io, vaultDir, observeVerbs(enqueueTypings(queue, typings), observations));
   }
   return { patch, retractedNotes, typingsQueued: typings.length };
 }
@@ -419,6 +424,19 @@ async function applyNormalization(
     await saveReviewQueue(io, vaultDir, enqueueMerges(queue, merges));
   }
   return { aliasesRecorded: recorded, mergesQueued: merges.length };
+}
+
+// 승격 후보 적재 (ISSUE-857) — 추출이 연관으로 접은 엣지에 기계가 댄 닫힌 동사 후보를 S2
+// 타이핑 제안으로 세운다. 정본은 건드리지 않는다(자동 적용 0 — #80 AC2). 옛 허브 응답에는
+// 필드가 없다 — 부재는 빈 목록이다.
+async function queuePromotions(
+  io: FileIo,
+  vaultDir: string,
+  promotions: readonly PromotionCandidate[] | undefined,
+): Promise<void> {
+  if (promotions === undefined || promotions.length === 0) return;
+  const queue = await loadReviewQueue(io, vaultDir);
+  await saveReviewQueue(io, vaultDir, enqueueTypings(queue, promotions));
 }
 
 // ---- BYO 추출 (#88) — 추출만 사용자 엔드포인트로: 코어 process*(정규화 포함)를 플러그인이
@@ -483,6 +501,7 @@ export async function sendToHub(
     await saveReviewQueue(io, vaultDir, observeVerbs(queue, res.proposals));
   }
   const normalized = await applyNormalization(io, vaultDir, store, res.aliases, res.merges);
+  await queuePromotions(io, vaultDir, res.promotions);
   // 고지 운반 (ISSUE-362) — 응답 타입 밖의 동반 필드다(BYO 로컬 추출은 지갑이 없어 늘 빈 목록).
   const notices = (res as { notices?: unknown }).notices;
   return {
@@ -504,6 +523,23 @@ export async function holdForLater(
   let queue = await loadHoldQueue(io, vaultDir);
   for (const c of changes) queue = enqueueHold(queue, c);
   await saveHoldQueue(io, vaultDir, queue);
+}
+
+// 200 응답의 보류분 재큐 (ISSUE-850) — 수집 상태는 전송 전에 저장되므로(위 saveCollectState),
+// 응답 held 를 버리면 그 디프는 전체 재색인 전까지 영영 재추출되지 않는다. 보낸 changes 에서
+// 보류 노트만 역대조해 보류 큐로 되돌린다 — 큐는 디프 사슬이라(enqueueHold) 응답만으로 항목을
+// 지어낼 수 없고, changes 에 없는 보류 노트는 수에서 빠진다.
+export async function reholdFromDispatch(
+  io: FileIo,
+  vaultDir: string,
+  changes: readonly CollectedChange[],
+  held: readonly HeldNote[],
+): Promise<number> {
+  if (held.length === 0) return 0;
+  const notes = new Set(held.map((h) => h.note));
+  const toHold = changes.filter((c) => notes.has(c.note));
+  if (toHold.length > 0) await holdForLater(io, vaultDir, toHold);
+  return toHold.length;
 }
 
 // 보류분을 비워 돌려준다 — 재시도 실패 시 되돌리는 것(다시 holdForLater)은 호출자 몫이다.
@@ -564,6 +600,7 @@ export async function runInitialIndex(
       await saveReviewQueue(io, vaultDir, observeVerbs(queue, res.proposals));
     }
     await applyNormalization(io, vaultDir, store, res.aliases, res.merges); // 별칭은 새 정본에 박는다
+    await queuePromotions(io, vaultDir, res.promotions); // 승격 후보 (ISSUE-857) — 최초 색인 길에도 선다
     // 진행률은 한 호출이라 한 번에 닿는다 — 호출 단위 세분화는 허브 조립(#43) 뒤 몫: 재색인
     // 분할은 「최초 색인 1회」 과금 표식·원자 교체 의미론과 함께 움직여야 해 여기서 하지 않는다.
     onboarding = recordIndexProgress(onboarding, notes.length, now);

@@ -29,6 +29,8 @@ import {
   registerSource,
   removeSourceState,
   suggestVerbId,
+  sourceIdFromFolder,
+  guessSourceKind,
   unregisterSource,
   type CollectedChange,
   type FileIo,
@@ -55,7 +57,8 @@ const P = pluginStrings(typeof getLanguage === "function" ? getLanguage() : "en"
 const confidenceBand = (v: number): string => (v >= 0.8 ? P.confidenceHigh : v >= 0.5 ? P.confidenceMid : P.confidenceLow);
 import { configureEmbeddedSqlJs } from "./sql-wasm.js";
 import { PLUGIN_VAULT_DIR, obsidianFileIo } from "./obsidian-io.js";
-import { bearDbPath, isMacDesktop, nodeBearFs, readBearDbBytes } from "./bear-io.js";
+import { BEAR_DEFAULT_ROOT, bearDbPath, isMacDesktop, nodeBearFs, readBearDbBytes } from "./bear-io.js";
+import { electronFolderPicker } from "./folder-picker.js";
 import { folderSourceReader, nodeFolderFs } from "./source-io.js";
 import { loadRegistryFile } from "./registry-io.js";
 import { fmt, pluginStrings } from "./strings.js";
@@ -68,6 +71,7 @@ import {
   onboardingView,
   rejectMergeAction,
   rejectTypingAction,
+  typingHint,
   rejectVerbAction,
   reviewView,
   updateOnboarding,
@@ -87,6 +91,7 @@ import {
   nextFlushDelay,
   observedFromEvents,
   promoteProjectionEdits,
+  reholdFromDispatch,
   runInitialIndex,
   runSynthesis,
   sendToHub,
@@ -95,6 +100,10 @@ import {
   type VaultEvent,
 } from "./sync.js";
 import { EXPORT_FILES, exportCommand, projectNoteCommand, type ExportFormat } from "./commands.js";
+
+// 보류 자동 재시도 간격 (ISSUE-850) — 전송 백오프 합 ~7초는 GPU 콜드 기동 창(실측 7.8~11분)을
+// 못 덮는다. 창을 걸치는 두 번만 자동으로 다시 보내고, 그 뒤는 수동 커맨드 몫이다.
+const HELD_AUTO_RETRY_DELAYS_MS = [6 * 60_000, 12 * 60_000];
 
 export default class OntoFlowPlugin extends Plugin {
   settings: PluginSettings = DEFAULT_SETTINGS;
@@ -111,6 +120,9 @@ export default class OntoFlowPlugin extends Plugin {
   private firstQueuedAt: number | null = null;
   private flushing = false;
   private deferNoticeShown = false;
+  // 보류 자동 재시도 (ISSUE-850) — 한 번에 하나만 걸고, 성공 드레인에서 횟수가 리셋된다.
+  private heldRetryTimer: number | null = null;
+  private heldRetryCount = 0;
 
   override async onload(): Promise<void> {
     this.settings = parseSettings(await this.loadData());
@@ -383,9 +395,10 @@ export default class OntoFlowPlugin extends Plugin {
           changes = r.changes;
         } else {
           // 닻 목록이 비면(구 허브) 종전 단일 소스 길 그대로 — 조용한 0 수집으로 바꾸지 않는다.
-          changes = await collectApiSource(this.io, PLUGIN_VAULT_DIR, kind, (k, known) =>
-            this.hub().ingestPull(k, known),
-          );
+          // 건너뛴 수(ISSUE-672 ⓑ)는 허브 당김 화면이 말한다 — 플러그인은 종전대로 변경만 센다.
+          changes = (
+            await collectApiSource(this.io, PLUGIN_VAULT_DIR, kind, (k, known) => this.hub().ingestPull(k, known))
+          ).changes;
         }
         await this.processChanges(changes);
         if (verbose) new Notice(fmt(P.apiSourceCollected, { kind, n: changes.length }));
@@ -420,7 +433,7 @@ export default class OntoFlowPlugin extends Plugin {
           continue;
         }
         const bear = nodeBearFs();
-        const path = s.root.trim() === "" || s.root === "(기본 자리)" ? bearDbPath(bear.homedir) : s.root;
+        const path = s.root.trim() === "" || s.root === BEAR_DEFAULT_ROOT ? bearDbPath(bear.homedir) : s.root;
         const bytes = await readBearDbBytes(bear.fs, path);
         if (bytes === null) {
           new Notice(fmt(P.bearMissing, { id: s.id, path }));
@@ -494,10 +507,11 @@ export default class OntoFlowPlugin extends Plugin {
         const { path, title, md } = await runSynthesis(this.io, PLUGIN_VAULT_DIR, this.store, this.hub(), sourceId, new Date().toISOString());
         await this.persistCanonical(); // 합성은 그래프를 바꾸지 않지만 투영 상태가 움직일 수 있다
         if (verbose) new Notice(fmt(P.synthesized, { path }));
-        // API 목적지 전송 (ISSUE-372 — 출고 표면): OneNote·Evernote 소스의 정리 노트는 그 자리로도
-        // 보낸다. API 소스의 id 는 종류 그대로다(ISSUE-364 — collectApiSource 가 kind 를 id 로 쓴다).
+        // API 목적지 전송 (ISSUE-372 — 출고 표면 · #617 Confluence 합류): OneNote·Evernote·Confluence
+        // 소스의 정리 노트는 그 자리로도 보낸다. API 소스의 id 는 종류 그대로다(ISSUE-364 —
+        // collectApiSource 가 kind 를 id 로 쓴다).
         // 쓰기 자격증명이 없으면 허브가 404 로 세우고(#56 AC6), 그 건너뜀이 합성을 막지 않는다.
-        if (sourceId === "onenote" || sourceId === "evernote") {
+        if (sourceId === "onenote" || sourceId === "evernote" || sourceId === "confluence") {
           const kind = sourceId;
           try {
             await this.hub().synthesizeTo(kind, title, md);
@@ -582,6 +596,8 @@ export default class OntoFlowPlugin extends Plugin {
   override onunload(): void {
     // 플러시 전 대기분은 수집 상태 미기록이다 — 다음 시작의 따라잡기가 되줍는다 (#439 ① 유실 0).
     if (this.flushTimer !== null) window.clearTimeout(this.flushTimer);
+    // 자동 재시도 미발화분은 보류 큐에 그대로 있다 — 다음 시작·수동 커맨드가 받는다 (ISSUE-850).
+    if (this.heldRetryTimer !== null) window.clearTimeout(this.heldRetryTimer);
   }
 
   private async processChanges(
@@ -606,10 +622,19 @@ export default class OntoFlowPlugin extends Plugin {
       try {
         const dispatch = await sendToHub(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), changes);
         this.surfaceBillingNotices(dispatch.notices); // 80/100% 거래 고지 — 「API 응답」 채널 (ISSUE-362)
+        // 200 보류 재큐 (ISSUE-850) — 전에는 dispatch.held 가 버려져, 수집 커서가 이미 전진한
+        // 그 디프가 전체 재색인 전까지 재추출되지 않았다(무언·영구 유실).
+        const reheld = await reholdFromDispatch(this.io, PLUGIN_VAULT_DIR, changes, dispatch.held);
+        if (reheld > 0) {
+          new Notice(fmt(P.extractionHeld, { n: reheld }));
+          this.scheduleHeldAutoRetry();
+        }
       } catch (e) {
         // 허브가 안 닿거나 지갑이 닫혔다 — 추출 몫만 쌓인다 (#12 AC5). 로컬 효과는 이미 섰다.
         await holdForLater(this.io, PLUGIN_VAULT_DIR, changes);
         this.surfaceHold(e, changes.length); // 무언 보류 금지 (ISSUE-362) — 사유가 함께 선다
+        // 402(지갑)는 사람 몫이라 자동 재시도를 걸지 않는다 (ISSUE-850).
+        if (!(e instanceof HubClientError && e.status === 402)) this.scheduleHeldAutoRetry();
       }
     }
     await this.persistCanonical(); // PG 정본 (#63) — 변경 반영 (승격만 있어도 민다)
@@ -659,11 +684,24 @@ export default class OntoFlowPlugin extends Plugin {
     }
   }
 
-  private async retryHeld(): Promise<void> {
+  // 자동 재시도 예약 (ISSUE-850) — 한 번에 하나만, 자동분이 소진되면 걸지 않는다(수동 커맨드 몫).
+  private scheduleHeldAutoRetry(): void {
+    if (this.heldRetryTimer !== null) return;
+    const delay = HELD_AUTO_RETRY_DELAYS_MS[this.heldRetryCount];
+    if (delay === undefined) return;
+    this.heldRetryTimer = window.setTimeout(() => {
+      this.heldRetryTimer = null;
+      this.heldRetryCount += 1;
+      void this.retryHeld(true);
+    }, delay);
+  }
+
+  private async retryHeld(auto = false): Promise<void> {
     if (this.store === null) return;
     const items = await takeHeld(this.io, PLUGIN_VAULT_DIR);
     if (items.length === 0) {
-      new Notice(P.noHeld);
+      this.heldRetryCount = 0;
+      if (!auto) new Notice(P.noHeld); // 자동 재시도의 빈 큐는 무음이다 — 알림 소음 0 (ISSUE-850)
       return;
     }
     const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
@@ -671,10 +709,19 @@ export default class OntoFlowPlugin extends Plugin {
       const r = await sendToHub(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), items);
       await this.persistCanonical();
       this.surfaceBillingNotices(r.notices);
-      new Notice(fmt(P.heldProcessed, { n: items.length, added: r.patch.added }));
+      // 재시도 응답의 held 도 같은 유실 경로다 (ISSUE-850) — 되돌리고, 자동분이 남았으면 다시 건다.
+      const reheld = await reholdFromDispatch(this.io, PLUGIN_VAULT_DIR, items, r.held);
+      if (items.length - reheld > 0) new Notice(fmt(P.heldProcessed, { n: items.length - reheld, added: r.patch.added }));
+      if (reheld > 0) {
+        new Notice(fmt(P.extractionHeld, { n: reheld }));
+        this.scheduleHeldAutoRetry();
+      } else {
+        this.heldRetryCount = 0;
+      }
     } catch (e) {
       await holdForLater(this.io, PLUGIN_VAULT_DIR, items); // 실패분은 되돌린다
       this.surfaceHold(e, items.length); // 재시도 실패도 같은 표면 — 402 는 사유가 선다 (ISSUE-362)
+      if (!(e instanceof HubClientError && e.status === 402)) this.scheduleHeldAutoRetry();
     }
   }
 
@@ -848,6 +895,7 @@ class OnboardingModal extends Modal {
             );
           }
         }
+        contentEl.createEl("p", { text: P.highlightsClose });
       }
     }
   }
@@ -917,9 +965,14 @@ class ReviewModal extends Modal {
     const verbChoices = registry.verbs.filter((v) => v.id !== FALLBACK_VERB_ID);
     for (const t of view.typings) {
       let picked = verbChoices[0]?.id ?? "";
+      const hint = typingHint(t, registry, P.typingHint); // 추천 줄 (ISSUE-857) — 선택은 비워 둔다
       new Setting(contentEl)
         .setName(`${t.s} → ${t.o}`)
-        .setDesc(fmt(P.sourceNotePrefix, { note: t.note }))
+        .setDesc(
+          hint === null
+            ? fmt(P.sourceNotePrefix, { note: t.note })
+            : `${fmt(P.sourceNotePrefix, { note: t.note })} · ${hint}`,
+        )
         .addDropdown((d) => {
           for (const v of verbChoices) d.addOption(v.id, `${v.label} (${v.id})`);
           d.setValue(picked).onChange((v) => {
@@ -976,11 +1029,13 @@ class ReviewModal extends Modal {
         .addButton((b) =>
           b.setButtonText(P.confirmBtn).onClick(() =>
             this.act(async () => {
-              await confirmVerbAction(io, PLUGIN_VAULT_DIR, p.verbRaw, {
-                id,
-                label: p.verbRaw,
-                superclass,
-              });
+              await confirmVerbAction(
+                io,
+                PLUGIN_VAULT_DIR,
+                p.verbRaw,
+                { id, label: p.verbRaw, superclass },
+                store, // 같은 원문의 폴백 엣지 재적용 (ISSUE-856)
+              );
             }),
           ),
         )
@@ -998,11 +1053,64 @@ class ReviewModal extends Modal {
 // ---- 설정 탭 — 허브 주소·토큰(AC5: 여기 설정 저장소가 토큰의 유일한 자리) · 그래프 홈 지정 (#31) ----
 
 class OntoFlowSettingTab extends PluginSettingTab {
+  /**
+   * 고른 뒤 **아직 등록하지 않은** 폴더들 (ISSUE-673). 화면 안에서만 살고 저장되지 않는다 —
+   * 설정 화면을 닫으면 사라지는 것이 맞다(등록하지 않은 것은 약속이 아니다).
+   */
+  private picked: { id: string; kind: SourceKind; root: string }[] = [];
+
   constructor(
     app: App,
     private readonly plugin: OntoFlowPlugin,
   ) {
     super(app, plugin);
+  }
+
+  /**
+   * 고른 폴더를 등록한다 (#673). 꼴을 재는 것은 `registerSource` 하나이고 — 고르기는 제안일
+   * 뿐이라 id 중복·빈 경로는 여기서 비로소 걸린다 — **거부당한 후보는 목록에 남는다**:
+   * 고치라고 남기는 것이지, 조용히 버리는 것이 아니다.
+   *
+   * ⚠️ 저장은 **한 번**이고 실패하면 통째로 되돌린다 — 반쯤 등록된 설정이 제일 나쁘다
+   *    (`applyTableNodes` 의 롤백과 같은 규율).
+   */
+  private async registerPicked(indexes: readonly number[]): Promise<void> {
+    const chosen = new Set(indexes);
+    const before = this.plugin.settings.sources;
+    let next = before;
+    const keep: { id: string; kind: SourceKind; root: string }[] = [];
+    const problems: string[] = [];
+    let last = "";
+    for (const [i, cand] of this.picked.entries()) {
+      if (!chosen.has(i)) {
+        keep.push(cand);
+        continue;
+      }
+      try {
+        next = registerSource(next, { id: cand.id, kind: cand.kind, root: cand.root });
+        last = cand.id;
+      } catch (e) {
+        keep.push(cand);
+        problems.push((e as Error).message);
+      }
+    }
+    const added = next.length - before.length;
+    if (added > 0) {
+      this.plugin.settings.sources = next;
+      try {
+        await this.plugin.saveSettings();
+      } catch (e) {
+        this.plugin.settings.sources = before;
+        new Notice(fmt(P.sourceRegisterFailed, { msg: (e as Error).message }));
+        return; // 후보는 하나도 빠지지 않은 채 그대로 남는다
+      }
+      this.picked = keep;
+      new Notice(added === 1 ? fmt(P.sourceRegistered, { id: last }) : fmt(P.sourcesRegistered, { n: String(added) }));
+    } else {
+      this.picked = keep;
+    }
+    if (problems.length > 0) new Notice(fmt(P.sourceRegisterFailed, { msg: problems.join(" · ") }));
+    this.display();
   }
 
   override display(): void {
@@ -1092,7 +1200,13 @@ class OntoFlowSettingTab extends PluginSettingTab {
                 new Notice(P.noWorkspaces);
                 return;
               }
-              new Notice(orgs.map((o) => `${o.name} (${o.role}) — ${o.orgId}`).join("\n"), 15000);
+              // vault 허용 표시 (ISSUE-495) — 사용 조건: 허용된 워크스페이스만 vault 추출이 그 문맥으로 선다.
+              new Notice(
+                orgs
+                  .map((o) => `${o.name} (${o.role}) — ${o.orgId}${o.vaultSource ? ` · ${P.vaultAllowedTag}` : ""}`)
+                  .join("\n"),
+                15000,
+              );
             } catch (e) {
               new Notice(fmt(P.workspaceListFailed, { msg: (e as Error).message }));
             }
@@ -1164,7 +1278,9 @@ class OntoFlowSettingTab extends PluginSettingTab {
     for (const s of this.plugin.settings.sources) {
       new Setting(containerEl)
         .setName(`${s.id} (${s.kind})`)
-        .setDesc(s.root)
+        // 저장된 값은 `BEAR_DEFAULT_ROOT` 센티널이라 그대로 내면 화면어가 아니다 — 읽는 자리에서만
+        // 사람 말로 바꾼다(저장값을 바꾸면 이미 등록된 소스가 길을 잃는다).
+        .setDesc(s.root === BEAR_DEFAULT_ROOT ? P.bearDefaultRoot : s.root)
         .addButton((b) =>
           b.setButtonText(P.unregisterBtn).onClick(() =>
             void (async () => {
@@ -1182,10 +1298,43 @@ class OntoFlowSettingTab extends PluginSettingTab {
         );
     }
 
+    // ---- 고른 폴더들 (#673) — 고르기와 등록 사이의 한 칸: 제안을 보고 고칠 자리다 ----
+    if (this.picked.length > 0) {
+      new Setting(containerEl)
+        .setName(fmt(P.pickedHeading, { n: String(this.picked.length) }))
+        .setDesc(P.pickedHeadingDesc)
+        .setHeading();
+      for (const [i, cand] of this.picked.entries()) {
+        new Setting(containerEl)
+          .setDesc(cand.root)
+          .addText((t) => t.setValue(cand.id).onChange((v) => (cand.id = v.trim())))
+          .addDropdown((d) => {
+            // bear 는 폴더가 아니므로 고른 폴더의 선택지에 오르지 않는다.
+            d.addOption("md", P.sourceKindMd).addOption("logseq", P.sourceKindLogseq);
+            d.setValue(cand.kind).onChange((v) => (cand.kind = v as SourceKind));
+          })
+          .addButton((b) => b.setButtonText(P.registerBtn).onClick(() => void this.registerPicked([i])))
+          .addButton((b) =>
+            b.setButtonText(P.discardPickBtn).onClick(() => {
+              this.picked.splice(i, 1);
+              this.display();
+            }),
+          );
+      }
+      if (this.picked.length > 1) {
+        new Setting(containerEl).addButton((b) =>
+          b
+            .setButtonText(P.registerAllBtn)
+            .setCta()
+            .onClick(() => void this.registerPicked(this.picked.map((_, i) => i))),
+        );
+      }
+    }
+
     let srcId = "";
     let srcKind: SourceKind = "md";
     let srcRoot = "";
-    new Setting(containerEl)
+    const setting = new Setting(containerEl)
       .setName(P.registerSourceName)
       .setDesc(P.registerSourceDesc)
       .addText((t) => t.setPlaceholder(P.sourceIdPlaceholder).onChange((v) => (srcId = v.trim())))
@@ -1201,8 +1350,8 @@ class OntoFlowSettingTab extends PluginSettingTab {
         b.setButtonText(P.registerBtn).onClick(() =>
           void (async () => {
             try {
-              // Bear 는 경로 생략 = 고정 기본 자리 — 수집 시점에 홈을 붙여 푼다.
-              const root = srcKind === "bear" && srcRoot === "" ? "(기본 자리)" : srcRoot;
+              // Bear 는 경로 생략 = 고정 센티널 — 수집 시점에 홈을 붙여 푼다.
+              const root = srcKind === "bear" && srcRoot === "" ? BEAR_DEFAULT_ROOT : srcRoot;
               this.plugin.settings.sources = registerSource(this.plugin.settings.sources, {
                 id: srcId,
                 kind: srcKind,
@@ -1217,6 +1366,41 @@ class OntoFlowSettingTab extends PluginSettingTab {
           })(),
         ),
       );
+
+    // 폴더 선택 — 데스크톱에만 선다. 피커가 null 이면 버튼이 **아예 없고** 경로 입력만 남는다
+    // (모바일의 유일한 길이자, 원격·동기화 경로를 붙여 넣는 길이다 — Bear 비노출과 같은 꼴).
+    const picker = electronFolderPicker();
+    if (picker !== null) {
+      setting.addButton((b) =>
+        b.setButtonText(P.pickFolderBtn).onClick(() =>
+          void (async () => {
+            try {
+              const paths = await picker.pick();
+              if (paths.length === 0) {
+                new Notice(P.pickedNone); // 취소도 결과다 — 아무 말이 없으면 고장으로 읽힌다
+                return;
+              }
+              for (const root of paths) {
+                // 이미 등록된 것과 **이번에 고른 것** 둘 다 피해서 id 를 짓는다 — 한 번에 여럿을
+                // 고르면 형제끼리 부딪히는 쪽이 더 흔하다(같은 이름의 폴더 둘).
+                const taken = [
+                  ...this.plugin.settings.sources.map((s) => s.id),
+                  ...this.picked.map((c) => c.id),
+                ];
+                this.picked.push({
+                  id: sourceIdFromFolder(root, taken),
+                  kind: guessSourceKind(await picker.childDirs(root)),
+                  root,
+                });
+              }
+              this.display();
+            } catch (e) {
+              new Notice(fmt(P.pickFolderFailed, { msg: (e as Error).message }));
+            }
+          })(),
+        ),
+      );
+    }
 
     // ---- 합성 자리 (#59) — 기계 소유물의 전용 폴더: 지정 이동은 기존 합성 노트를 함께 옮긴다 ----
     let synthDirInput = "";

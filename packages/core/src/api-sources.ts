@@ -26,6 +26,7 @@ import {
   type SourceReader,
 } from "./sources.js";
 import { emptyCollectState, type CollectState, type CollectedChange } from "./collect.js";
+import { attachSourceMeta, isSourceMetaSource } from "./source-meta.js";
 import type { FileIo } from "./store.js";
 
 /** 허브 수집 라우트의 꼬리 이름 — 수집 상태의 소스 id 로도 그대로 쓴다 (경로 접두 `<kind>:/`). */
@@ -116,14 +117,24 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
  * 폴백·메아리 차단)에 태운다. 수집 상태는 파일 소스와 같은 sources.json 에 kind 이름의 소스로
  * 산다 — 연결 사실(금고)이 분모이고(#74 AC4 승계) 플러그인 설정 목록에는 오르지 않는다.
  * 산출은 vault 수집과 같은 CollectedChange[] — 호출자가 같은 파이프라인에 태운다.
+ *
+ * ⭐ 건너뛴 수를 **함께** 낸다 (ISSUE-672 ⓑ): 전에는 어댑터가 세어 pull 응답에 싣고도 여기서
+ *    버려져, 화면이 「무엇이 안 들어왔는지」를 말할 수 없었다. 이름·내용은 여전히 나르지
+ *    않는다 — 건수뿐이다(저장하지 않음 지표 규율).
  */
+export interface ApiSourceCollected {
+  changes: CollectedChange[];
+  /** 들이지 못한 파일 수 — 이미지·표(#679)·상한 초과·글자 0. 이름도 이유도 나르지 않는다. */
+  skipped: number;
+}
+
 export async function collectApiSource(
   io: FileIo,
   vaultDir: string,
   kind: ApiSourceKind,
   pull: IngestPull,
   instance?: ApiSourceInstance,
-): Promise<CollectedChange[]> {
+): Promise<ApiSourceCollected> {
   const adapter = ADAPTERS[kind];
   const sourceId = instance?.sourceId ?? kind;
   const states = await loadSourceStates(io, vaultDir);
@@ -134,15 +145,21 @@ export async function collectApiSource(
   // = 전체 삭제 오판 방지) 여기서 변경 0 으로 닫는다 — 상태·커서 무변, reconcile 비진입.
   // 전에는 이 throw 가 「수집 실패」 Notice 로 새던 잠복 소음이기도 했다.
   if (typeof doc === "object" && doc !== null && (doc as { unchanged?: unknown }).unchanged === true) {
-    return [];
+    return { changes: [], skipped: 0 };
   }
-  const changes = await collectSource(
+  // 건너뛴 수는 어댑터가 센 값이다 — 가진 어댑터만(Drive·Dropbox) 싣는다.
+  const counted = (doc as { skippedBinaries?: unknown }).skippedBinaries;
+  // 메타 줄 합성 소스 (ISSUE-856) — 대조 전 본문을 떠 둔다: 사라진 메타 링크의 원문은 옛 본문에만 있다.
+  const metaSource = isSourceMetaSource(sourceId);
+  const before = metaSource ? new Map(Object.entries(state.files).map(([p, f]) => [p, f.body])) : null;
+  const collected = await collectSource(
     adapter.reader(doc, state, sourceId),
     { id: sourceId, kind: "md", root: instance?.root ?? `api:${kind}` },
     state,
   );
+  const changes = before === null ? collected : attachSourceMeta(collected, before, state);
   await saveSourceStates(io, vaultDir, states);
-  return changes;
+  return { changes, skipped: typeof counted === "number" ? counted : 0 };
 }
 
 // ---- 복수 닻 (ISSUE-482) — 저장소 = 소스: known·커서·경로가 소스 id 층에서 공짜로 갈린다 ----
@@ -189,7 +206,7 @@ export async function collectGitHubSources(
   const problems: string[] = [];
   for (const instance of githubSourceInstances(anchors, primary)) {
     try {
-      changes.push(...(await collectApiSource(io, vaultDir, "github", pull, instance)));
+      changes.push(...(await collectApiSource(io, vaultDir, "github", pull, instance)).changes);
     } catch (e) {
       problems.push(`${instance.anchor}: ${(e as Error).message}`);
     }

@@ -15,7 +15,10 @@ export const ENGINE_MODEL = "gemma4:26b-a4b"; // moayo-hq#270 결의 1
 // ⭕ p2 (2026-11-07, #245 AC1 — Henry 승격 판정): p1 이 실서빙 게이트에서 정밀도 0.667 로
 //    미달했고, A/B 4라운드(12후보)의 우승 조합 r4(ab1·ab2·fb2·ex — 정밀도 0.851 · 재현율
 //    0.909 · 오귀속 0)를 rulesBlock 에 통합했다. 측정 방법·전 후보 성적은 #245 기록.
-export const PROMPT_VERSION = "p2"; // 현행 1본 — A/B 측정은 품질 게이트 하네스 몫
+// ⭕ p3 (2026-11-21, #554 AC1): 합성 표면명 분리 — 사람 이름+행위·판정 명사 합성 표기
+//    (「Henry 검수」 꼴, 라이브 실측 결함)를 끝점으로 만들지 않는 다섯째 줄(extraRulesBlock).
+//    선검증(note-35): 합성 끝점 0 · 사람 폴백 엣지 2 · 기존 관계 무변. 게이트 재기록 동반.
+export const PROMPT_VERSION = "p3"; // 현행 1본 — A/B 측정은 품질 게이트 하네스 몫
 export const MAX_ENGINE_RETRIES = 2; // 스키마 위반 출력의 재시도 상한 (AC8)
 // 분할 예산 기본값 — 서빙 설정값으로 덮어쓴다. 단위는 추정 토큰 (estimateTokens).
 export const DEFAULT_CONTEXT_BUDGET = 6000;
@@ -140,6 +143,9 @@ export interface RawRetract {
 export interface RawProposal {
   verbRaw: string;
   superclass: Superclass;
+  /** 이 서술이 선 엣지의 끝점 (ISSUE-853) — 스키마가 파 둔 자리를 파서가 보존한다. 계약 밖 꼴이면 없다. */
+  s?: string;
+  o?: string;
 }
 
 export interface EngineOutput {
@@ -165,8 +171,44 @@ const CONTACT_EMAIL_SHAPE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 // 연도 범위(1914-1918)·포트 번호 같은 수치 이름은 걸리지 않는다.
 const CONTACT_PHONE_SHAPE = /(?:\+\d{1,3}[ -]?\d{1,2}[ -]?\d{3,4}[ -]?\d{4})|(?:0\d{1,2}[ -]?\d{3,4}[ -]?\d{4})/;
 
+// ⚠️ 정규식 둘만으로는 **유니코드로 우회된다** (보안 리뷰 P5 ⑤): `kim.cs\u200b@acme.co.kr`(제로폭)
+//    이나 전각 `ｋｉｍ＠ａｃｍｅ．ｃｏ．ｋｒ` 는 사람과 모델에게는 이메일로 읽히는데 ASCII 문자
+//    클래스에는 걸리지 않는다. 전화번호도 같다(전각 숫자·U+2011). 파이프라인에 NFKC 정규화가
+//    없어서(normalize.ts 의 `strippedOf` 는 `\s` 라 제로폭을 지우지 않는다) 그대로 정본·리뷰 큐·
+//    합성 노트까지 갔다. ⇒ **잴 때만** 접어서 잰다 — 저장되는 이름은 바꾸지 않는다(노드 정체성과
+//    품질 게이트 기록을 건드리지 않기 위해).
+const ZERO_WIDTH_AND_BIDI = /[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g;
+
+function foldedForContactCheck(name: string): string {
+  return name.normalize("NFKC").replace(ZERO_WIDTH_AND_BIDI, "");
+}
+
 export function isContactShaped(name: string): boolean {
-  return CONTACT_EMAIL_SHAPE.test(name) || CONTACT_PHONE_SHAPE.test(name);
+  const folded = foldedForContactCheck(name);
+  return (
+    CONTACT_EMAIL_SHAPE.test(name) ||
+    CONTACT_PHONE_SHAPE.test(name) ||
+    CONTACT_EMAIL_SHAPE.test(folded) ||
+    CONTACT_PHONE_SHAPE.test(folded)
+  );
+}
+
+// ---- 끝점 이름의 한 줄·길이 계약 (보안 리뷰 P5 ②④) ----
+//
+// 끝점 이름은 **두 번째 프롬프트로 재진입한다** — 합성 서기(synthesis.ts `buildSynthesisCall` 의
+// `- ${s} —${v}→ ${o}` 줄)와 정규화 판정(normalize.ts `buildJudgmentPrompt` 의 `새 표기: 「…」`).
+// 둘 다 **줄 기반**이라, 이름에 개행이 들어가면 노트가 그 프롬프트에 새 머리글·새 규칙을 세워
+// 서기의 규칙을 덮거나(남의 Confluence 에 `written-by: ontoflow` 를 달고 게시된다) 자동 별칭
+// 병합을 강제할 수 있었다. 스키마는 `{ type: "string", minLength: 1 }` 뿐이라 상한이 0 이었고,
+// `parseEngineOutput` 의 내용 검사도 연락처 꼴 하나였다.
+// ⇒ 정본 도달 **전 단일 관문**인 이 자리에서 한 줄로 접고, 상한을 넘는 이름은 산출 0 으로 떨군다
+//   (연락처 필터와 같은 꼴 — 한 문장 때문에 노트 전체가 재시도 루프에 갇히지 않게).
+const NAME_CHARS_CAP = 200;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+
+/** 개행·제어문자를 공백으로 접고 공백 런을 하나로 — 저장 이름의 한 줄 보장. */
+export function flattenEndpointName(name: string): string {
+  return name.replace(CONTROL_CHARS, " ").replace(/\s+/g, " ").trim();
 }
 
 // 위반 출력은 기각된다 — 정본 도달 차단 (AC8). 호출 측이 재시도를 진다.
@@ -216,7 +258,12 @@ export function parseEngineOutput(text: string, registry: Registry): EngineOutpu
       ) {
         // 연락처 차단 (ISSUE-242 AC2 · A6) — 이메일·전화번호 꼴 이름의 엣지는 산출 0.
         if (isContactShaped(s) || isContactShaped(o)) return;
-        edges.push({ s: s.trim(), v, o: o.trim(), confidence, fallback });
+        // 끝점 이름의 한 줄·길이 계약 (보안 리뷰 P5 ②④) — 접은 뒤에도 상한을 넘으면 산출 0.
+        const fs = flattenEndpointName(s);
+        const fo = flattenEndpointName(o);
+        if (fs.length === 0 || fo.length === 0) return;
+        if (fs.length > NAME_CHARS_CAP || fo.length > NAME_CHARS_CAP) return;
+        edges.push({ s: fs, v, o: fo, confidence, fallback });
       }
     });
   }
@@ -236,7 +283,9 @@ export function parseEngineOutput(text: string, registry: Registry): EngineOutpu
         typeof v === "string" && verbs.has(v) &&
         typeof o === "string" && o.trim().length > 0
       ) {
-        retracts.push({ s: s.trim(), v, o: o.trim() });
+        // 엣지와 **같은 접기**를 지난다 (보안 리뷰 P9 ⑤) — add 만 접고 retract 를 접지 않으면
+        // 공백·개행을 품은 이름의 자동 철회가 정본의 접힌 이름과 어긋나 조용히 무연산이 된다.
+        retracts.push({ s: flattenEndpointName(s), v, o: flattenEndpointName(o) });
       } else {
         problems.push(`retracts[${i}] 가 {s, v∈등록부, o} 계약을 어깁니다`);
       }
@@ -252,9 +301,18 @@ export function parseEngineOutput(text: string, registry: Registry): EngineOutpu
         problems.push(`proposals[${i}] 가 객체가 아닙니다`);
         return;
       }
-      const { verbRaw, superclass } = p as Record<string, unknown>;
+      const { verbRaw, superclass, s, o } = p as Record<string, unknown>;
       if (typeof verbRaw === "string" && verbRaw.trim().length > 0 && isSuperclass(superclass)) {
-        proposals.push({ verbRaw: verbRaw.trim(), superclass });
+        const proposal: RawProposal = { verbRaw: verbRaw.trim(), superclass };
+        // 끝점 귀속 (ISSUE-853) — 계약 밖 꼴(비문자열·빈 값·상한 초과)이면 귀속만 생략한다:
+        // 제안 적재는 계속되고 422 는 아니다. 상한은 엣지 끝점과 같은 NAME_CHARS_CAP.
+        const sv = typeof s === "string" ? s.trim() : "";
+        const ov = typeof o === "string" ? o.trim() : "";
+        if (sv.length > 0 && sv.length <= NAME_CHARS_CAP && ov.length > 0 && ov.length <= NAME_CHARS_CAP) {
+          proposal.s = sv;
+          proposal.o = ov;
+        }
+        proposals.push(proposal);
       } else {
         problems.push(`proposals[${i}] 가 {verbRaw, superclass∈상위분류} 계약을 어깁니다`);
       }
@@ -347,7 +405,8 @@ function rulesBlock(kind: "incremental" | "reindex"): string {
 }
 
 /**
- * p2 의 네 줄 (#245 AC1) — A/B 4라운드 우승 조합 r4(ab1 · ab2 · fb2 · ex).
+ * p2 의 네 줄 (#245 AC1) — A/B 4라운드 우승 조합 r4(ab1 · ab2 · fb2 · ex) — 과 p3 의
+ * 다섯째 줄 (#554 AC1 — 합성 표면명 분리: 사람+행위 합성 표기를 끝점으로 만들지 않는다).
  *
  * ⚠️ **자리가 측정의 일부다.** A/B 하네스는 이 넷을 프롬프트 **맨 끝**(디프·본문 뒤)에
  *    별도 「추가 규칙:」 블록으로 붙여 쟀다 — 그 꼴로 정밀도 0.851 이었다. 같은 문장을
@@ -361,6 +420,7 @@ function extraRulesBlock(): string {
     "refutes 는 증거·반론이 주어(s)에 선다 — 반박당하는 쪽이 목적어(o)다.",
     "fallback 판정: 노트의 서술이 등록부 다섯 동사의 뜻(분류·구성·인과·순차·연관) 중 하나에 들어맞으면 그 동사에 fallback: false 다. 노트가 등록부에 없는 구체적 동사(예: 악화시킨다·의심한다·치료한다)로 서술했을 때만 related-to 에 fallback: true 로 내려앉고 proposals 에 그 동사 원문을 남긴다.",
     "한 문장 안에 주어와 목적어가 함께 서술된 관계만 추출한다 — 노트 전체의 요지·분류·평가를 새 관계로 만들지 않고, 제목·주제에서 유도한 instance-of·is-a 를 내지 않는다.",
+    "끝점 이름에서 사람 이름 뒤에 붙은 행위·판정 명사와 날짜는 뗀다 — 「하림 검수」·「하림 검수 대상」·「하림 지시」·「하림 판정 2026-11-19」 는 끝점이 될 수 없고, 그 자리의 끝점은 「하림」이다(「A 는 하림 검수 대상이다」도 범주 분류가 아니라 하림과의 관계 서술이다). 이 규칙은 끝점 표기만 바꾼다 — 어떤 관계를 추출할지는 규칙 1~6 그대로이고, 이 규칙을 이유로 새 엣지를 만들지 않는다.",
   ];
   return `추가 규칙:\n${rules.map((r, i) => `${i + 1}. ${r}`).join("\n")}`;
 }
@@ -424,6 +484,23 @@ export interface IncrementalRequest {
 export interface HeldNote {
   note: string;
   reason: string;
+  /**
+   * 영구 보류 (ISSUE-852) — 같은 입력이면 다음에도 반드시 같은 보류가 서는 결정론 사유
+   * (분할 실패 꼴: 문단·헝크 하나가 예산을 넘는다). 재시도가 결과를 바꾸지 못하므로 호출 측의
+   * 재시도 길(보류 소스 커서 백지 — ISSUE-503)에서 빠져야 한다 — 안 빼면 보류 1건이 그 소스
+   * **전량** 재수집·재추출을 당김마다 부른다. 미설정 = 일시(전송 502·엔진 거절 꼴) — 현행
+   * 재시도 유지. ⚠️ additive 만 — 이 꼴은 플러그인도 소비한다: 기존 필드의 변경·제거 금지.
+   */
+  permanent?: boolean;
+}
+
+/**
+ * 분할 실패의 보류 항목 (ISSUE-852) — SplitError 만 결정론(영구)이다. 그 밖의 예외를 영구로
+ * 단정하면 재시도 길(ISSUE-503)의 자가 치유가 조용히 꺼지므로, 일시로 둔다.
+ */
+function heldFromSplitFailure(note: string, e: unknown): HeldNote {
+  const reason = (e as Error).message;
+  return e instanceof SplitError ? { note, reason, permanent: true } : { note, reason };
 }
 
 export interface IncrementalResponse {
@@ -463,31 +540,86 @@ async function callEngine(engine: Engine, prompt: string, registry: Registry): P
 
 const edgeKey = (e: { s: string; v: string; o: string }) => `${e.s}\u0000${e.v}\u0000${e.o}`;
 
+// ---- 노트 동시성 (ISSUE-855) ----
+
+/** 노트 동시성의 설정 상한 — #849 판정 1 (Henry 2026-11-28): 기본 4 · 상한 8. */
+export const MAX_EXTRACT_CONCURRENCY = 8;
+
+/**
+ * 동시성 설정의 클램프 (ISSUE-855 AC5) — 0·음수·비수치는 안전 기본값으로, 상한 초과는 상한으로.
+ * 예외를 던지지 않는다: 설정이 틀려도 기동이 서지 않는다.
+ */
+export function clampExtractConcurrency(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  if (floored < 1) return fallback;
+  return Math.min(floored, MAX_EXTRACT_CONCURRENCY);
+}
+
+/**
+ * 입력 순서를 보존하는 동시 실행 (ISSUE-855) — 발행은 워커 N 이 동시에, 결과는 입력 자리에.
+ * 추출 문맥이 노트 한정이라 노트 간 병렬은 의미론 무변이고, 호출 측이 결과를 **입력 순서로**
+ * 병합하므로 산출이 직렬 실행과 동일하다. fn 이 던지면(비-HubError 꼴 — 요청 전체가 죽는 현행
+ * 의미론) 그대로 전파하고, 남은 워커는 새 노트를 집지 않는다.
+ * 승격 패스(promote.ts — ISSUE-857)도 같은 풀을 쓴다: 판정끼리 독립이라 같은 계약이 선다.
+ */
+export async function mapNotePool<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const i = next;
+      next += 1;
+      const item = items[i];
+      if (failed || item === undefined) return;
+      try {
+        results[i] = await fn(item);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, worker));
+  return results;
+}
+
 export async function extractIncremental(
   engine: Engine,
   request: IncrementalRequest,
   /** 진행 보고 (ISSUE-487 F6) — 노트 하나가 닫힐 때마다 부른다(보류도 닫힘이다). */
   onNote?: (done: number, total: number) => void,
+  /**
+   * 노트 동시성 (ISSUE-855) — 기본 1(직렬). 서빙 허브만 올린다(기본 4 · 상한 8). 게이트
+   * record(#575 단독 규율)와 BYO(남의 끝점)는 이 인자를 넘기지 않아 직렬 그대로다.
+   */
+  concurrency?: number,
 ): Promise<IncrementalResponse> {
   validateRegistry(request.registry);
   const budget = request.budget ?? DEFAULT_CONTEXT_BUDGET;
   const response: IncrementalResponse = { add: [], retract: [], proposals: [], held: [] };
-  const total = (request.changes ?? []).length;
+  const changes = request.changes ?? [];
+  const total = changes.length;
   let done = 0;
   const tick = (): void => {
     done += 1;
     onNote?.(done, total);
   };
 
-  for (const change of request.changes ?? []) {
+  type NoteResult = { held: HeldNote } | { outputs: EngineOutput[]; context: ContextEdge[] };
+  // 노트 하나의 추출 — 청크는 노트 안 직렬이다 (AC2: 뒤 청크의 retract 의미 보존).
+  const extractNote = async (change: IncrementalChange): Promise<NoteResult> => {
     const context = (request.context ?? []).filter((e) => e.note === change.note);
     let chunks: string[];
     try {
       chunks = splitDiff(change.diff, budget);
     } catch (e) {
-      response.held.push({ note: change.note, reason: (e as Error).message });
-      tick();
-      continue;
+      return { held: heldFromSplitFailure(change.note, e) }; // 분할 실패 = 영구 (ISSUE-852)
     }
 
     const outputs: EngineOutput[] = [];
@@ -499,14 +631,23 @@ export async function extractIncremental(
       }
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
-      // 그 노트만 보류 — 다른 노트의 처리는 계속된다 (AC8·AC11)
-      response.held.push({ note: change.note, reason: e.problems.join(" · ") });
-      tick();
-      continue;
+      // 그 노트만 보류 — 다른 노트의 처리는 계속된다 (AC8·AC11 · ISSUE-855 AC3)
+      return { held: { note: change.note, reason: e.problems.join(" · ") } };
     }
+    return { outputs, context };
+  };
 
-    mergeOutputs(response, outputs, change.note, context);
-    tick();
+  const results = await mapNotePool(changes, clampExtractConcurrency(concurrency, 1), async (change) => {
+    const result = await extractNote(change);
+    tick(); // 닫힘(진행 보고)은 완료 순 — 병합은 아래에서 입력 순으로 수렴한다
+    return result;
+  });
+
+  for (const [i, change] of changes.entries()) {
+    const result = results[i];
+    if (result === undefined) throw new HubError(500, ["동시 실행 결과 누락 — 도달 불가"]);
+    if ("held" in result) response.held.push(result.held);
+    else mergeOutputs(response, result.outputs, change.note, result.context);
   }
   return response;
 }
@@ -544,13 +685,32 @@ function mergeOutputs(
       seenRetracts.add(key);
       response.retract.push({ s: r.s, v: r.v, o: r.o, note });
     }
-    for (const p of out.proposals) {
-      const key = `${p.verbRaw}\u0000${note}`;
-      if (seenProposals.has(key)) continue;
-      seenProposals.add(key);
-      response.proposals.push({ verbRaw: p.verbRaw, superclassHint: p.superclass, note });
-    }
+    for (const p of out.proposals) pushObservation(response.proposals, seenProposals, p, note);
   }
+}
+
+// 관측 적재 — 증분·재색인 공용. 같은 (원문, 노트)는 한 관측이고 끝점 쌍만 더한다 (ISSUE-853) —
+// 관측 수(승격 임계의 분모)는 무변. 재색인도 쌍을 싣는다 (ISSUE-857): 최초 색인 길에서 폴백
+// 엣지↔동사 원문 귀속이 끊기면 승격 패스가 근거 없이 서게 된다.
+function pushObservation(proposals: Observation[], seen: Set<string>, p: RawProposal, note: string): void {
+  const key = `${p.verbRaw}\u0000${note}`;
+  const pair = p.s !== undefined && p.o !== undefined ? { s: p.s, o: p.o } : null;
+  if (seen.has(key)) {
+    if (pair !== null) {
+      const existing = proposals.find((q) => q.verbRaw === p.verbRaw && q.note === note);
+      if (existing && !(existing.pairs ?? []).some((x) => x.s === pair.s && x.o === pair.o)) {
+        existing.pairs = [...(existing.pairs ?? []), pair];
+      }
+    }
+    return;
+  }
+  seen.add(key);
+  proposals.push({
+    verbRaw: p.verbRaw,
+    superclassHint: p.superclass,
+    note,
+    ...(pair !== null ? { pairs: [pair] } : {}),
+  });
 }
 
 // ---- API2 — POST /v1/extract/reindex ----
@@ -578,6 +738,11 @@ export async function extractReindex(
   request: ReindexRequest,
   /** 진행 보고 (ISSUE-487 F6) — 노트 하나가 닫힐 때마다 부른다(보류도 닫힘이다: 막대가 멈추면 안 된다). */
   onNote?: (done: number, total: number) => void,
+  /**
+   * 노트 동시성 (ISSUE-855) — 기본 1(직렬). 서빙 허브만 올린다(기본 4 · 상한 8). 게이트
+   * record(#575 단독 규율)와 BYO(남의 끝점)는 이 인자를 넘기지 않아 직렬 그대로다.
+   */
+  concurrency?: number,
 ): Promise<ReindexResponse> {
   validateRegistry(request.registry);
   const budget = request.budget ?? DEFAULT_CONTEXT_BUDGET;
@@ -589,21 +754,22 @@ export async function extractReindex(
   };
   const seenEdges = new Set<string>();
   const seenProposals = new Set<string>();
-  const total = (request.notes ?? []).length;
+  const notes = request.notes ?? [];
+  const total = notes.length;
   let done = 0;
   const tick = (): void => {
     done += 1;
     onNote?.(done, total);
   };
 
-  for (const { note, body } of request.notes ?? []) {
+  type NoteResult = { held: HeldNote } | { outputs: EngineOutput[] };
+  // 노트 하나의 추출 — 청크는 노트 안 직렬이다 (AC2).
+  const extractNote = async ({ note, body }: ReindexNote): Promise<NoteResult> => {
     let chunks: string[];
     try {
       chunks = splitBody(body, budget);
     } catch (e) {
-      response.held.push({ note, reason: (e as Error).message });
-      tick();
-      continue;
+      return { held: heldFromSplitFailure(note, e) }; // 분할 실패 = 영구 (ISSUE-852)
     }
 
     const outputs: EngineOutput[] = [];
@@ -615,12 +781,26 @@ export async function extractReindex(
       }
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
-      response.held.push({ note, reason: e.problems.join(" · ") });
-      tick();
+      return { held: { note, reason: e.problems.join(" · ") } };
+    }
+    return { outputs };
+  };
+
+  const results = await mapNotePool(notes, clampExtractConcurrency(concurrency, 1), async (noteInput) => {
+    const result = await extractNote(noteInput);
+    tick(); // 닫힘(진행 보고)은 완료 순 — 병합은 아래에서 입력 순으로 수렴한다
+    return result;
+  });
+
+  for (const [i, { note }] of notes.entries()) {
+    const result = results[i];
+    if (result === undefined) throw new HubError(500, ["동시 실행 결과 누락 — 도달 불가"]);
+    if ("held" in result) {
+      response.held.push(result.held);
       continue;
     }
 
-    for (const out of outputs) {
+    for (const out of result.outputs) {
       // 재색인에 철회는 없다 — 전체 재생성이므로 엔진의 retracts 는 버린다
       for (const e of out.edges) {
         const key = `${note}\u0000${edgeKey(e)}`;
@@ -636,14 +816,8 @@ export async function extractReindex(
           src: { note, origin: "extract" },
         });
       }
-      for (const p of out.proposals) {
-        const key = `${p.verbRaw}\u0000${note}`;
-        if (seenProposals.has(key)) continue;
-        seenProposals.add(key);
-        response.proposals.push({ verbRaw: p.verbRaw, superclassHint: p.superclass, note });
-      }
+      for (const p of out.proposals) pushObservation(response.proposals, seenProposals, p, note);
     }
-    tick();
   }
   return response;
 }

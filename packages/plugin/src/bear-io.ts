@@ -2,6 +2,7 @@
 // Bear DB 에는 결코 쓰지 않는다 — 이 모듈의 파일 연산은 readFile 하나뿐이다 (AC2).
 // 다른 플랫폼에서는 기능 자체가 비노출이고(AC4 — 게이트), DB 부재는 무해한 안내다.
 import { BEAR_DB_RELATIVE_PATH } from "./core.js";
+import { nodeRequire } from "./node-bridge.js";
 
 export interface BearFs {
   readFile(path: string): Promise<Uint8Array>;
@@ -10,14 +11,6 @@ export interface BearFs {
 interface NodeLike {
   platform?: string;
   homedir?: () => string;
-}
-
-function nodeRequire(): ((m: string) => unknown) | null {
-  // window 기준 — 옵시디언 팝아웃 호환 규약(globalThis 비사용). 창이 없는 런타임(테스트·모바일
-  // 꼴)은 typeof 가드가 거짓으로 걸러 비노출로 선다.
-  if (typeof window === "undefined") return null;
-  const req = (window as unknown as { require?: (m: string) => unknown }).require;
-  return typeof req === "function" ? req : null;
 }
 
 /** macOS 데스크톱인가 — 아니면 Bear 기능은 비노출이다 (AC4). 주입은 테스트 자리다. */
@@ -31,6 +24,13 @@ export function isMacDesktop(platform?: string): boolean {
     return false;
   }
 }
+
+/**
+ * Bear 소스의 `root` 센티널 — Bear 는 폴더가 아니라 **고정된 로컬 DB** 라 고를 경로가 없고,
+ * 수집 시점에 홈을 붙여 푼다. ⚠️ 이것은 **저장값**이다(data.json 에 이 글자가 그대로 앉는다):
+ * 바꾸면 이미 등록된 Bear 소스가 길을 잃으므로, 화면에 내는 말은 `P.bearDefaultRoot` 가 따로 진다.
+ */
+export const BEAR_DEFAULT_ROOT = "(기본 자리)";
 
 /** Bear DB 절대 경로 — 홈 디렉터리 + 고정 상대 경로. */
 export function bearDbPath(homedir: string): string {

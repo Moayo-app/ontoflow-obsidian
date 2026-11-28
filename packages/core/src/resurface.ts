@@ -3,7 +3,7 @@
 // 그래프는 같은 산출(AC1). 이 모듈은 읽기 전용이다: 해소는 기계가 하지 않는다 — 산출은
 // 리뷰 큐(사용자 판정 대기)와 리포트 노트뿐이고, 철회는 사용자 승인 경로만 지난다 (AC2).
 import type { Registry } from "./registry.js";
-import { resolveHome, type FileIo, type GraphStore } from "./store.js";
+import { idFloorAt, resolveHome, type FileIo, type GraphStore } from "./store.js";
 
 export class ResurfaceError extends Error {
   constructor(readonly problems: string[]) {
@@ -143,9 +143,46 @@ export function findContradictions(store: GraphStore, registry: Registry): Resur
 
 /** 얇은 출처 허브의 문턱 — 연결은 이만큼인데 출처 노트가 하나뿐이면 묻는다. */
 export const GAP_HUB_DEGREE = 5;
+/**
+ * 저장소류 소스 kind (#798 — #797 판정 「소스 꼴별 문턱」). 코드 포지의 수집물(이슈·위키)은
+ * 「항목 1건 = 출처 노트 1장」이 구조라, 얇은출처 문턱의 vault 전제(출처 1 = 받침 부재)가
+ * 서지 않는다 — 실측(2026-11-27): GitHub 저장소 1개 계정에서 비어있는 자리 1,524 전건 발화.
+ * jira 등 다른 API 소스의 편입은 같은 과발화 실측이 설 때 재론한다
+ * (fixtures/resurface-gate/README 「문턱」 표가 재론 자리다).
+ */
+export const REPO_SOURCE_KINDS: readonly string[] = ["github", "gitlab"];
+/** 저장소류 출처뿐인 노드의 얇은출처 문턱 — 항목 하나가 관계 여럿을 싣는 꼴이 정상이라 노트류(5)보다 높다. */
+export const GAP_HUB_DEGREE_REPO = 20;
 /** 섬 판정 — 본 그래프가 이만큼 자랐을 때, 이 이하 크기의 성분은 섬이다. */
 export const GAP_MAIN_SIZE = 5;
 export const GAP_ISLAND_SIZE = 2;
+
+/**
+ * 출처 노트의 소스 kind — `<sourceId>:/<경로>` 접두(source-links sourceLinkOf 와 같은 꼴)에서
+ * 결정론으로 유도한다. 복수 닻 소스 id(`github--<slug>`)는 `--` 앞이 kind 다. 접두가 없으면
+ * null — 플러그인 vault 노트(노트류)다.
+ */
+function sourceKindOfNote(note: string): string | null {
+  const sep = note.indexOf(":/");
+  if (sep <= 0) return null;
+  const sourceId = note.slice(0, sep);
+  const dash = sourceId.indexOf("--");
+  return dash < 0 ? sourceId : sourceId.slice(0, dash);
+}
+
+/**
+ * 저장소류 출처뿐인가 — 노트류 출처가 하나라도 있으면 노트류 문턱이다(「노트가 받친다」는
+ * 진단의 뜻 그대로). 출처를 유도할 수 없는 노드(출처 0·접두 없음)도 노트류 폴백이다 —
+ * 예외 없이 기본 문턱으로 선다.
+ */
+function repoShapedOnly(srcNotes: Set<string> | undefined): boolean {
+  if (srcNotes === undefined || srcNotes.size === 0) return false;
+  for (const n of srcNotes) {
+    const kind = sourceKindOfNote(n);
+    if (kind === null || !REPO_SOURCE_KINDS.includes(kind)) return false;
+  }
+  return true;
+}
 
 export function findGaps(store: GraphStore): ResurfaceFinding[] {
   const out: ResurfaceFinding[] = [];
@@ -168,7 +205,9 @@ export function findGaps(store: GraphStore): ResurfaceFinding[] {
   // 얇은출처 허브(차수 내림차순)가 앞, 섬(이름순)이 뒤. 결정론(AC1)은 그대로다.
   const hubs: { name: string; d: number }[] = [];
   for (const [name, d] of [...degree.entries()].sort()) {
-    if (d >= GAP_HUB_DEGREE && (notes.get(name)?.size ?? 0) <= 1) hubs.push({ name, d });
+    // 소스 꼴별 문턱 (#798) — 저장소류 출처뿐인 노드는 높은 문턱을 받는다. 결정론(AC1) 그대로.
+    const floor = repoShapedOnly(notes.get(name)) ? GAP_HUB_DEGREE_REPO : GAP_HUB_DEGREE;
+    if (d >= floor && (notes.get(name)?.size ?? 0) <= 1) hubs.push({ name, d });
   }
   hubs.sort((a, b) => b.d - a.d || a.name.localeCompare(b.name));
   for (const { name, d } of hubs) {
@@ -279,6 +318,18 @@ export interface ResurfaceDelta {
   topNodes: string[];
   /** 다음 델타의 기준점 — 이번에 본 가장 큰 id. */
   maxUlid: string | null;
+}
+
+/**
+ * 지난 한 주의 델타 ([#675](https://github.com/Moayo-app/OntoFlow/issues/675) ③) — 콘솔
+ * 주간 요약의 분모다. 플러그인 리포트는 「마지막으로 본 id 뒤」를 세지만(파일 옆의 상태가
+ * 그 경계를 든다), 콘솔에는 그 상태가 없다. ⭐ id 가 ulid 라 **시각 자체가 경계**가 된다 —
+ * `idFloorAt(지금 - 7일)` 보다 큰 id 가 곧 이번 주에 생긴 행이다. 상태를 새로 만들지 않는
+ * 것이 이 설계의 전부다: 적을 것이 없으면 어긋날 것도 없다.
+ */
+export function weeklyDelta(store: GraphStore, now: string): ResurfaceDelta {
+  const until = new Date(now).getTime();
+  return deltaSince(store, idFloorAt(until - RESURFACE_PERIOD_MS));
 }
 
 export function deltaSince(store: GraphStore, sinceUlid: string | null): ResurfaceDelta {

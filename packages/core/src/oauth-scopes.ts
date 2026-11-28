@@ -29,3 +29,13 @@ export const ATLASSIAN_ALLOWED_SCOPES = [
 /** Evernote MCP(#98) — 수집은 read 하나, 합성 출고는 create 하나: 분리가 스코프다. */
 export const EVERNOTE_INGEST_ALLOWED_SCOPES = ["read"] as const;
 export const EVERNOTE_SYNTHESIS_ALLOWED_SCOPES = ["create"] as const;
+
+/** Confluence 합성 출고(#617) — 쓰기 하나 + 공간 해석(read:space) + offline_access(refresh
+ * 재료). 수집(atlassian — 읽기 전용)과 자격증명·스코프로 분리다: OneNote·Evernote 선례의
+ * Atlassian 판(표면 +0 꼴 — moayo-hq#279 재론 기록). read:page 는 요청 밖 — 쓰기 자격으로
+ * 읽지 않는다. */
+export const CONFLUENCE_SYNTHESIS_ALLOWED_SCOPES = [
+  "write:page:confluence",
+  "read:space:confluence",
+  "offline_access",
+] as const;

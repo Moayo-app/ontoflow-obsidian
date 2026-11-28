@@ -14,6 +14,7 @@ export type Destination =
   | "onenote-synthesis"
   | "evernote"
   | "evernote-synthesis"
+  | "confluence-synthesis"
   | "gdrive"
   | "dropbox"
   | "gitlab"

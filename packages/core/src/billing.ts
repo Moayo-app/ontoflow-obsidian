@@ -27,7 +27,7 @@ import {
 // `Subscription.plan` · `ConsoleView.plan` 이 이 타입을 싣는다 — 이 모듈의 공개 표면에
 // 올라오므로 여기서 함께 수출한다 (호출자가 `plans.js` 를 따로 알 필요가 없다).
 export type { BillingInterval, Plan, PlanId } from "./plans.js";
-export { CREDIT_PACK } from "./plans.js"; // 팩 상수 — 콘솔·허브가 billing 표면 하나로 읽는다
+export { CREDIT_PACK, CREDIT_CHARS } from "./plans.js"; // 팩·크레딧 상수 — 콘솔·허브가 billing 표면 하나로 읽는다
 
 export class BillingError extends Error {
   constructor(
@@ -362,6 +362,12 @@ export interface Subscription {
    */
   cancelAtPeriodEnd?: boolean;
   /**
+   * 지불한 기간의 끝 (ISSUE-843) — 「다음 결제 {날짜}」·「{날짜}까지 유지」의 근거다.
+   * 구독 웹훅이 말하면 그 말이 정본이고, 말하지 않는 이벤트(주문 등)는 보존한다.
+   * 없으면 화면은 날짜 토막을 **아예 그리지 않는다** — 추측한 날짜를 내지 않는다.
+   */
+  currentPeriodEnd?: string;
+  /**
    * 가격판 코호트 (ISSUE-242 AC9 — 제8조⑦) — 구독 **생성** 시의 plans.ts 판이 찍히고, 갱신·
    * 좌석 변경·상태 전이가 바꾸지 않는다: 출시 가격이 그 코호트에 영구라는 약속의 기록이다
    * (워크스페이스 멤버 단가 동일 적용 — #211 Q6). 칸 부재 = 출시 코호트(cohortOf).
@@ -555,6 +561,23 @@ export interface PolarEvent {
     created_at?: string;
     /** 기간 말 해지 표식 (ISSUE-432) — 우리 해지 PATCH 의 에코가 참으로 실어 온다. */
     cancel_at_period_end?: boolean;
+    /**
+     * 지불한 기간의 끝 (ISSUE-843) — 화면의 「다음 결제 {날짜}」 근거. Polar OpenAPI
+     * `Subscription.current_period_end`(nullable) — 구독 이벤트에만 실리고 주문(Order)엔
+     * 없다: 없으면 기존 값을 보존한다(`cancel_at_period_end` 의 그 규율).
+     */
+    current_period_end?: string | null;
+    /**
+     * 주문이 **결제됐는가** (보안 리뷰 P8a ①) — Polar `Order` 의 **필수 필드**다
+     * (실측: OpenAPI `Order.required` 에 `status`·`paid` 가 둘 다 있다).
+     * 그래서 **없는 것과 거짓인 것이 다르다**: 없으면 꼴을 모르는 것이고, 거짓이면 안 낸 것이다.
+     */
+    paid?: boolean;
+    /** 할인 뒤·세금 전 실결제액(센트) — 환불이 돌려줄 금액의 축. */
+    net_amount?: number;
+    /** 단가 기반 가격의 수량 — 우리 팩은 고정가 단일이라 null 로 온다(아래 주석). */
+    units?: number | null;
+    currency?: string;
   };
 }
 
@@ -779,6 +802,13 @@ export function applySubscriptionEvent(
   // 기간 말 해지 표식 — 에코가 명시하면 그 말이 정본이고(참·거짓 모두), 말하지 않으면 보존한다.
   const cancelAtPeriodEnd =
     data.cancel_at_period_end ?? (inherited?.cancelAtPeriodEnd === true ? true : undefined);
+  // 기간 끝 (ISSUE-843) — 같은 규율: 말하면 정본(빈 값·null 은 「없음」), 말하지 않으면 보존.
+  const currentPeriodEnd =
+    data.current_period_end === undefined
+      ? inherited?.currentPeriodEnd
+      : typeof data.current_period_end === "string" && data.current_period_end !== ""
+        ? data.current_period_end
+        : undefined;
   return {
     applied: true,
     subscription: {
@@ -795,6 +825,7 @@ export function applySubscriptionEvent(
       ...(interval === undefined ? {} : { interval }),
       ...pendingKept,
       ...(cancelAtPeriodEnd === true ? { cancelAtPeriodEnd: true } : {}),
+      ...(currentPeriodEnd === undefined ? {} : { currentPeriodEnd }),
     },
   };
 }
@@ -861,6 +892,10 @@ export interface PackWebhookOutcome {
   pack?: CreditPack;
   /** `order.refunded` — 환불된 주문의 팩을 회수한다. */
   refundedPackId?: string;
+  /** 결제가 서지 않아 적립하지 않았다 — 호출처가 **로그로 남긴다**(조용한 무시 0). */
+  skipped?: "unpaid";
+  /** 결제 사실을 읽을 수 없는 꼴이라 **옛 동작으로** 적립했다 — 역시 로그에 선다. */
+  settlementUnknown?: boolean;
 }
 
 export function applyPackOrderEvent(event: PolarEvent, now: string): PackWebhookOutcome {
@@ -877,8 +912,47 @@ export function applyPackOrderEvent(event: PolarEvent, now: string): PackWebhook
     throw new BillingError(422, ["팩 주문 웹훅에 주문 id·계정 id 가 없습니다 — 체크아웃 metadata 왕복이 계약입니다"]);
   }
   if (event.type === "order.refunded") return { applied: true, ownerId, refundedPackId: id };
-  if (event.type === "order.created") return { applied: true, ownerId, pack: newCreditPack(id, now) };
+
+  // ⛔ **적립의 방아쇠가 틀렸었다** (보안 리뷰 P8a ①): `order.created` 는 Polar 문서 그대로
+  //    「새 주문이 **생겼다**」이고, 결제됐다는 뜻이 아니다. 결제된 주문에는 `order.paid` 가
+  //    따로 있다(실측: OpenAPI 의 `WebhookOrderCreatedPayload` = "Sent when a new order is
+  //    created" · `WebhookOrderPaidPayload` = "Sent when an order is paid").
+  //    즉 **결제가 서지 않은 주문도 1,000크레딧을 받았다.**
+  // ⇒ 둘 다 받되 **결제 사실을 본다**. 같은 주문 id 는 허브가 한 번만 적재하므로(멱등) 두
+  //   이벤트가 다 와도 적립은 한 번이다.
+  if (event.type === "order.paid" || event.type === "order.created") {
+    const settled = orderSettled(data);
+    // ⚠️ **없는 것과 거짓인 것을 가른다.** 서명을 지난 본문만 여기 오므로(위조 0), 필드가
+    //    아예 없는 것은 「공격」이 아니라 「꼴을 모른다」다 — 그때 막으면 **돈을 낸 고객이
+    //    빈손이 된다**. 모르면 옛 동작(적립)을 유지하되, 호출처가 그것을 로그로 드러낸다.
+    if (settled === false) return { applied: true, ownerId, skipped: "unpaid" };
+    return {
+      applied: true,
+      ownerId,
+      pack: newCreditPack(id, now, paidAmountOf(data)),
+      ...(settled === null ? { settlementUnknown: true } : {}),
+    };
+  }
   return { applied: false }; // order.updated 등 — 적재·회수 둘 다 아니다
+}
+
+/** 결제가 섰는가 — `true`/`false`/**`null`(꼴을 모른다)** 셋이다. */
+function orderSettled(data: PolarEvent["data"]): boolean | null {
+  if (typeof data.paid === "boolean") return data.paid;
+  if (typeof data.status === "string") {
+    // 일부 환불이 난 주문도 **결제는 섰다** — 회수는 order.refunded 축이 따로 진다.
+    return data.status === "paid" || data.status === "partially_refunded";
+  }
+  return null;
+}
+
+/** 실결제액 — 금액과 통화가 **둘 다** 있을 때만 믿는다(한쪽만 있으면 환불 금액을 못 만든다). */
+function paidAmountOf(data: PolarEvent["data"]): { netAmount: number; currency: string } | undefined {
+  const amount = data.net_amount;
+  const currency = data.currency;
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) return undefined;
+  if (typeof currency !== "string" || currency.length === 0) return undefined;
+  return { netAmount: Math.trunc(amount), currency };
 }
 
 export async function handlePolarPackWebhook(
@@ -975,8 +1049,26 @@ export interface UsageRecord {
   period: string;
   /** 이 달에 월 지급분에서 소비한 크레딧. */
   credits: number;
-  /** 이 달에 과금된 노트 → 크레딧 — 같은 달 재추출은 여기 있으면 0 이다. */
+  /**
+   * 이 달에 과금된 노트 → 크레딧 — 같은 달 재추출은 여기 있으면 0 이다.
+   *
+   * ⛔ **키는 노트 경로였다**(보안 리뷰 P2 ①). 옵시디언 vault 의 경로는 곧 **제목**이라, 보관 0
+   *    을 내건 허브의 DB 에 「이 사람이 이 달에 무엇을 썼나」가 평문으로 쌓였다 — 내용은 안
+   *    남기면서 목차를 남긴 꼴이다.
+   * ⇒ 키는 이제 `usageNoteKey(noteKeySalt, 경로)` 의 HMAC 이다. 유지권 판정은 **같은 입력이
+   *   같은 키를 낸다**는 성질만 쓰므로 그대로 서고, 평문 제목은 사라진다.
+   */
   chargedNotes: Record<string, number>;
+  /**
+   * 유지권 키의 솔트 — 이 지갑의 것이다 (P2 ①).
+   *
+   * ⭐ **지갑에 두는 것이 설계다**: 지키려는 데이터(`chargedNotes`) 옆에 살아서, 탈퇴로 지갑이
+   *    지워지면 키를 되맞출 재료도 함께 사라진다(`removeUsage`). 서버 전역 비밀이 아니므로
+   *    배포 설정이 늘지 않고, 한 지갑의 유출이 다른 지갑을 풀지 못한다.
+   * ⚠️ 달이 바뀌어도 **보존된다** — 주기 리셋이 `{ ...usage }` 를 펼치기 때문이다. 유지권이
+   *    달 안에서만 의미를 가지므로 보존 여부가 판정을 바꾸지는 않는다.
+   */
+  noteKeySalt?: string;
   lastAt: string | null;
   /** 최초 전체 색인 완주 시각 — 사용자 데이터베이스당 영구 1회 (AC7 · 소비 0). */
   initialIndexAt: string | null;
@@ -1015,12 +1107,33 @@ export interface CreditPack {
   credits: number;
   remaining: number;
   expiresAt: string;
+  /**
+   * **실제로 결제된 금액**(센트) — 환불이 이것을 돌려준다 (보안 리뷰 P8a ②).
+   *
+   * ⛔ 전에는 환불이 `CREDIT_PACK.usd * 100` 상수를 보냈다. 할인·쿠폰·다른 통화로 그보다 적게
+   *    받은 주문도 **$15 를 돌려주는** 꼴이라, 차액이 그대로 손실이었다.
+   * Polar `Order.net_amount` 다 — 「할인 뒤·세금 전」이고, 환불 API 가 받는 금액의 축과 같다
+   *    (실측: OpenAPI `RefundCreate.amount` = 「Amount to refund in cents」 ·
+   *    `Order.refundable_amount` = 「net, before taxes」).
+   * ⚠️ 선택 필드다 — 이 변경 **전에 산 팩에는 없다**. 그때는 상수 폴백이고, 그 폴백이 바로
+   *    위의 결함이므로 로그로 드러낸다(조용한 상수 복귀가 가장 나쁘다).
+   */
+  netAmount?: number;
+  /** 결제 통화 — 금액과 짝이다. 둘 중 하나만 있으면 금액을 믿지 않는다. */
+  currency?: string;
 }
 
-export function newCreditPack(id: string, now: string): CreditPack {
+export function newCreditPack(id: string, now: string, paid?: { netAmount: number; currency: string }): CreditPack {
   const expires = new Date(Date.parse(now));
   expires.setUTCFullYear(expires.getUTCFullYear() + CREDIT_PACK.validYears);
-  return { id, purchasedAt: now, credits: CREDIT_PACK.credits, remaining: CREDIT_PACK.credits, expiresAt: expires.toISOString() };
+  return {
+    id,
+    purchasedAt: now,
+    credits: CREDIT_PACK.credits,
+    remaining: CREDIT_PACK.credits,
+    expiresAt: expires.toISOString(),
+    ...(paid === undefined ? {} : { netAmount: paid.netAmount, currency: paid.currency }),
+  };
 }
 
 export const packLive = (pack: CreditPack, now: string): boolean =>
@@ -1114,7 +1227,53 @@ export interface ExtractionRequest {
    * 합성의 식별자는 `synthesis:<소스id>` 다 — vault·소스 노트 경로(`<id>:/…`)와 꼴이 달라
    * 충돌이 없고, 「그 달 그 소스 재합성 무소비」가 추출의 유지권과 같은 기구로 선다.
    */
-  notes: { id: string; chars: number }[];
+  notes: BilledNote[];
+}
+
+export interface BilledNote {
+  /** 유지권 장부의 키 — **해시다**(`usageNoteKey`). 평문 경로는 여기 오지 않는다 (P2 ①). */
+  id: string;
+  chars: number;
+  /**
+   * 옛 평문 키 — **읽기 전용 이행 창**이다.
+   *
+   * ⚠️ 이 변경 전 그 달에 이미 과금된 노트는 장부에 **경로 그대로** 들어 있다. 해시 키로만
+   *    찾으면 안 맞아서, 이미 낸 그 달의 노트를 **다시 과금**한다. 그래서 조회만 둘을 다 본다.
+   * ⛔ 쓰기에는 쓰지 않는다 — 새로 적히는 키는 언제나 해시뿐이다. 달이 바뀌면 주기 리셋이
+   *    장부를 비워 평문이 자연히 사라지므로, 이 칸은 그때 지워도 되는 **한 달짜리**다.
+   */
+  legacyId?: string;
+}
+
+/** 유지권 조회 — 해시 키 우선, 없으면 옛 평문 키(이행 창). 쓰기는 언제나 해시다. */
+function chargedFor(charged: Record<string, number>, note: BilledNote): number {
+  const byHash = charged[note.id];
+  if (typeof byHash === "number") return byHash;
+  return (note.legacyId === undefined ? undefined : charged[note.legacyId]) ?? 0;
+}
+
+/**
+ * 유지권 장부의 키 (보안 리뷰 P2 ①) — 지갑 솔트로 HMAC 한다.
+ *
+ * ⭐ 판정이 쓰는 성질은 **「같은 입력이 같은 키를 낸다」 하나뿐**이라, 해시로 바꿔도 유지권은
+ *    한 글자도 달라지지 않는다. 사라지는 것은 허브 DB 에 쌓이던 **평문 제목**이다.
+ * ⚠️ 길이를 줄이지 않는다 — vault 하나의 노트 수가 만 단위라 충돌이 곧 **공짜 과금 면제**다.
+ */
+export async function usageNoteKey(salt: string, notePath: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(salt) as BufferSource,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(notePath) as BufferSource);
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** 새 지갑 솔트 — 지갑이 처음 유지권을 적을 때 선다. */
+export function newNoteKeySalt(): string {
+  return [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 // ---- 사용량 고지 (#193 AC12 — 동반 출고 조건의 알림 축) ----
@@ -1207,8 +1366,8 @@ export function decideCreditSpend(
       // 과금되며, 빈도는 크레딧이 아니라 토큰 버킷의 몫이다 (#353 — 제8조③).
       const nextCharged = { ...(current.chargedNotes ?? {}) };
       for (const note of request.notes) {
-        if ((nextCharged[note.id] ?? 0) > 0) continue;
-        nextCharged[note.id] = creditsForChars(note.chars);
+        if (chargedFor(nextCharged, note) > 0) continue;
+        nextCharged[note.id] = creditsForChars(note.chars); // **쓰기는 해시 키뿐** (P2 ①)
       }
       return {
         allowed: true,
@@ -1226,7 +1385,7 @@ export function decideCreditSpend(
   const seen = new Set<string>(); // 한 요청 안 같은 id 도 한 번만 — 장부(nextCharged)와 같은 규칙 (#441)
   for (const note of request.notes) {
     // 같은 달 같은 노트는 무소비 — 「그 달 그 노트의 최신 유지권」 (#193).
-    if (seen.has(note.id) || (charged[note.id] ?? 0) > 0) continue;
+    if (seen.has(note.id) || chargedFor(charged, note) > 0) continue;
     seen.add(note.id);
     cost += creditsForChars(note.chars);
   }
@@ -1442,6 +1601,8 @@ export interface ConsoleView {
     updatedAt: string | null;
     /** 기간 말 해지 접수 (ISSUE-432) — 활성인데 참이면 화면은 「해지 예정」을 그린다. */
     cancelAtPeriodEnd: boolean;
+    /** 지불한 기간의 끝 (ISSUE-843) — 「다음 결제 {날짜}」의 근거. null = 비표시(추측 0). */
+    currentPeriodEnd: string | null;
   };
   /** 금고의 목적지 연결 — 연결 사실만 든다: 비밀값은 콘솔에 오지 않는다. */
   destinations: Destination[];
@@ -1507,6 +1668,8 @@ export function consoleView(
       status: live ? subscription.status : "free",
       updatedAt: subscription?.updatedAt ?? null,
       cancelAtPeriodEnd: live && subscription.cancelAtPeriodEnd === true,
+      // 기간 끝 (ISSUE-843) — 살아 있는 구독에만: 화면의 「다음 결제 {날짜}」 근거.
+      currentPeriodEnd: live ? (subscription.currentPeriodEnd ?? null) : null,
     },
     // 체납 단계 고지 (ISSUE-242 AC8) — 각 단계 고지가 콘솔에 선다.
     dunning: dunningStage === null ? null : { stage: dunningStage, notice: DUNNING_NOTICES[dunningStage] },
