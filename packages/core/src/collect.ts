@@ -203,7 +203,7 @@ export function wikilinkExcerpts(body: string): Map<string, string> {
   return out;
 }
 
-function wikilinkEdge(s: string, o: string, note: string): EdgeWrite {
+function wikilinkEdge(s: string, o: string, note: string, excerpt?: string): EdgeWrite {
   return {
     s,
     v: FALLBACK_VERB_ID,
@@ -212,6 +212,9 @@ function wikilinkEdge(s: string, o: string, note: string): EdgeWrite {
     fallback: true,
     by: "auto",
     src: { note, origin: "wikilink" },
+    // 근거 발췌 (ISSUE-876) — 타이핑 카드와 같은 값(링크가 선 줄)이 엣지에도 산다: MCP 가
+    // 「이 관계가 정말 그렇게 적혀 있나」를 원문 없이 확인하는 재료다.
+    ...(excerpt !== undefined ? { excerpt } : {}),
   };
 }
 
@@ -224,7 +227,7 @@ function linkDelta(
 ): Pick<CollectedChange, "wikilinkAdds" | "wikilinkRetracts" | "typingProposals"> {
   const oldSet = new Set(oldLinks);
   const newSet = new Set(newLinks);
-  const adds = [...newSet].filter((o) => !oldSet.has(o) && o !== name).map((o) => wikilinkEdge(name, o, note));
+  const adds = [...newSet].filter((o) => !oldSet.has(o) && o !== name).map((o) => wikilinkEdge(name, o, note, excerpts?.get(o)));
   const retracts: EdgeRetract[] = [...oldSet]
     .filter((o) => !newSet.has(o))
     .map((o) => ({ s: name, v: FALLBACK_VERB_ID, o, note }));
@@ -303,7 +306,8 @@ export function collectRename(
   const newLinks = extractWikilinks(body);
   const newName = noteName(to);
   const genuinelyNew = new Set(newLinks.filter((o) => !oldLinks.includes(o)));
-  const adds = newLinks.filter((o) => o !== newName).map((o) => wikilinkEdge(newName, o, to));
+  const excerpts = wikilinkExcerpts(body);
+  const adds = newLinks.filter((o) => o !== newName).map((o) => wikilinkEdge(newName, o, to, excerpts.get(o)));
   return {
     note: to,
     kind: "renamed",
@@ -313,7 +317,7 @@ export function collectRename(
     wikilinkRetracts: oldLinks.map((o) => ({ s: noteName(from), v: FALLBACK_VERB_ID, o, note: from })),
     typingProposals: adds
       .filter((e) => genuinelyNew.has(e.o))
-      .map((e) => typingProposal(e.s, e.o, to, wikilinkExcerpts(body))),
+      .map((e) => typingProposal(e.s, e.o, to, excerpts)),
   };
 }
 

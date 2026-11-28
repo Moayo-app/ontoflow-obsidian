@@ -90,7 +90,16 @@ export interface EdgeWrite {
   fallback: boolean;
   by: "auto" | "user";
   src: { note: string | null; origin: "extract" | "wikilink" | "manual" };
+  /**
+   * 근거 발췌 (ISSUE-876) — 그 관계가 적힌 원문 줄. 위키링크 엣지만 싣는다(링크가 선 줄 ·
+   * #853 이 수집 때 계산한 값 그대로). 추출 엣지엔 없다 — 근거를 지어 싣지 않는다.
+   * 없으면 같은 노트·같은 s·o 의 위키링크 엣지가 가진 발췌를 잇는다(타이핑 확정이 폴백을 바꿀 때).
+   */
+  excerpt?: string;
 }
+
+/** 엣지 발췌 상한 (ISSUE-876) — 노트 전문이 엣지로 새지 않게. 넘으면 자르고 「…」. */
+export const EDGE_EXCERPT_CAP = 300;
 
 export interface EdgeRetract {
   s: string;
@@ -128,9 +137,11 @@ CREATE TABLE edges(
   by TEXT NOT NULL CHECK(by IN ('auto','user')),
   src_note TEXT,
   src_lost INTEGER NOT NULL DEFAULT 0,
-  origin TEXT NOT NULL CHECK(origin IN ('extract','wikilink','manual'))
+  origin TEXT NOT NULL CHECK(origin IN ('extract','wikilink','manual')),
+  excerpt TEXT
 );
 CREATE UNIQUE INDEX ux_edges_logical ON edges(s, v, o, src_note);
+CREATE INDEX ix_edges_o ON edges(o);
 CREATE TABLE projections(
   dest TEXT NOT NULL CHECK(dest IN ('notion','postgres')),
   local_id TEXT NOT NULL, remote_id TEXT NOT NULL, synced_at TEXT NOT NULL,
@@ -145,6 +156,9 @@ CREATE TABLE IF NOT EXISTS shares(
   PRIMARY KEY(kind, ref)
 );
 `;
+// ix_edges_o (ISSUE-883) — 「이 노드에 닿은 엣지」는 거의 늘 `e.s = ? OR e.o = ?` 꼴인데, s 는
+// ux_edges_logical 의 머리가 받지만 o 를 받을 인덱스가 없어 OR 전체가 풀 스캔이 됐다. 검색의
+// 차수 계산은 그것을 **걸린 노드마다** 되풀이해 노드 2만·걸린 노드 1만에서 26초였다(인덱스 10 ms).
 // 스펙 발췌 밖 추가 넷, 전부 가산적이다: edges.src_lost 는 출처 소실 표시(이슈 AC3 —
 // by:user 보존의 표시 자리), ux_edges_logical 은 같은 노트의 같은 트리플 중복 방지,
 // distinctions 는 정규화(#9)의 사용자 분리 판정 박제 — 같은 쌍 재병합 제안 0 의 근거다.
@@ -253,6 +267,23 @@ function newDb(SQL: SqlJsStatic): Database {
   return db;
 }
 
+/**
+ * 디스크에서 연 정본의 가산 마이그레이션 — 옛 정본도 그대로 연다 (스키마 버전 1 유지).
+ * distinctions·shares 테이블, ix_edges_o 인덱스(ISSUE-883 — 행 무변, 디스크엔 다음 persist 때
+ * 실린다). 디스크에서 다시 여는 자리(persist 의 되돌림 포함)는 전부 이것을 지난다.
+ */
+function addAdditive(db: Database): Database {
+  db.exec("CREATE TABLE IF NOT EXISTS distinctions(a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(a, b))");
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS shares(kind TEXT NOT NULL CHECK(kind IN ('note','node')), ref TEXT NOT NULL, shared_at TEXT NOT NULL, PRIMARY KEY(kind, ref))",
+  );
+  db.exec("CREATE INDEX IF NOT EXISTS ix_edges_o ON edges(o)");
+  // edges.excerpt (ISSUE-876) — sqlite 엔 ADD COLUMN IF NOT EXISTS 가 없어 칸 목록을 보고 더한다.
+  const cols = db.exec("PRAGMA table_info(edges)")[0]?.values.map((r) => r[1]) ?? [];
+  if (!cols.includes("excerpt")) db.exec("ALTER TABLE edges ADD COLUMN excerpt TEXT");
+  return db;
+}
+
 // vault 를 연다 — 그래프 홈(기본 `.ontoflow/`)과 정본·씨앗 등록부가 없으면 만든다 (설계 결정 ⓐ).
 export async function openVault(io: FileIo, vaultDir: string): Promise<GraphStore> {
   const SQL = await loadSqlJs();
@@ -278,13 +309,7 @@ export async function openVault(io: FileIo, vaultDir: string): Promise<GraphStor
     path: dbPath,
   };
   if (bytes) {
-    // 가산 마이그레이션 — distinctions·shares 이전의 정본도 그대로 연다 (스키마 버전 1 유지).
-    store.db.exec(
-      "CREATE TABLE IF NOT EXISTS distinctions(a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(a, b))",
-    );
-    store.db.exec(
-      "CREATE TABLE IF NOT EXISTS shares(kind TEXT NOT NULL CHECK(kind IN ('note','node')), ref TEXT NOT NULL, shared_at TEXT NOT NULL, PRIMARY KEY(kind, ref))",
-    );
+    addAdditive(store.db);
   } else {
     await persist(store);
   }
@@ -303,7 +328,7 @@ async function persist(store: GraphStore): Promise<void> {
     const SQL = await loadSqlJs();
     const disk = await store.io.readBinary(store.path);
     store.db.close();
-    store.db = disk ? new SQL.Database(disk) : newDb(SQL);
+    store.db = disk ? addAdditive(new SQL.Database(disk)) : newDb(SQL);
     throw e;
   }
 }
@@ -378,20 +403,22 @@ export async function applyPatch(
         "SELECT id, by FROM edges WHERE s = ? AND v = ? AND o = ? AND src_note IS ?",
         [s, e.v, o, e.src.note],
       );
+      const excerpt = edgeExcerpt(db, e, s, o);
       if (existing) {
         if (existing.by === "user" && e.by === "auto") {
           result.skipped++;
           continue;
         }
+        // 발췌는 덮지 않고 잇는다 — 새 값이 없으면 있던 값이 남는다.
         db.run(
-          "UPDATE edges SET confidence = ?, fallback = ?, by = ?, origin = ?, src_lost = 0 WHERE id = ?",
-          [e.confidence, e.fallback ? 1 : 0, e.by, e.src.origin, existing.id as string],
+          "UPDATE edges SET confidence = ?, fallback = ?, by = ?, origin = ?, src_lost = 0, excerpt = COALESCE(?, excerpt) WHERE id = ?",
+          [e.confidence, e.fallback ? 1 : 0, e.by, e.src.origin, excerpt, existing.id as string],
         );
         result.updated++;
       } else {
         db.run(
-          "INSERT INTO edges(id, s, v, o, confidence, fallback, by, src_note, origin) VALUES (?,?,?,?,?,?,?,?,?)",
-          [ulid(), s, e.v, o, e.confidence, e.fallback ? 1 : 0, e.by, e.src.note, e.src.origin],
+          "INSERT INTO edges(id, s, v, o, confidence, fallback, by, src_note, origin, excerpt) VALUES (?,?,?,?,?,?,?,?,?,?)",
+          [ulid(), s, e.v, o, e.confidence, e.fallback ? 1 : 0, e.by, e.src.note, e.src.origin, excerpt],
         );
         result.added++;
       }
@@ -416,6 +443,25 @@ export async function applyPatch(
   }
   await persist(store);
   return result;
+}
+
+/**
+ * 쓸 발췌 (ISSUE-876) — 위키링크 엣지만. 실린 값이 있으면 상한으로 자르고, 없으면 같은 노트의
+ * 같은 s·o 위키링크 엣지(대개 지금 교체되는 폴백 — 패치는 추가를 철회보다 먼저 돈다)에서 잇는다.
+ * 추출·수동 엣지는 늘 null 이다: 같은 줄이라도 그 동사의 근거라는 보장이 없다.
+ */
+function edgeExcerpt(db: Database, e: EdgeWrite, s: string, o: string): string | null {
+  if (e.src.origin !== "wikilink") return null;
+  const raw = e.excerpt?.trim();
+  if (raw !== undefined && raw !== "") {
+    return raw.length > EDGE_EXCERPT_CAP ? `${raw.slice(0, EDGE_EXCERPT_CAP)}…` : raw;
+  }
+  const inherited = one(
+    db,
+    "SELECT excerpt FROM edges WHERE s = ? AND o = ? AND src_note IS ? AND origin = 'wikilink' AND excerpt IS NOT NULL LIMIT 1",
+    [s, o, e.src.note],
+  );
+  return (inherited?.excerpt as string | undefined) ?? null;
 }
 
 /**

@@ -103,6 +103,11 @@ export interface CanonicalDump {
     src_note: string | null;
     src_lost: number;
     origin: string;
+    /**
+     * 근거 발췌 (ISSUE-876) — 위키링크 엣지의 원문 줄. 옛 덤프(옛 플러그인)엔 칸 자체가 없다:
+     * 부재는 「모른다」이지 「없다」가 아니라서, flush 가 PG 에 있던 값을 잇는다.
+     */
+    excerpt?: string | null;
   }[];
   distinctions: { a: string; b: string }[];
   projections: { dest: string; local_id: string; remote_id: string; synced_at: string }[];
@@ -132,7 +137,7 @@ export function dumpCanonical(store: GraphStore, registry: Registry, rev: number
     aliases: rows(store, "SELECT node_id, alias FROM aliases ORDER BY node_id, alias") as CanonicalDump["aliases"],
     edges: rows(
       store,
-      "SELECT id, s, v, o, confidence, fallback, by, src_note, src_lost, origin FROM edges ORDER BY id",
+      "SELECT id, s, v, o, confidence, fallback, by, src_note, src_lost, origin, excerpt FROM edges ORDER BY id",
     ) as CanonicalDump["edges"],
     distinctions: rows(store, "SELECT a, b FROM distinctions ORDER BY a, b") as CanonicalDump["distinctions"],
     projections: rows(
@@ -225,8 +230,8 @@ export async function restoreCanonical(
     for (const a of dump.aliases) db.run("INSERT INTO aliases(node_id, alias) VALUES (?,?)", [a.node_id, a.alias]);
     for (const e of dump.edges) {
       db.run(
-        "INSERT INTO edges(id, s, v, o, confidence, fallback, by, src_note, src_lost, origin) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        [e.id, e.s, e.v, e.o, e.confidence, e.fallback, e.by, e.src_note, e.src_lost, e.origin],
+        "INSERT INTO edges(id, s, v, o, confidence, fallback, by, src_note, src_lost, origin, excerpt) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        [e.id, e.s, e.v, e.o, e.confidence, e.fallback, e.by, e.src_note, e.src_lost, e.origin, e.excerpt ?? null],
       );
     }
     for (const d of dump.distinctions) db.run("INSERT INTO distinctions(a, b) VALUES (?,?)", [d.a, d.b]);
@@ -245,6 +250,8 @@ export async function restoreCanonical(
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
+    // 실패한 작업본도 닫는다 (ISSUE-882) — 호출자에게 돌아가지 않는 작업본은 닫을 사람이 없다.
+    db.close();
     // 뒷문 (ISSUE-569) — enum 검사 밖의 제약 위반(이름 UNIQUE·논리 엣지 중복 등)도 사용자
     // 데이터의 꼴 문제다: 맨 500 대신 422 로 원문 메시지를 실어 교정 좌표를 준다.
     if (e instanceof PgStoreError) throw e;
@@ -254,6 +261,57 @@ export async function restoreCanonical(
     ]);
   }
   return { store, registry };
+}
+
+/**
+ * 작업본을 세워 `fn` 에 빌려주고, 끝나면 **반드시 닫는다** (ISSUE-882).
+ *
+ * ⚠️ sql.js 는 wasm 힙이라 참조를 놓는 것만으로는 메모리가 돌아오지 않는다 — `db.close()` 가
+ *    있어야 그 페이지가 다음 작업본에 재사용된다. 허브는 요청마다 작업본을 세우는데 15곳 중
+ *    1곳만 닫아, 단일 1 GB 태스크의 메모리가 요청마다 계단처럼 쌓이고 배포 때만 내려왔다
+ *    (실측: 노드 5천 그래프 호출당 +4.7 MB · 강제 GC 후에도 무변).
+ * ⇒ 요청 수명의 작업본은 이 함수(또는 지연판 `lazyRestoredCanonical`)로만 연다. `fn` 밖으로
+ *   작업본을 들고 나가지 않는다 — 닫힌 뒤의 사용은 sql.js 가 던진다.
+ */
+export async function withRestoredCanonical<T>(
+  io: FileIo,
+  dump: CanonicalDump,
+  fn: (work: { store: GraphStore; registry: Registry }) => Promise<T> | T,
+): Promise<T> {
+  const work = await restoreCanonical(io, dump);
+  try {
+    return await fn(work);
+  } finally {
+    work.store.db.close();
+  }
+}
+
+/**
+ * 지연 작업본 — 처음 `get()` 할 때 세우고, `close()` 가 닫는다 (ISSUE-882).
+ * 원격 MCP 처럼 한 요청 안에서 **쓸지 안 쓸지 모르는** 자리의 몫이다: initialize·tools/list
+ * 는 적재 없이 서야 하고(금고 없이도 연결 확인이 된다), 도구 호출은 같은 작업본 하나를 본다.
+ * `close()` 는 멱등이고, 아직 세우는 중이면 끝나길 기다려 닫는다 · 적재 실패는 삼킨다.
+ */
+export function lazyRestoredCanonical(
+  io: FileIo,
+  loadDump: () => Promise<CanonicalDump>,
+): { get(): Promise<{ store: GraphStore; registry: Registry }>; close(): Promise<void> } {
+  let pending: Promise<{ store: GraphStore; registry: Registry }> | null = null;
+  let closed = false;
+  return {
+    get() {
+      if (closed) return Promise.reject(new Error("작업본이 이미 닫혔다"));
+      pending ??= loadDump().then((dump) => restoreCanonical(io, dump));
+      return pending;
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      if (pending === null) return;
+      const work = await pending.catch(() => null);
+      work?.store.db.close();
+    },
+  };
 }
 
 // ---- PG DDL — 정본 테이블은 canonical_* 로, 투영 테이블(ontoflow.nodes/edges)과 같은
@@ -278,6 +336,8 @@ function ddl(schema: string): PgStatement[] {
         confidence REAL NOT NULL, fallback INTEGER NOT NULL DEFAULT 0, by TEXT NOT NULL,
         src_note TEXT, src_lost INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL)`,
     },
+    // 근거 발췌 (ISSUE-876) — 가산 칸. 옛 행은 NULL(발췌 없음)로 남고 재추출·재수집을 강제하지 않는다.
+    { sql: `ALTER TABLE ${s}.canonical_edges ADD COLUMN IF NOT EXISTS excerpt TEXT` },
     { sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_distinctions(a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(a, b))` },
     {
       sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_projections(
@@ -413,7 +473,7 @@ export async function loadCanonicalFromPg(session: PgCanonicalSession, schema: s
       `SELECT node_id, alias FROM ${s}.canonical_aliases ORDER BY node_id, alias`,
     )) as CanonicalDump["aliases"],
     edges: (await session.query(
-      `SELECT id, s, v, o, confidence, fallback, by, src_note, src_lost, origin FROM ${s}.canonical_edges ORDER BY id`,
+      `SELECT id, s, v, o, confidence, fallback, by, src_note, src_lost, origin, excerpt FROM ${s}.canonical_edges ORDER BY id`,
     )) as CanonicalDump["edges"],
     distinctions: (await session.query(
       `SELECT a, b FROM ${s}.canonical_distinctions ORDER BY a, b`,
@@ -435,6 +495,8 @@ function canonicalReplaceStatements(schema: string, dump: CanonicalDump, revValu
   const s = schema;
   const next = revValue;
   const statements: PgStatement[] = [
+    // 칸 보증 (ISSUE-876) — 적재(DDL) 없이 flush 가 먼저 오는 자리(배포 직후 첫 쓰기)에서도 INSERT 가 선다.
+    { sql: `ALTER TABLE ${s}.canonical_edges ADD COLUMN IF NOT EXISTS excerpt TEXT` },
     ...TABLES.map((t) => ({ sql: `DELETE FROM ${s}.canonical_${t}` })),
     ...dump.nodes.map((n) => ({
       sql: `INSERT INTO ${s}.canonical_nodes(id, name, kind, path, props) VALUES ($1,$2,$3,$4,$5)`,
@@ -445,8 +507,8 @@ function canonicalReplaceStatements(schema: string, dump: CanonicalDump, revValu
       params: [a.node_id, a.alias],
     })),
     ...dump.edges.map((e) => ({
-      sql: `INSERT INTO ${s}.canonical_edges(id, s, v, o, confidence, fallback, by, src_note, src_lost, origin) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      params: [e.id, e.s, e.v, e.o, e.confidence, e.fallback, e.by, e.src_note, e.src_lost, e.origin],
+      sql: `INSERT INTO ${s}.canonical_edges(id, s, v, o, confidence, fallback, by, src_note, src_lost, origin, excerpt) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      params: [e.id, e.s, e.v, e.o, e.confidence, e.fallback, e.by, e.src_note, e.src_lost, e.origin, e.excerpt ?? null],
     })),
     ...dump.distinctions.map((d) => ({
       sql: `INSERT INTO ${s}.canonical_distinctions(a, b) VALUES ($1,$2)`,
@@ -482,7 +544,7 @@ export async function flushCanonicalToPg(
   assertCanonicalRows(dump); // 받는 문에서 거절해야 읽기 화면 전부가 인질이 되지 않는다 (ISSUE-569)
   const s = schema;
   const next = dump.rev + 1;
-  const statements = canonicalReplaceStatements(schema, dump, next);
+  const statements = canonicalReplaceStatements(schema, await withKeptExcerpts(session, schema, dump), next);
   // 가드 — 첫 flush(rev 0·meta 비어 있음)는 부재 허용, 그 뒤는 rev 일치가 조건이다.
   const guard: PgStatement =
     dump.rev === 0
@@ -492,6 +554,28 @@ export async function flushCanonicalToPg(
       : { sql: `SELECT 1 AS ok FROM ${s}.canonical_meta WHERE key = 'rev' AND value = $1`, params: [String(dump.rev)] };
   await session.transact(statements, guard);
   return { rev: next };
+}
+
+/**
+ * 발췌 잇기 (ISSUE-876) — flush 는 전량 치환이라, 발췌 칸을 모르는 옛 클라이언트(1.1.x 플러그인)의
+ * 덤프가 들어오면 허브가 써 둔 발췌가 통째로 지워진다. 덤프 엣지의 발췌가 비어 있으면 PG 의 같은
+ * 논리 엣지(s·v·o·출처 노트) 값을 잇는다 — 발췌는 그 논리 엣지가 사는 동안 붙어 다닌다.
+ * 읽기 한 번이 가드 밖이지만 무해하다: 그 사이 다른 flush 가 서면 rev 가드가 이 쓰기를 409 로 꺾는다.
+ */
+async function withKeptExcerpts(session: PgCanonicalSession, schema: string, dump: CanonicalDump): Promise<CanonicalDump> {
+  if (dump.edges.every((e) => e.excerpt != null)) return dump;
+  const key = (e: { s: string; v: string; o: string; src_note: string | null }) => `${e.s}\u0000${e.v}\u0000${e.o}\u0000${e.src_note ?? ""}`;
+  let kept: Map<string, string>;
+  try {
+    const prior = (await session.query(
+      `SELECT s, v, o, src_note, excerpt FROM ${schema}.canonical_edges WHERE excerpt IS NOT NULL`,
+    )) as { s: string; v: string; o: string; src_note: string | null; excerpt: string }[];
+    kept = new Map(prior.map((r) => [key(r), r.excerpt]));
+  } catch {
+    return dump; // 칸이 아직 없다 — 이을 값도 없다(칸은 아래 치환문 머리가 세운다)
+  }
+  if (kept.size === 0) return dump;
+  return { ...dump, edges: dump.edges.map((e) => (e.excerpt != null ? e : { ...e, excerpt: kept.get(key(e)) ?? null })) };
 }
 
 /**
