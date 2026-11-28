@@ -120,10 +120,29 @@ function readable(text: string): string {
  */
 const ABBREVIATIONS = /(?:\b(?:e\.g|i\.e|etc|vs|cf|approx|Mr|Ms|Dr|No|Fig|Ch)|\s[A-Z])\.$/;
 
+/**
+ * 마침표·물음표·느낌표 **뒤** 공백에서 쪼갠다 — 구두점은 앞 조각에 남는다.
+ * ⛔ 정규식 lookbehind 를 쓰지 않는다: 이 파일은 옵시디언 공개 미러에 실리고(플러그인 시험이
+ * 문다 — #878), 포털 자동 심사가 「iOS 16.4 이전은 lookbehind 미지원」을 **Error** 로 세운다
+ * (1.1.0 심사 Failed 실측). 쪼개는 자리는 옛 「구두점 뒤 lookbehind + 공백」 분할과 같다
+ * (무작위 20만 건 + 경계 9건 동치 대조). 미러 조립이 lookbehind 를 비0 으로 막는다.
+ */
+function splitAfterTerminal(text: string): string[] {
+  const parts: string[] = [];
+  const boundary = /[.!?]\s+/g;
+  let start = 0;
+  for (let m = boundary.exec(text); m !== null; m = boundary.exec(text)) {
+    parts.push(text.slice(start, m.index + 1));
+    start = m.index + m[0].length;
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
 /** 문장 쪼개기 — ko·en 모두 마침표·물음표·느낌표 뒤 공백이 경계다(약어의 마침표는 빼고). */
 function sentencesOf(paragraph: string): string[] {
   const out: string[] = [];
-  for (const piece of paragraph.split(/(?<=[.!?])\s+/)) {
+  for (const piece of splitAfterTerminal(paragraph)) {
     const prev = out[out.length - 1];
     if (prev !== undefined && ABBREVIATIONS.test(prev)) out[out.length - 1] = `${prev} ${piece}`;
     else out.push(piece);
