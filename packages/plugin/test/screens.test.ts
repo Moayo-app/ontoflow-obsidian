@@ -28,6 +28,7 @@ import {
   rejectMergeAction,
   rejectTypingAction,
   rejectVerbAction,
+  revertActed,
   reviewView,
   typingHint,
   updateOnboarding,
@@ -237,5 +238,54 @@ describe("다듬기 추천 줄 (ISSUE-857 · Henry 판정 「힌트 한 줄」)"
   it("⛔ 고를 수 없는 동사는 권하지 않는다 — 등록부에서 빠진 동사·폴백", () => {
     expect(typingHint({ ...item, suggestedVerb: "worsens", verbRaw: "악화시킨다" }, SEED_REGISTRY, template)).toBeNull();
     expect(typingHint({ ...item, suggestedVerb: "related-to", verbRaw: "악화시킨다" }, SEED_REGISTRY, template)).toBeNull();
+  });
+});
+
+// ---- 검토 행동 다시 세우기 (ISSUE-939) — 409 재적재가 행동의 정본 효과를 덮으면, 큐의 그 카드만
+// 행동 전으로 돌리고 같은 행동을 새 작업본에 다시 한다. 큐째 되돌리면 재처리가 쌓은 카드가 사라진다 ----
+
+describe("검토 행동 되돌림 (ISSUE-939)", () => {
+  const fallback = (s: string, o: string, note: string) => ({
+    s,
+    v: "related-to",
+    o,
+    confidence: 0.5,
+    fallback: true,
+    by: "auto" as const,
+    src: { note, origin: "wikilink" as const },
+  });
+
+  it("행동이 바꾼 카드만 행동 전으로 돌고, 그 사이 쌓인 카드는 남는다 — 새 작업본에 같은 행동이 다시 선다", async () => {
+    const { io, store, registry } = await openTestVault();
+    await applyPatch(store, registry, { add: [fallback("리허설 부족", "긴장", "회고.md")], retract: [] });
+    await saveReviewQueue(
+      io,
+      PLUGIN_VAULT_DIR,
+      enqueueTypings(await loadReviewQueue(io, PLUGIN_VAULT_DIR), [{ kind: "typing", s: "리허설 부족", o: "긴장", note: "회고.md" }]),
+    );
+    const before = await loadReviewQueue(io, PLUGIN_VAULT_DIR);
+    await acceptTypingAction(io, PLUGIN_VAULT_DIR, store, registry, "리허설 부족", "긴장", "회고.md", "causes");
+    const after = await loadReviewQueue(io, PLUGIN_VAULT_DIR);
+
+    // 409 회복의 재처리가 그 사이 새 카드를 쌓았다 — 그리고 작업본은 PG 의 것으로 갈렸다.
+    const current = enqueueTypings(after, [{ kind: "typing", s: "긴장", o: "말이 꼬임", note: "회고.md" }]);
+    const reverted = revertActed(before, after, current);
+    expect(reverted.typings.map((t) => [t.o, t.status])).toEqual([
+      ["긴장", "pending"], // 행동 전으로
+      ["말이 꼬임", "pending"], // 재처리 몫은 남는다
+    ]);
+
+    await saveReviewQueue(io, PLUGIN_VAULT_DIR, reverted);
+    const fresh = await openTestVault();
+    await applyPatch(fresh.store, fresh.registry, { add: [fallback("리허설 부족", "긴장", "회고.md")], retract: [] });
+    await acceptTypingAction(io, PLUGIN_VAULT_DIR, fresh.store, registry, "리허설 부족", "긴장", "회고.md", "causes");
+    expect(projectionDataFor(fresh.store, "회고.md").edges.map((e) => [e.v, e.by])).toContainEqual(["causes", "user"]);
+  });
+
+  it("행동이 큐를 바꾸지 않았으면(정본만 움직인 행동) 되돌릴 것이 없다 (negative)", async () => {
+    const { io } = await openTestVault();
+    const q = await loadReviewQueue(io, PLUGIN_VAULT_DIR);
+    const current = enqueueTypings(q, [{ kind: "typing", s: "a", o: "b", note: "n.md" }]);
+    expect(revertActed(q, q, current)).toEqual(current);
   });
 });

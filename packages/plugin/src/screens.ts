@@ -30,6 +30,7 @@ import {
   type OnboardingState,
   type PendingView,
   type Registry,
+  type ReviewQueue,
   type TypingItem,
   type Verb,
 } from "./core.js";
@@ -77,6 +78,25 @@ export async function updateOnboarding(
 
 export async function reviewView(io: FileIo, vaultDir: string): Promise<PendingView> {
   return pendingItems(await loadReviewQueue(io, vaultDir));
+}
+
+/**
+ * 검토 행동 되돌림 (ISSUE-939) — 행동 전(before)과 직후(after)가 갈린 카드만 지금 큐(current)에서
+ * 행동 전으로 돌린다. PG 반영이 409 로 재적재되면 행동의 정본 효과가 덮이는데 큐는 「확정」이라
+ * 카드가 다시 서지 않는다 — 같은 행동을 새 작업본에 다시 세우는 앞단이다. 큐째 되돌리면 그 사이
+ * 재처리가 쌓은 카드까지 사라진다. 큐의 카드는 뒤에 붙거나 제자리에서 갱신될 뿐이라(지우는 전이
+ * 없음) 같은 자리가 같은 카드다.
+ */
+export function revertActed(before: ReviewQueue, after: ReviewQueue, current: ReviewQueue): ReviewQueue {
+  const lane = <T>(b: readonly T[], a: readonly T[], c: readonly T[]): T[] =>
+    c.map((card, i) => (i < b.length && JSON.stringify(b[i]) !== JSON.stringify(a[i]) ? (b[i] as T) : card));
+  return {
+    ...current,
+    verbs: lane(before.verbs, after.verbs, current.verbs),
+    merges: lane(before.merges, after.merges, current.merges),
+    typings: lane(before.typings, after.typings, current.typings),
+    inferences: lane(before.inferences, after.inferences, current.inferences),
+  };
 }
 
 // 병합 수락 → 별칭 박제. 정본 반영이 먼저다 — 실패하면 큐는 pending 그대로 남는다.

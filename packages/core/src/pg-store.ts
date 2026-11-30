@@ -681,6 +681,16 @@ export async function peekInbox(session: PgCanonicalSession, schema: string): Pr
   return rows.map((r) => ({ id: r.id, title: r.title, md: r.md, capturedAt: r.captured_at }));
 }
 
+/**
+ * 수신함에 남은 것이 있는가 (ISSUE-938) — 당김 체인 분모의 존재 비트: 행 하나만 묻고 본문은
+ * 읽지 않는다(peekInbox 는 md 전량을 싣는다 — 판정에 내용이 필요 없다).
+ */
+export async function hasInboxNotes(session: PgCanonicalSession, schema: string): Promise<boolean> {
+  assertCanonicalSchema(schema);
+  await session.transact(ddl(schema)); // 멱등 — 캡처 0 인 자리의 판정도 선다
+  return (await session.query(`SELECT 1 AS one FROM ${schema}.canonical_inbox LIMIT 1`)).length > 0;
+}
+
 /** 삭제 확인 (#439 ③ — 2단 드레인의 뒷절반): 확정된 id 만 지운다. 모르는 id 는 무해(멱등). */
 export async function ackInbox(
   session: PgCanonicalSession,

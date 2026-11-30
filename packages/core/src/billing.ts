@@ -129,6 +129,52 @@ export interface Account {
   /** 자동 가져오기가 마지막으로 **시작**된 시각 (ISSUE-516) — 일 1회 판정의 기준점. 완료가
    * 아니라 시작에 찍는다: 실패해도 다음 날이다(재시도 폭주 없음 — 수동 당김이 늘 출구다). */
   autoPullAt?: string;
+  /**
+   * 유입 설문을 아직 안 물었다 (ISSUE-896 — #750 ⑧). **가입 순간에만** 선다 — 이 기능 전에
+   * 선 계정은 칸이 없어 묻지 않는다(마이그레이션 0 · 운영자·시험 계정이 분모를 흐리지 않는다).
+   * 답하거나 건너뛰면 칸째 지운다.
+   * ⛔ **무엇을 골랐는지는 여기 적지 않는다** — 그 값은 선택지별 수(`HeardFromCounts`)로만
+   *    산다(#750 「건수만」). 계정에 남는 것은 「물었나」 한 비트뿐이다.
+   */
+  heardFromPending?: true;
+}
+
+/**
+ * 유입 설문의 선택지 (ISSUE-896) — **닫힌 집합**이다: 밖의 값은 서지 않고(422), 「기타」에도
+ * 자유 기입이 없다(자유 문자열은 내용이다). 구글 검색과 AI 비서를 가른다(Henry 2026-11-28) —
+ * 사이트 GA4 가 리퍼러로 가를 수 없는 유입(AI 답변에서 듣고 직접 친 주소 · 지인 · 마켓 내부
+ * 검색)이 이 설문의 몫이다. 「앱스토어 검색」의 자리는 제1 퍼널인 옵시디언 플러그인 검색이고,
+ * 네이버 검색은 사이트가 서치어드바이저에 등록돼 있어 따로 선다.
+ * ⚠️ 순서가 화면 순서다. 집합을 바꾸면 그 전후의 수는 같은 분모가 아니다 — 바꾼 날을 적는다.
+ */
+export const HEARD_FROM_SOURCES = [
+  "google-search",
+  "naver-search",
+  "ai-assistant",
+  "obsidian-plugins",
+  "youtube",
+  "tiktok",
+  "x",
+  "linkedin",
+  "facebook",
+  "reddit",
+  "blog",
+  "referral",
+  "other",
+] as const;
+export type HeardFromSource = (typeof HEARD_FROM_SOURCES)[number];
+/** 건너뜀도 센다 — 응답률의 분모다. */
+export type HeardFromAnswer = HeardFromSource | "skip";
+/** 선택지별 수 — 누가·언제가 들어올 칸이 없다(퍼널 계측 `FunnelCounts` 와 같은 결). */
+export type HeardFromCounts = Partial<Record<HeardFromAnswer, number>>;
+
+export function isHeardFromAnswer(value: unknown): value is HeardFromAnswer {
+  return value === "skip" || (HEARD_FROM_SOURCES as readonly unknown[]).includes(value);
+}
+
+/** 수 하나를 더한다 — 원본을 건드리지 않는다. */
+export function addHeardFromCount(counts: HeardFromCounts, answer: HeardFromAnswer): HeardFromCounts {
+  return { ...counts, [answer]: (counts[answer] ?? 0) + 1 };
 }
 
 /**

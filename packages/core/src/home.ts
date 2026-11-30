@@ -3,7 +3,7 @@
 // 3단. 커밋 전 실패는 완전 원위치(원본 무손상 — 새 자리의 복사본만 치운다)고, 포인터 교체가
 // 곧 전환이다 — 정본 하나 불변식, 두 벌 금지 (AC3). 지정 가능한 자리는 사용자 소유 저장
 // 자리뿐이다: 이 함수에는 원격 대상 자체가 없다 (허브 보관 선택지 없음 — 보관 0).
-import { COLLECT_STATE_FILE, HOLD_FILE } from "./collect.js";
+import { COLLECT_STATE_FILE, HOLD_FILE, REWIND_FILE } from "./collect.js";
 import { ONBOARDING_FILE } from "./onboarding.js";
 import { RESURFACE_STATE_FILE } from "./resurface.js";
 import { REVIEW_FILE } from "./review.js";
@@ -34,6 +34,7 @@ export const HOME_FILES = [
   RESURFACE_STATE_FILE,
   SOURCES_STATE_FILE,
   SYNTHESIS_STATE_FILE,
+  REWIND_FILE, // 반영 전 되감기 장부 (ISSUE-939) — 평시엔 없다(반영이 서면 파일째 걷힌다)
 ] as const;
 
 export interface DesignateResult {

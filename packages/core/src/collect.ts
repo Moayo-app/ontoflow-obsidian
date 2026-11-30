@@ -400,3 +400,117 @@ export function enqueueHold(queue: HoldQueue, change: CollectedChange): HoldQueu
 export function drainHold(queue: HoldQueue): { queue: HoldQueue; items: CollectedChange[] } {
   return { queue: { ...queue, items: [] }, items: queue.items };
 }
+
+// ---- 반영 전 되감기 장부 (ISSUE-939) — PG 정본 모드에서 「아직 PG 에 서지 않은 수집」 ----
+// 수집 상태는 전송 전에 저장된다(#439 ① — 처리 전 기록이 계약이다). PG 정본 모드에서 반영
+// (flush)이 rev 가드 409(허브가 먼저 썼다 — 자동 당김·콘솔 평결)로 꺾이면 재적재가 작업본을
+// PG 로 덮어 그 사이의 추출분이 사라지는데, 수집 상태는 「이미 본 것」이라 다시 줍지 않았다 —
+// 노트를 다시 고치기 전까지 영구 유실이었다. 장부는 반영이 서기 전에 손댄 경로의 「손대기 전」
+// 항목을 든다: 반영이 서면 걷고(settleRewind), 409·재시작이면 이 값으로 수집 상태를 되감아
+// 따라잡기(reconcile)가 같은 디프를 다시 줍는다 — 같은 달 같은 노트 재추출은 무소비다(#193
+// 유지권). 자리는 그래프 홈의 rewind.json 이고 collect.json 보다 **먼저** 쓴다: 사이에 죽으면
+// 장부의 「손대기 전」이 곧 저장된 상태라 되감기는 무연산일 뿐이다.
+
+export const REWIND_FILE = "rewind.json";
+
+type CollectEntry = CollectState["files"][string];
+
+export interface RewindJournal {
+  schema: typeof COLLECT_SCHEMA_VERSION;
+  /** 경로 → 반영 이후 처음 손대기 전 항목. null = 그때는 없던 경로(이 창에서 생겼다). */
+  entries: Record<string, CollectEntry | null>;
+}
+
+const emptyRewindJournal = (): RewindJournal => ({ schema: COLLECT_SCHEMA_VERSION, entries: {} });
+// Object.hasOwn(ES2022 런타임)을 피한다 — 이 모듈은 옵시디언 모바일 번들에도 실린다.
+const hasEntry = (journal: RewindJournal, path: string): boolean =>
+  Object.prototype.hasOwnProperty.call(journal.entries, path);
+
+export async function loadRewindJournal(io: FileIo, vaultDir: string): Promise<RewindJournal> {
+  const home = await resolveHome(io, vaultDir);
+  const text = await io.readText(`${home.dir}/${REWIND_FILE}`);
+  if (text === null) return emptyRewindJournal();
+  try {
+    const parsed = JSON.parse(text) as RewindJournal;
+    if (parsed?.schema === COLLECT_SCHEMA_VERSION && typeof parsed.entries === "object" && parsed.entries !== null) {
+      return parsed;
+    }
+  } catch {
+    // 아래로 — 깨진 장부가 수집을 멈추게 두지 않는다(collect.json 자가 복구 #441 과 같은 결)
+  }
+  return emptyRewindJournal(); // 비용은 되감기 1회 상실뿐이고, 다음 저장이 새로 쓴다
+}
+
+async function saveRewindJournal(io: FileIo, vaultDir: string, journal: RewindJournal): Promise<void> {
+  const { dir } = await resolveHome(io, vaultDir);
+  const path = `${dir}/${REWIND_FILE}`;
+  // 빈 장부는 파일째 걷는다 — 반영이 서 있는 평시엔 자리가 0 이다.
+  if (Object.keys(journal.entries).length === 0) {
+    await io.remove(path);
+    return;
+  }
+  await io.mkdir(dir);
+  const tmp = `${path}.tmp`;
+  await io.writeText(tmp, JSON.stringify(journal));
+  await io.rename(tmp, path);
+}
+
+/**
+ * 장부 적기 — `prior`(손대기 전 files 의 얕은 사본)와 `state` 가 갈린 경로마다 손대기 전 항목을
+ * 적는다. 수집기(collectWrite·collectRename·collectDelete·reconcile)는 손댄 항목을 늘 새 객체로
+ * 갈아 끼우므로 동일성 비교가 곧 「손댐」이다(스탯만 바뀐 저장 포함 — 투영 블록 편집의 승격도
+ * 작업본에 섰으니 되감기 대상이다). 경로별 첫 손댐만 남는다 — 창의 시작점. saveCollectState 보다
+ * 먼저 부른다.
+ */
+export async function journalRewind(
+  io: FileIo,
+  vaultDir: string,
+  prior: Readonly<Record<string, CollectEntry>>,
+  state: CollectState,
+): Promise<void> {
+  const touched = new Set(
+    [...Object.keys(prior), ...Object.keys(state.files)].filter((p) => prior[p] !== state.files[p]),
+  );
+  if (touched.size === 0) return;
+  const journal = await loadRewindJournal(io, vaultDir);
+  let added = false;
+  for (const path of touched) {
+    if (hasEntry(journal, path)) continue;
+    journal.entries[path] = prior[path] ?? null;
+    added = true;
+  }
+  if (added) await saveRewindJournal(io, vaultDir, journal);
+}
+
+/**
+ * 되감기 — 장부의 경로를 손대기 전으로 돌리고 장부를 비운다. 다음 따라잡기가 그 경로들을 스탯
+ * 어긋남으로 다시 읽어 창의 순변경을 같은 디프로 낸다(삭제는 다시 삭제로). 수집 상태를 먼저
+ * 저장하고 장부를 뒤에 걷는다 — 사이에 죽으면 다음 되감기가 같은 값을 다시 쓸 뿐이다.
+ */
+export async function rewindCollectState(io: FileIo, vaultDir: string): Promise<{ rewound: string[] }> {
+  const journal = await loadRewindJournal(io, vaultDir);
+  const rewound = Object.keys(journal.entries);
+  if (rewound.length === 0) return { rewound };
+  const state = await loadCollectState(io, vaultDir);
+  for (const path of rewound) {
+    const prev = journal.entries[path] ?? null;
+    if (prev === null) delete state.files[path];
+    else state.files[path] = prev;
+  }
+  await saveCollectState(io, vaultDir, state);
+  await saveRewindJournal(io, vaultDir, emptyRewindJournal());
+  return { rewound };
+}
+
+/** 반영이 섰다 — 그 경로들의 장부를 걷는다. 장부가 없으면 읽기 한 번으로 끝난다. */
+export async function settleRewind(io: FileIo, vaultDir: string, paths: Iterable<string>): Promise<void> {
+  const journal = await loadRewindJournal(io, vaultDir);
+  if (Object.keys(journal.entries).length === 0) return;
+  let removed = false;
+  for (const path of paths) {
+    if (!hasEntry(journal, path)) continue;
+    delete journal.entries[path];
+    removed = true;
+  }
+  if (removed) await saveRewindJournal(io, vaultDir, journal);
+}

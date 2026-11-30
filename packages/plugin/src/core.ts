@@ -49,11 +49,15 @@ export {
   collectWrite,
   drainHold,
   enqueueHold,
+  journalRewind,
   loadCollectState,
   loadHoldQueue,
+  loadRewindJournal,
   reconcile,
+  rewindCollectState,
   saveCollectState,
   saveHoldQueue,
+  settleRewind,
   stripProjection,
 } from "../../core/src/collect.js";
 export type {
@@ -69,6 +73,7 @@ export {
   SOURCE_KINDS,
   collectRegisteredSources,
   guessSourceKind,
+  isSourceNotePath,
   loadSourceStates,
   parseIngestSources,
   registerSource,

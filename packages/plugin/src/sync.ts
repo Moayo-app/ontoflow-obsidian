@@ -1,7 +1,7 @@
 // 수집 배선 (F1) — 옵시디언 vault 이벤트 → 코어 수집 → 허브 왕복 → 정본 반영 (AC1).
 // 합성(#59) 트리거도 여기 산다 — 수집 완료 → 소스 단위 합성 갱신.
 // 허브가 안 닿으면 추출 몫만 보류 큐에 쌓인다 — 철회·위키링크 폴백·타이핑 제안은 로컬 즉시다 (#12 AC5).
-import type { Extractor, HubClient } from "./hub-client.js";
+import { HubClientError, type Extractor, type HubClient } from "./hub-client.js";
 import type { ByoEndpoint } from "./settings.js";
 import { loadRegistryFile, saveRegistryFile } from "./registry-io.js";
 import {
@@ -10,6 +10,10 @@ import {
   renderResurfaceReport,
   loadResurfaceState,
   isReportDue,
+  isSourceNotePath,
+  journalRewind,
+  rewindCollectState,
+  settleRewind,
   findGaps,
   findContradictions,
   enqueueInferences,
@@ -55,6 +59,7 @@ import {
   saveOnboarding,
   saveReviewQueue,
   startInitialIndex,
+  type CanonicalDump,
   type CollectedChange,
   type ContextEdge,
   type Engine,
@@ -84,6 +89,11 @@ async function excludedRoots(io: FileIo, vaultDir: string): Promise<string[]> {
   return [synthesis.dir, ...(home.rel !== null && home.rel !== "" ? [home.rel] : [])];
 }
 
+/** 수집 선택지 — rewind: PG 정본 모드에서 손댄 경로를 되감기 장부에 적는다 (ISSUE-939). */
+export interface CollectOptions {
+  rewind?: boolean;
+}
+
 // 이벤트 묶음을 순서대로 수집 상태에 통과시킨다 (#439 ②) — 상태 적재·저장이 묶음당 1회라
 // 저장 폭풍(자동 저장)에서 collect.json 재직렬화가 이벤트 수만큼 돌지 않는다. 산출 없는
 // 이벤트(무변·비대상)는 결과에서 빠진다.
@@ -94,10 +104,12 @@ export async function collectEvents(
   io: FileIo,
   vaultDir: string,
   events: readonly VaultEvent[],
+  opts: CollectOptions = {},
 ): Promise<CollectedChange[]> {
   if (events.length === 0) return [];
   const excluded = await excludedRoots(io, vaultDir);
   const state = await loadCollectState(io, vaultDir);
+  const prior = opts.rewind === true ? { ...state.files } : null;
   const changes: CollectedChange[] = [];
   for (const event of events) {
     const change =
@@ -108,6 +120,7 @@ export async function collectEvents(
           : collectDelete(state, event.path);
     if (change !== null) changes.push(change);
   }
+  if (prior !== null) await journalRewind(io, vaultDir, prior, state); // 장부가 상태보다 먼저 (ISSUE-939)
   await saveCollectState(io, vaultDir, state);
   return changes;
 }
@@ -170,9 +183,15 @@ export interface CatchUpResult {
 // 원문을 버린다 — 블록만 고친 노트는 changes 0 으로 끝나 그 편집이 다음 재투영에 되덮인다.
 // 선별은 reconcile 의 상태 갱신을 그대로 비춘다(제외 루트·기계 저작 문서·삭제는 상태에 남지
 // 않아 자동 탈락) — 재독 비용은 stat 변경 파일 수에 비례, 무변 파일 재독 0 은 무변이다 (AC6).
-export async function catchUp(io: FileIo, vaultDir: string, reader: VaultReader): Promise<CatchUpResult> {
+export async function catchUp(
+  io: FileIo,
+  vaultDir: string,
+  reader: VaultReader,
+  opts: CollectOptions = {},
+): Promise<CatchUpResult> {
   const excluded = await excludedRoots(io, vaultDir);
   const state = await loadCollectState(io, vaultDir);
+  const prior = opts.rewind === true ? { ...state.files } : null;
   const before = new Map(Object.entries(state.files).map(([p, f]) => [p, `${f.mtime}:${f.size}`]));
   const changes = await reconcile(reader, state, excluded);
   const observed: ObservedNote[] = [];
@@ -181,6 +200,7 @@ export async function catchUp(io: FileIo, vaultDir: string, reader: VaultReader)
     observed.push({ path, content: await reader.read(path) });
   }
   // 저장은 재독 뒤에 — 재독이 중간에 던지면 상태도 안 선다: 다음 시작이 같은 변경을 다시 줍는다.
+  if (prior !== null) await journalRewind(io, vaultDir, prior, state); // 장부가 상태보다 먼저 (ISSUE-939)
   await saveCollectState(io, vaultDir, state);
   return { changes, observed };
 }
@@ -207,7 +227,7 @@ export async function loadPgCanonical(io: FileIo, vaultDir: string, hub: HubClie
 
 /**
  * 변경 반영 — 작업본(그래프 + 등록부 사본)을 덤프로 떠서 PG 에 민다. rev 가드 불일치(409)는
- * 그대로 던진다 — 호출자가 재적재를 안내한다 (AC5: 반쪽 커밋 0, 임의 병합 0).
+ * 그대로 던진다 — 재적재·되감기는 flushPgCanonicalWithRewind 가 잇는다 (AC5: 반쪽 커밋 0, 임의 병합 0).
  */
 export async function flushPgCanonical(
   io: FileIo,
@@ -219,6 +239,212 @@ export async function flushPgCanonical(
   const registry = await loadRegistryFile(io, vaultDir);
   const { rev: next } = await hub.canonicalFlush(dumpCanonical(store, registry, rev));
   return next;
+}
+
+// ---- 409 되감기 (ISSUE-939 — #936 D3b·D3c) — 허브가 먼저 쓰면(자동 당김·콘솔 평결) rev 가드
+// 409 다. 전에는 알림뿐이었다: rev 가 고정돼 그 세션의 반영은 전부 409 였고, 재시작 때 PG 가
+// 작업본을 덮었는데 수집 상태는 이미 전송 전에 저장돼 있어(#439 ①) 그 세션 추출분이 영구 유실이었다.
+// 이제 409 → PG 재적재 → 반영 못 한 경로를 수집 상태에서 되감기 → 따라잡기가 다시 줍고 재처리 →
+// 다시 반영이다. 재처리는 추출을 다시 부르지만 같은 달 같은 노트는 무소비다(#193 유지권).
+// 「임의 병합 0」(#63 AC5)은 그대로다 — 작업본은 PG 의 것으로 갈아 끼우고 내 변경은 처음부터 다시 처리한다 ----
+
+/** 409 회복 상한 — 회복마다 재적재·재처리가 돈다. 허브가 계속 앞서면 여기서 멈추고 장부를 남긴다(재시작이 되감는다). */
+export const CONFLICT_RETRIES = 2;
+
+export function isRevConflict(e: unknown): boolean {
+  return e instanceof HubClientError && e.status === 409;
+}
+
+/** 수집 산출·관찰이 손댄 경로 — 반영이 서면 장부에서 걷을 몫이다. */
+export function touchedPaths(changes: readonly CollectedChange[], observed: readonly ObservedNote[]): string[] {
+  const out = new Set<string>();
+  for (const c of changes) {
+    out.add(c.note);
+    if (c.renamedFrom !== undefined) out.add(c.renamedFrom);
+  }
+  for (const o of observed) out.add(o.path);
+  return [...out];
+}
+
+export interface RewoundBatch {
+  changes: CollectedChange[];
+  observed: ObservedNote[];
+  /**
+   * 되감아 다시 주운 디프가 **그대로** 보류 큐에 있는 노트 — 그 추출은 보류 큐가 쥐고 있으니
+   * 다시 보내지 않고 로컬 효과(위키링크·철회)만 다시 세운다. 영구 보류(#852)도 여기 든다 —
+   * 결정론이라 다시 보내면 같은 보류를 또 낸다.
+   */
+  alreadyHeld: Set<string>;
+}
+
+/** 보낼 몫 — 보류 큐가 이미 쥔 디프는 뺀다 (재전송 0 · ISSUE-939). */
+export function withoutHeld(changes: readonly CollectedChange[], alreadyHeld: ReadonlySet<string>): CollectedChange[] {
+  return alreadyHeld.size === 0 ? [...changes] : changes.filter((c) => !alreadyHeld.has(c.note));
+}
+
+/**
+ * 되감기 + 따라잡기 — 장부의 경로를 손대기 전으로 돌리고 따라잡기가 다시 줍는다(다시 주운 경로는
+ * 다시 장부에 선다). 재적재 직후(409 회복)와 PG 모드 시작(지난 세션이 반영 못 하고 끝난 몫)이 쓴다.
+ */
+export async function rewindAndCatchUp(io: FileIo, vaultDir: string, reader: VaultReader): Promise<RewoundBatch> {
+  await rewindCollectState(io, vaultDir);
+  const { changes, observed } = await catchUp(io, vaultDir, reader, { rewind: true });
+  const queued = new Set(
+    (await loadHoldQueue(io, vaultDir)).items.flatMap((c) => (c.diff === null ? [] : [`${c.note}\u0000${c.diff}`])),
+  );
+  const alreadyHeld = new Set(
+    changes.filter((c) => c.diff !== null && queued.has(`${c.note}\u0000${c.diff}`)).map((c) => c.note),
+  );
+  return { changes, observed, alreadyHeld };
+}
+
+export interface CanonicalFlushResult {
+  /** 마지막 작업본과 rev — 409 회복이 돌았으면 재적재본이다(호출자가 갈아 낀다 — AC4: 고정 rev 0). */
+  store: GraphStore;
+  rev: number;
+  /** 409 회복 횟수 — 0 이면 첫 반영이 섰다. */
+  reloads: number;
+  /** null = 반영이 섰다. 아니면 마지막 실패(회복 상한 초과 포함) — 장부가 남아 재시작이 되감는다. */
+  error: unknown;
+}
+
+/**
+ * PG 정본 반영 + 409 회복. `reprocess` 는 다시 주운 몫을 새 작업본에 처리하는 호출자 몫이다(main 의
+ * processChanges — 추출·보류·고지 배선이 거기 산다). 반영이 서면 `settle`(이 반영이 실은 경로)과
+ * 회복이 다시 주운 경로의 장부를 걷는다.
+ */
+export async function flushPgCanonicalWithRewind(
+  io: FileIo,
+  vaultDir: string,
+  hub: HubClient,
+  reader: VaultReader,
+  store: GraphStore,
+  rev: number,
+  reprocess: (store: GraphStore, batch: RewoundBatch) => Promise<void>,
+  settle: Iterable<string> = [],
+): Promise<CanonicalFlushResult> {
+  const toSettle = new Set(settle);
+  let reloads = 0;
+  for (;;) {
+    try {
+      const next = await flushPgCanonical(io, vaultDir, hub, store, rev);
+      await settleRewind(io, vaultDir, toSettle);
+      return { store, rev: next, reloads, error: null };
+    } catch (e) {
+      if (!isRevConflict(e) || reloads >= CONFLICT_RETRIES) return { store, rev, reloads, error: e };
+    }
+    reloads += 1;
+    try {
+      const handle = await loadPgCanonical(io, vaultDir, hub);
+      store = handle.store;
+      rev = handle.rev;
+      const batch = await rewindAndCatchUp(io, vaultDir, reader);
+      for (const p of touchedPaths(batch.changes, batch.observed)) toSettle.add(p);
+      await reprocess(store, batch);
+    } catch (e) {
+      return { store, rev, reloads, error: e };
+    }
+  }
+}
+
+// ---- 워크스페이스 투영 (ISSUE-365 · ISSUE-939 D3c) — 멤버 스키마는 작성자가 둘이다(내 투영 · 허브
+// 당김). 투영은 기억한 멤버 스키마(base) 위에 내 몫만 갈아 끼우고(mergeProjectionDump), 409 면 base 를
+// 다시 적재해 같은 합치기를 한다 — 전량 치환 재반영은 허브의 조직 소스 엣지를 지웠고 hub_pull_state 는
+// 치환 밖이라 다시 들어오지 않았다 ----
+
+/**
+ * 투영 합치기 — 멤버 스키마(base) 위에 **내 몫만** 갈아 끼운다. 내 그래프(ours)에 있는 노트와
+ * `owns` 가 참인 노트는 ours 가 정본이고(지운 노트는 지워진 채로), 그 밖의 노트 엣지·공유 표시는
+ * base 것이 남는다. 노드는 이름으로 잇는다: 두 작업본은 같은 이름에 각자 다른 id(ulid)를 낸다.
+ * 출처 없는 엣지(src_note null)는 ours 몫이다 — 옛 전량 치환과 같은 판정.
+ * ⚠️ 자리가 플러그인인 이유 (층 경계 ISSUE-237 AC11) — 이 합치기는 개인 그래프를 멤버 스키마로
+ * 나르는 투영(ISSUE-365)의 몸이다. 코어 pg-store 에 두-덤프 합치기 수출을 세우면 허브가 부를 수
+ * 있는 개인→워크스페이스 길이 하나 는다 — 그 길은 멤버 자신의 클라이언트에만 둔다.
+ */
+export function mergeProjectionDump(
+  base: CanonicalDump,
+  ours: CanonicalDump,
+  owns: (note: string) => boolean,
+): CanonicalDump {
+  const ourNotes = new Set(ours.edges.flatMap((e) => (e.src_note === null ? [] : [e.src_note])));
+  const theirs = (note: string | null): note is string => note !== null && !ourNotes.has(note) && !owns(note);
+  const keptEdges = base.edges.filter((e) => theirs(e.src_note));
+  const ourIdByName = new Map(ours.nodes.map((n) => [n.name, n.id]));
+  const ourIds = new Set(ours.nodes.map((n) => n.id));
+  const needed = new Set<string>();
+  for (const e of keptEdges) needed.add(e.s).add(e.o);
+  for (const n of base.nodes) if (theirs(n.path)) needed.add(n.id); // 허브 몫 노트의 파일 노드
+  const idMap = new Map<string, string>();
+  const addedNodes: CanonicalDump["nodes"] = [];
+  for (const n of base.nodes) {
+    if (!needed.has(n.id)) continue;
+    const ourId = ourIdByName.get(n.name);
+    if (ourId !== undefined) {
+      idMap.set(n.id, ourId); // 같은 이름 — 내 노드로 잇는다(속성·별칭은 내 것이 정본)
+    } else if (!ourIds.has(n.id)) {
+      idMap.set(n.id, n.id);
+      addedNodes.push(n);
+    }
+  }
+  const addedIds = new Set(addedNodes.map((n) => n.id));
+  const edges = [
+    ...ours.edges,
+    ...keptEdges.flatMap((e) => {
+      const s = idMap.get(e.s);
+      const o = idMap.get(e.o);
+      return s === undefined || o === undefined ? [] : [{ ...e, s, o }];
+    }),
+  ];
+  const pair = (d: { a: string; b: string }) => `${d.a}\u0000${d.b}`;
+  const ourPairs = new Set(ours.distinctions.map(pair));
+  const byId = <T extends { id: string }>(a: T, b: T) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return {
+    ...ours,
+    rev: base.rev, // 가드는 base 를 읽은 시점의 rev 다
+    nodes: [...ours.nodes, ...addedNodes].sort(byId),
+    aliases: [...ours.aliases, ...base.aliases.filter((a) => addedIds.has(a.node_id))],
+    edges: edges.sort(byId),
+    // 분리 판정은 「합치지 말라」는 사실이라 합집합이 안전하다
+    distinctions: [...ours.distinctions, ...base.distinctions.filter((d) => !ourPairs.has(pair(d)))],
+    shares: [
+      ...(ours.shares ?? []),
+      ...(base.shares ?? []).filter((sh) => (sh.kind === "note" ? theirs(sh.ref) : addedIds.has(sh.ref))),
+    ],
+  };
+}
+
+/**
+ * 내 몫 판정 — vault 노트(소스 접두 없음)·내 파일 소스·이번 창에 내가 지운 소스 노트. 그 밖의 소스
+ * 노트(조직 API 소스·수신함 캡처)는 내 그래프에 없으면 허브 몫이다(내 그래프에 있으면 합치기가
+ * 내 판을 쓴다).
+ */
+export function workspaceOwnership(
+  fileSourceIds: readonly string[],
+  retracted: ReadonlySet<string>,
+): (note: string) => boolean {
+  const files = new Set(fileSourceIds);
+  return (note) => !isSourceNotePath(note) || files.has(note.split(":/")[0] ?? "") || retracted.has(note);
+}
+
+/** 투영 한 판 — 돌려주는 덤프가 다음 투영의 base 다(반영된 rev 를 실었다). 실패는 그대로 던진다. */
+export async function projectWorkspace(
+  hub: HubClient,
+  store: GraphStore,
+  registry: Registry,
+  base: CanonicalDump | null,
+  owns: (note: string) => boolean,
+): Promise<CanonicalDump> {
+  let current = base ?? (await hub.workspaceLoad());
+  for (let reloads = 0; ; reloads += 1) {
+    const merged = mergeProjectionDump(current, dumpCanonical(store, registry, current.rev), owns);
+    try {
+      const { rev } = await hub.workspaceFlush(merged);
+      return { ...merged, rev };
+    } catch (e) {
+      if (!isRevConflict(e) || reloads >= CONFLICT_RETRIES) throw e;
+      current = await hub.workspaceLoad(); // 409 — 다시 적재해 같은 합치기 (전량 치환 재반영 0)
+    }
+  }
 }
 
 // ---- 합성 트리거 (#59) — 수집 완료 → 소스 단위 합성 갱신 ----

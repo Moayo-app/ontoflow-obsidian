@@ -20,9 +20,11 @@ import {
   grantConsent,
   loadSynthesisState,
   saveSynthesisState,
-  dumpCanonical,
   loadDictionary,
   loadOnboarding,
+  loadReviewQueue,
+  saveReviewQueue,
+  settleRewind,
   markShared,
   openVault,
   retractShare,
@@ -32,6 +34,7 @@ import {
   sourceIdFromFolder,
   guessSourceKind,
   unregisterSource,
+  type CanonicalDump,
   type CollectedChange,
   type FileIo,
   computeNotionDelta,
@@ -73,6 +76,7 @@ import {
   rejectTypingAction,
   typingHint,
   rejectVerbAction,
+  revertActed,
   reviewView,
   updateOnboarding,
 } from "./screens.js";
@@ -85,17 +89,22 @@ import {
   catchUp,
   collectEvents,
   extractorFor,
-  flushPgCanonical,
+  flushPgCanonicalWithRewind,
   holdForLater,
   loadPgCanonical,
   nextFlushDelay,
   observedFromEvents,
+  projectWorkspace,
   promoteProjectionEdits,
   reholdFromDispatch,
+  rewindAndCatchUp,
   runInitialIndex,
   runSynthesis,
   sendToHub,
   takeHeld,
+  touchedPaths,
+  withoutHeld,
+  workspaceOwnership,
   type ObservedNote,
   type VaultEvent,
 } from "./sync.js";
@@ -105,14 +114,34 @@ import { EXPORT_FILES, exportCommand, projectNoteCommand, type ExportFormat } fr
 // 못 덮는다. 창을 걸치는 두 번만 자동으로 다시 보내고, 그 뒤는 수동 커맨드 몫이다.
 const HELD_AUTO_RETRY_DELAYS_MS = [6 * 60_000, 12 * 60_000];
 
+/** 반영 선택지 (ISSUE-939). */
+interface PersistOptions {
+  /** 반영이 서면 되감기 장부에서 걷을 경로 — 이 반영이 실은 수집분. */
+  settle?: Iterable<string>;
+  /** 409 재적재가 덮은 이 호출의 행동을 새 작업본에 다시 세운다(공유·검토 — 수집 밖의 변경). */
+  redo?: (store: GraphStore) => Promise<void>;
+}
+
+interface PersistOutcome {
+  /** 409 재적재가 돌았다 — 작업본이 PG 의 것으로 갈렸고, 되감기 밖의 처리분은 사라졌다. */
+  reloaded: boolean;
+}
+
 export default class OntoFlowPlugin extends Plugin {
   settings: PluginSettings = DEFAULT_SETTINGS;
   io!: FileIo;
   store: GraphStore | null = null;
   /** PG 정본(#63)의 낙관적 잠금 카운터 — sqlite 모드에서는 쓰지 않는다. */
   canonicalRev = 0;
-  /** 워크스페이스 투영(ISSUE-365)의 rev 가드 — null = 아직 적재 전. 워크스페이스 전환 시 리셋. */
-  workspaceRev: number | null = null;
+  /**
+   * 워크스페이스 투영(ISSUE-365)의 기억한 멤버 스키마 — 반영된 rev 를 싣는다. null = 아직 적재 전.
+   * 워크스페이스 전환 시 리셋. 투영은 이 위에 내 몫만 갈아 끼운다 (ISSUE-939 — 허브 몫 보존).
+   */
+  workspaceBase: CanonicalDump | null = null;
+  /** 이번 투영 창에 내가 지운 노트 — 소스 노트라도 내 몫으로 멤버 스키마에서 걷는다 (ISSUE-939). */
+  private workspaceRetracted = new Set<string>();
+  /** 반영의 줄 (ISSUE-939) — PG 반영·워크스페이스 투영이 한 번에 하나씩 선다. */
+  private persistChain: Promise<unknown> = Promise.resolve();
   // 이벤트 대기열 (#439 ①·②) — 디바운스 버퍼이자 store 준비 전 보류함: 수집 상태에 박는
   // 것은 플러시 때뿐이라, 플러시 전에 날아간 몫은 다음 시작 따라잡기가 되줍는다 (유실 0).
   private pendingEvents: VaultEvent[] = [];
@@ -284,8 +313,15 @@ export default class OntoFlowPlugin extends Plugin {
       }
       // 따라잡기 (ISSUE-451) — observed(재독 원문)가 꺼진 동안의 블록 편집을 승격에 싣는다:
       // changes 만 넘기던 때는 블록만 고친 노트가 산출 0 으로 끝나 다음 재투영에 되덮였다.
-      const { changes, observed } = await catchUp(this.io, PLUGIN_VAULT_DIR, this.reader());
-      await this.processChanges(changes, observed);
+      // PG 모드는 되감기가 먼저다 (ISSUE-939) — 지난 세션이 반영 못 하고 끝났으면(409·전송 실패·
+      // 중단) PG 가 방금 작업본을 덮었으니, 장부의 경로를 되감아 따라잡기가 다시 줍게 한다.
+      if (this.settings.canonical === "pg") {
+        const batch = await rewindAndCatchUp(this.io, PLUGIN_VAULT_DIR, this.reader());
+        await this.processChanges(batch.changes, batch.observed, { alreadyHeld: batch.alreadyHeld });
+      } else {
+        const { changes, observed } = await catchUp(this.io, PLUGIN_VAULT_DIR, this.reader());
+        await this.processChanges(changes, observed);
+      }
     } catch (e) {
       this.store = this.settings.canonical === "pg" ? null : this.store; // 반쪽 연결 0
       new Notice(fmt(P.startFailed, { msg: (e as Error).message }));
@@ -295,38 +331,61 @@ export default class OntoFlowPlugin extends Plugin {
     await this.collectSources(false);
   }
 
-  // PG 정본 반영 (#63) — 변경을 일으킨 호출자가 끝에서 부른다. 409(rev 가드)는 다른 자리의
-  // 반영이 먼저 선 것 — 임의 병합 없이 재적재를 안내한다 (AC5).
-  async persistCanonical(): Promise<void> {
+  // PG 정본 반영 (#63) — 변경을 일으킨 호출자가 끝에서 부른다. 409(rev 가드)는 다른 자리(허브의
+  // 자동 당김·콘솔 평결)의 반영이 먼저 선 것 — 임의 병합 없이 PG 를 다시 적재하고, 반영 못 한
+  // 경로를 되감아 다시 처리한 뒤 다시 민다 (ISSUE-939). 전에는 알림뿐이라 rev 가 고정돼 세션
+  // 내내 409 였고, 재시작이 그 세션 추출분을 덮었다. 반영은 한 줄로 선다 — 둘이 같은 rev 로
+  // 겹치면 뒤의 것이 제 손으로 409 를 맞는다.
+  persistCanonical(opts: PersistOptions = {}): Promise<PersistOutcome> {
+    const run = this.persistChain.then(() => this.persistOnce(opts));
+    this.persistChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async persistOnce(opts: PersistOptions): Promise<PersistOutcome> {
+    let reloaded = false;
     if (this.store !== null && this.settings.canonical === "pg") {
-      try {
-        this.canonicalRev = await flushPgCanonical(this.io, PLUGIN_VAULT_DIR, this.hub(), this.store, this.canonicalRev);
-      } catch (e) {
-        new Notice(fmt(P.dbFlushFailed, { msg: (e as Error).message }));
-      }
+      const r = await flushPgCanonicalWithRewind(
+        this.io,
+        PLUGIN_VAULT_DIR,
+        this.hub(),
+        this.reader(),
+        this.store,
+        this.canonicalRev,
+        async (store, batch) => {
+          this.store = store; // 재적재본 — 재처리는 이 작업본 위에서 돈다
+          await this.processChanges(batch.changes, batch.observed, { alreadyHeld: batch.alreadyHeld, persist: false });
+          // 이 반영을 부른 행동(공유·검토)도 재적재에 덮였다 — 원래 순서대로 수집분 뒤에 다시 세운다.
+          if (opts.redo !== undefined) await opts.redo(store);
+        },
+        opts.settle,
+      );
+      this.store = r.store;
+      this.canonicalRev = r.rev; // 재적재본의 rev — 고정 rev 로 세션 내내 409 가 되지 않는다 (AC4)
+      reloaded = r.reloads > 0;
+      if (r.error !== null) new Notice(fmt(P.dbFlushFailed, { msg: (r.error as Error).message }));
     }
     await this.projectToWorkspace();
+    return { reloaded };
   }
 
   // 워크스페이스 투영 (ISSUE-365) — 조직 PG 의 내 멤버 스키마에 그래프 사본을 되민다. 정본
   // 지위는 무변(가시성 ≠ 소유 — #53·#214): 합집합·전문가 찾기는 이 사본의 공유 표시만 읽는다.
-  // rev 가드 409 는 다른 기기의 투영이 먼저 선 것 — 투영은 로컬 정본의 사본이라 재적재 뒤
-  // 덮어쓰기가 곧 올바른 병합이다(충돌은 사용자 편집 항상 승).
+  // 멤버 스키마엔 허브 당김(조직 소스)도 쓴다 — 투영은 기억한 멤버 스키마 위에 내 몫만 갈아
+  // 끼우고, 409 면 다시 적재해 같은 합치기를 한다 (ISSUE-939 — 전량 치환 재반영 0).
   private async projectToWorkspace(): Promise<void> {
     if (this.settings.workspaceId === null || this.store === null) return;
     try {
-      const hub = this.hub();
       const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
-      if (this.workspaceRev === null) this.workspaceRev = (await hub.workspaceLoad()).rev;
-      try {
-        this.workspaceRev = (await hub.workspaceFlush(dumpCanonical(this.store, registry, this.workspaceRev))).rev;
-      } catch (e) {
-        if (!(e instanceof HubClientError) || e.status !== 409) throw e;
-        this.workspaceRev = (await hub.workspaceLoad()).rev;
-        this.workspaceRev = (await hub.workspaceFlush(dumpCanonical(this.store, registry, this.workspaceRev))).rev;
-      }
+      const retracted = new Set(this.workspaceRetracted);
+      const owns = workspaceOwnership(
+        this.settings.sources.map((s) => s.id),
+        retracted,
+      );
+      this.workspaceBase = await projectWorkspace(this.hub(), this.store, registry, this.workspaceBase, owns);
+      for (const note of retracted) this.workspaceRetracted.delete(note); // 지운 몫이 멤버 스키마에 섰다
     } catch (e) {
-      this.workspaceRev = null; // 반쪽 상태 0 — 다음 투영이 rev 를 새로 적재한다
+      this.workspaceBase = null; // 반쪽 상태 0 — 다음 투영이 멤버 스키마를 새로 적재한다
       new Notice(fmt(P.workspaceProjectionFailed, { msg: (e as Error).message }));
     }
   }
@@ -344,9 +403,11 @@ export default class OntoFlowPlugin extends Plugin {
       return;
     }
     try {
-      if (on) await markShared(this.store, "note", file.path, new Date().toISOString());
-      else await retractShare(this.store, "note", file.path);
-      await this.persistCanonical();
+      const at = new Date().toISOString();
+      const mark = (store: GraphStore) =>
+        on ? markShared(store, "note", file.path, at) : retractShare(store, "note", file.path);
+      await mark(this.store);
+      await this.persistCanonical({ redo: mark }); // 409 재적재면 새 작업본에 다시 표시한다 (ISSUE-939)
       new Notice(on ? fmt(P.shared, { path: file.path }) : fmt(P.unshared, { path: file.path }));
     } catch (e) {
       new Notice(fmt(P.shareFailed, { msg: (e as Error).message }));
@@ -584,7 +645,8 @@ export default class OntoFlowPlugin extends Plugin {
     this.firstQueuedAt = null;
     this.flushing = true;
     try {
-      const changes = await collectEvents(this.io, PLUGIN_VAULT_DIR, events);
+      // PG 모드는 손댄 경로를 되감기 장부에 적는다 (ISSUE-939) — 반영이 409 면 그 경로를 되감는다.
+      const changes = await collectEvents(this.io, PLUGIN_VAULT_DIR, events, { rewind: this.settings.canonical === "pg" });
       await this.processChanges(changes, observedFromEvents(events));
     } catch (e) {
       new Notice(fmt(P.collectFailed, { msg: (e as Error).message }));
@@ -603,11 +665,17 @@ export default class OntoFlowPlugin extends Plugin {
   private async processChanges(
     changes: CollectedChange[],
     observed?: readonly ObservedNote[],
+    opts: { alreadyHeld?: ReadonlySet<string>; persist?: boolean } = {},
   ): Promise<void> {
     if (this.store === null) return;
+    const touched = touchedPaths(changes, observed ?? []);
+    // 작업본에 아무것도 서지 않는 길 — 되감을 것이 없으니 장부를 걷는다 (ISSUE-939, PG 모드만).
+    const settleUntouched = async (): Promise<void> => {
+      if (this.settings.canonical === "pg") await settleRewind(this.io, PLUGIN_VAULT_DIR, touched);
+    };
     const onboarding = await loadOnboarding(this.io, PLUGIN_VAULT_DIR);
     // `§23` 동의 전 — 추출도 보류 적재도 없다 (AC2). 동의 뒤의 최초 색인이 전량을 따라잡는다.
-    if (onboarding.consent === null) return;
+    if (onboarding.consent === null) return settleUntouched();
     const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
     // 투영 편집 승격 (ISSUE-430 라이브 · ISSUE-451 따라잡기) — 수집 산출과 독립으로 관찰
     // 원문에서: 블록만 고친 저장은 수집 산출이 0(본문 무변)이라, 산출에 매달면 바로 그
@@ -616,28 +684,36 @@ export default class OntoFlowPlugin extends Plugin {
     for (const o of observed ?? []) {
       if ((await promoteProjectionEdits(this.store, registry, o.path, o.content)) !== null) promoted = true;
     }
-    if (changes.length === 0 && !promoted) return;
+    if (changes.length === 0 && !promoted) return settleUntouched();
     if (changes.length > 0) {
-      await applyLocal(this.io, PLUGIN_VAULT_DIR, this.store, registry, changes);
-      try {
-        const dispatch = await sendToHub(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), changes);
-        this.surfaceBillingNotices(dispatch.notices); // 80/100% 거래 고지 — 「API 응답」 채널 (ISSUE-362)
-        // 200 보류 재큐 (ISSUE-850) — 전에는 dispatch.held 가 버려져, 수집 커서가 이미 전진한
-        // 그 디프가 전체 재색인 전까지 재추출되지 않았다(무언·영구 유실).
-        const reheld = await reholdFromDispatch(this.io, PLUGIN_VAULT_DIR, changes, dispatch.held);
-        if (reheld > 0) {
-          new Notice(fmt(P.extractionHeld, { n: reheld }));
-          this.scheduleHeldAutoRetry();
+      const local = await applyLocal(this.io, PLUGIN_VAULT_DIR, this.store, registry, changes);
+      // 내가 지운 노트 — 소스 노트라도 워크스페이스 투영에서 내 몫으로 걷는다 (ISSUE-939).
+      if (this.settings.workspaceId !== null) for (const note of local.retractedNotes) this.workspaceRetracted.add(note);
+      // 되감아 다시 주운 디프가 이미 보류 큐에 있으면(영구 보류 #852 포함) 다시 보내지 않는다 —
+      // 추출은 보류 큐가 쥐고, 여기서는 재적재가 지운 로컬 효과만 다시 세운다 (ISSUE-939).
+      const send = withoutHeld(changes, opts.alreadyHeld ?? new Set());
+      if (send.length > 0) {
+        try {
+          const dispatch = await sendToHub(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), send);
+          this.surfaceBillingNotices(dispatch.notices); // 80/100% 거래 고지 — 「API 응답」 채널 (ISSUE-362)
+          // 200 보류 재큐 (ISSUE-850) — 전에는 dispatch.held 가 버려져, 수집 커서가 이미 전진한
+          // 그 디프가 전체 재색인 전까지 재추출되지 않았다(무언·영구 유실).
+          const reheld = await reholdFromDispatch(this.io, PLUGIN_VAULT_DIR, send, dispatch.held);
+          if (reheld > 0) {
+            new Notice(fmt(P.extractionHeld, { n: reheld }));
+            this.scheduleHeldAutoRetry();
+          }
+        } catch (e) {
+          // 허브가 안 닿거나 지갑이 닫혔다 — 추출 몫만 쌓인다 (#12 AC5). 로컬 효과는 이미 섰다.
+          await holdForLater(this.io, PLUGIN_VAULT_DIR, send);
+          this.surfaceHold(e, send.length); // 무언 보류 금지 (ISSUE-362) — 사유가 함께 선다
+          // 402(지갑)는 사람 몫이라 자동 재시도를 걸지 않는다 (ISSUE-850).
+          if (!(e instanceof HubClientError && e.status === 402)) this.scheduleHeldAutoRetry();
         }
-      } catch (e) {
-        // 허브가 안 닿거나 지갑이 닫혔다 — 추출 몫만 쌓인다 (#12 AC5). 로컬 효과는 이미 섰다.
-        await holdForLater(this.io, PLUGIN_VAULT_DIR, changes);
-        this.surfaceHold(e, changes.length); // 무언 보류 금지 (ISSUE-362) — 사유가 함께 선다
-        // 402(지갑)는 사람 몫이라 자동 재시도를 걸지 않는다 (ISSUE-850).
-        if (!(e instanceof HubClientError && e.status === 402)) this.scheduleHeldAutoRetry();
       }
     }
-    await this.persistCanonical(); // PG 정본 (#63) — 변경 반영 (승격만 있어도 민다)
+    // PG 정본 (#63) — 변경 반영 (승격만 있어도 민다). 409 회복의 재처리(persist: false)는 회복이 민다.
+    if (opts.persist !== false) await this.persistCanonical({ settle: touched });
     await this.resurfaceCycle(false); // 재부상 (#80) — 주기가 지났을 때만 돈다 (편승, 크론 0)
   }
 
@@ -707,8 +783,15 @@ export default class OntoFlowPlugin extends Plugin {
     const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
     try {
       const r = await sendToHub(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), items);
-      await this.persistCanonical();
+      const persisted = await this.persistCanonical();
       this.surfaceBillingNotices(r.notices);
+      if (persisted.reloaded) {
+        // 반영 전에 409 재적재가 작업본을 갈았다 (ISSUE-939) — 이 재시도의 추출분도 함께 사라졌다.
+        // 되감기는 수집 상태의 몫만 다시 줍고 보류 큐는 모르니, 전부 보류 큐로 되돌린다(같은 달 무소비).
+        await holdForLater(this.io, PLUGIN_VAULT_DIR, items);
+        this.scheduleHeldAutoRetry();
+        return;
+      }
       // 재시도 응답의 held 도 같은 유실 경로다 (ISSUE-850) — 되돌리고, 자동분이 남았으면 다시 건다.
       const reheld = await reholdFromDispatch(this.io, PLUGIN_VAULT_DIR, items, r.held);
       if (items.length - reheld > 0) new Notice(fmt(P.heldProcessed, { n: items.length - reheld, added: r.patch.added }));
@@ -919,11 +1002,24 @@ class ReviewModal extends Modal {
     void this.render();
   }
 
-  private act(work: () => Promise<void>): void {
+  // 검토 행동은 정본을 움직인다 — PG 모드 반영 (#63). 반영이 409 로 재적재되면(ISSUE-939) 행동의
+  // 정본 효과가 덮이는데 큐는 이미 「확정」이라 카드가 다시 서지 않는다: 그 카드만 행동 전으로
+  // 돌리고 같은 행동을 새 작업본에 다시 한다.
+  private act(work: (store: GraphStore) => Promise<void>): void {
     void (async () => {
       try {
-        await work();
-        await this.plugin.persistCanonical(); // 검토 행동은 정본을 움직인다 — PG 모드 반영 (#63)
+        const store = this.plugin.store;
+        if (store === null) return;
+        const io = this.plugin.io;
+        const before = await loadReviewQueue(io, PLUGIN_VAULT_DIR);
+        await work(store);
+        const after = await loadReviewQueue(io, PLUGIN_VAULT_DIR);
+        await this.plugin.persistCanonical({
+          redo: async (fresh) => {
+            await saveReviewQueue(io, PLUGIN_VAULT_DIR, revertActed(before, after, await loadReviewQueue(io, PLUGIN_VAULT_DIR)));
+            await work(fresh);
+          },
+        });
       } catch (e) {
         new Notice(fmt(P.reviewFailed, { msg: (e as Error).message }));
       }
@@ -951,12 +1047,12 @@ class ReviewModal extends Modal {
         .setDesc(fmt(P.confidencePrefix, { band: confidenceBand(m.confidence), v: m.confidence }))
         .addButton((b) =>
           b.setButtonText(P.acceptBtn).onClick(() =>
-            this.act(() => acceptMergeAction(io, PLUGIN_VAULT_DIR, store, m.name, m.node)),
+            this.act((store) => acceptMergeAction(io, PLUGIN_VAULT_DIR, store, m.name, m.node)),
           ),
         )
         .addButton((b) =>
           b.setButtonText(P.rejectBtn).onClick(() =>
-            this.act(() => rejectMergeAction(io, PLUGIN_VAULT_DIR, store, m.name, m.node)),
+            this.act((store) => rejectMergeAction(io, PLUGIN_VAULT_DIR, store, m.name, m.node)),
           ),
         );
     }
@@ -981,7 +1077,7 @@ class ReviewModal extends Modal {
         })
         .addButton((b) =>
           b.setButtonText(P.acceptBtn).onClick(() =>
-            this.act(() =>
+            this.act((store) =>
               acceptTypingAction(io, PLUGIN_VAULT_DIR, store, registry, t.s, t.o, t.note, picked),
             ),
           ),
@@ -1000,7 +1096,7 @@ class ReviewModal extends Modal {
         inf.edges.forEach((e, index) => {
           row.addButton((b) =>
             b.setButtonText(fmt(P.retractEdgeBtn, { edge: `${e.s} ${e.v} ${e.o}` })).onClick(() =>
-              this.act(() => retractInferenceAction(io, PLUGIN_VAULT_DIR, store, registry, inf.fingerprint, index)),
+              this.act((store) => retractInferenceAction(io, PLUGIN_VAULT_DIR, store, registry, inf.fingerprint, index)),
             ),
           );
         });
@@ -1028,7 +1124,7 @@ class ReviewModal extends Modal {
         })
         .addButton((b) =>
           b.setButtonText(P.confirmBtn).onClick(() =>
-            this.act(async () => {
+            this.act(async (store) => {
               await confirmVerbAction(
                 io,
                 PLUGIN_VAULT_DIR,
@@ -1187,7 +1283,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.workspaceId ?? "")
           .onChange(async (v) => {
             this.plugin.settings.workspaceId = v.trim() === "" ? null : v.trim();
-            this.plugin.workspaceRev = null; // 전환 — 다음 투영이 새 스키마의 rev 를 적재한다
+            this.plugin.workspaceBase = null; // 전환 — 다음 투영이 새 멤버 스키마를 적재한다
             await this.plugin.saveSettings();
           }),
       )
