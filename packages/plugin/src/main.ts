@@ -424,12 +424,14 @@ export default class OntoFlowPlugin extends Plugin {
   // API 소스 수집 (ISSUE-364) — 분모는 허브 금고의 연결이다(설정 목록이 아니라): 콘솔의 「연결」
   // 버튼이 곧 등록이다 (#74 AC4 승계). known 증분 선별 → 허브 pull(버퍼 안 — 보관 0) → 같은
   // reconcile(디프·메아리 차단) → 같은 파이프라인. 워크스페이스 문맥이면 관리자가 연결한 조직
-  // 소스를 당긴다 — 트리거는 멤버 세션이다(허브 타이머 비채택: 보관 0 · 상시 표면 +0).
+  // 소스를 당긴다. 이 사이클은 동인 **하나**일 뿐이다 — 허브도 콘솔 버튼(#628)과 자동 가져오기
+  // 틱(ISSUE-516 — 개인·소속 워크스페이스 문맥 전부)으로 같은 소스를 당긴다(ISSUE-937: 옛
+  // 「허브 타이머 비채택」은 ISSUE-516 이전의 말). PG 정본에서 둘째 작성자의 409 는 되감기가 받는다(ISSUE-939).
   private async collectApiSources(verbose: boolean): Promise<void> {
     if (this.store === null) return;
     let info: IngestSourcesInfo;
     try {
-      info = await this.hub().ingestSources();
+      info = await this.hub().ingestSources(this.settings.canonical); // 정본 모드 신고 (ISSUE-940)
     } catch (e) {
       // 허브 미연결(주소·키 없음)이면 API 소스도 없다 — 시작 사이클에서는 조용히 쉰다.
       if (verbose) new Notice(fmt(P.sourceListFailed, { msg: (e as Error).message }));

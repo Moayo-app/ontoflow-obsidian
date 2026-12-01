@@ -828,6 +828,28 @@ export async function countCanonicalStatsPg(
   return { nodes, edges, pending };
 }
 
+/**
+ * 바닥 id 뒤에 생긴 개념·관계 수 (ISSUE-944) — 주간 리포트 메일의 「지난 7일」과 내비 미열람 점의
+ * 분모다. id 가 ulid 라 `id > floor` 가 곧 「그 시각 뒤」다(`weeklyDelta` 와 같은 경계 · SQL 직행
+ * COUNT 둘이라 덤프를 적재하지 않는다). 수만 돌려준다 — 이름은 읽지도 않는다.
+ */
+export async function countGrowthSincePg(
+  session: PgCanonicalSession,
+  schema: string,
+  floor: string,
+): Promise<{ nodes: number; edges: number }> {
+  assertCanonicalSchema(schema);
+  const s = schema;
+  const one = async (sql: string): Promise<number> => {
+    const rows = await session.query(sql, [floor]);
+    return Number((rows[0] as { c?: unknown } | undefined)?.c ?? 0);
+  };
+  return {
+    nodes: await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_nodes WHERE id > $1`),
+    edges: await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_edges WHERE id > $1`),
+  };
+}
+
 export async function listMergeProposalsPg(
   session: PgCanonicalSession,
   schema: string,

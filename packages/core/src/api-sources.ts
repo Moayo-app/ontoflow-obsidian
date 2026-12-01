@@ -6,10 +6,12 @@
 // 수집 상태(sources.json — #55 와 같은 자리)를 돌리는 루프 하나만 더한다. 전송(pull)은 주입이다 —
 // 코어는 허브 클라이언트를 모른다 (플러그인 main 이 조립, 테스트는 가짜).
 //
-// ⭕ 트리거 판정 (이 티켓 ②): **멤버 세션(플러그인)이 오케스트레이터다** — 허브 타이머 비채택.
-// 보관 0 과 정합한다(허브는 버퍼 안 pull → 응답뿐, 산출 저장 자리가 없다) · 상시 표면 +0(스케줄러
-// 돌봄이 없다) · 워크스페이스 소스(관리자가 금고에 연결)는 멤버 플러그인이 workspaceId 문맥으로
-// 같은 길을 당긴다 — 산출이 멤버 그래프에 서고 공유 표시·투영이 합집합으로 나른다 (#53·#214).
+// 트리거 (이 티켓 ② 당시 「멤버 세션(플러그인)이 오케스트레이터 — 허브 타이머 비채택」 · ISSUE-937
+// 교정): 플러그인 수집 사이클은 이제 동인 **하나**다. 허브가 같은 소스를 콘솔 버튼(#628)과 자동
+// 가져오기 틱(ISSUE-516 — 하루 1회 · 개인·소속 워크스페이스 문맥 전부)으로도 당기고, 허브 쪽
+// 산출은 사용자 PG 에 선다(허브 저장 자리 0 — 보관 0 무변). 워크스페이스 소스(관리자가 금고에 연결)는
+// 어느 동인이든 workspaceId 문맥으로 같은 길을 당긴다 — 산출이 멤버 그래프에 서고 공유 표시·
+// 투영이 합집합으로 나른다 (#53·#214).
 import { confluenceKnownOf, confluencePulledReader, jiraKnownOf, jiraPulledReader } from "./atlassian.js";
 import { dropboxKnownOf, dropboxPulledReader } from "./dropbox.js";
 import { evernoteKnownOf, evernotePulledReader } from "./evernote.js";

@@ -13,6 +13,7 @@ import type {
   Registry,
   ReindexNote,
 } from "./core.js";
+import type { CanonicalMode } from "./settings.js";
 
 export class HubClientError extends Error {
   constructor(
@@ -123,8 +124,12 @@ export interface HubClient extends Extractor {
   ping(): Promise<void>;
   /** 동기화 집행 (ISSUE-372 — 출고 표면) — 델타·매핑을 싣고 허브 판정 결과를 받는다. 크레딧 비소비(내보내기). */
   projectTo(dest: "notion" | "postgres", input: unknown): Promise<ProjectionWire>;
-  /** 연결된 수집 소스 — kinds 는 종전 그대로, github 닻 목록(ISSUE-482)이 곁에 실린다. */
-  ingestSources(): Promise<IngestSourcesInfo>;
+  /**
+   * 연결된 수집 소스 — kinds 는 종전 그대로, github 닻 목록(ISSUE-482)이 곁에 실린다.
+   * canonical 은 정본 모드 신고다 (ISSUE-940) — 허브가 로컬(SQLite) 정본 계정을 개인 문맥 자동
+   * 당김에서 뺀다(둘째 그래프·GPU 두 번 0). 실리는 것은 모드 한 칸뿐이다 — 기기·vault 식별자 0.
+   */
+  ingestSources(canonical: CanonicalMode): Promise<IngestSourcesInfo>;
   /** API 소스 한 종의 pull — known(증분 선별 재료)을 싣고 pull 결과(JSON)를 받는다.
    * anchor 는 복수 닻 kind(github — ISSUE-482)의 저장소 지정이다. */
   ingestPull(kind: string, known: unknown, anchor?: string): Promise<unknown>;
@@ -200,10 +205,10 @@ export function hubClient(
       await call("GET", "/v1/account");
     },
     projectTo: (dest, input) => post<ProjectionWire>(`/v1/project/${dest}`, input),
-    ingestSources: async () => {
+    ingestSources: async (canonical) => {
       const doc = await post<{ kinds?: unknown; github?: { anchors?: unknown; primary?: unknown } }>(
         "/v1/ingest/sources",
-        billed({}),
+        billed({ canonical }),
       );
       const anchors = Array.isArray(doc.github?.anchors) ? doc.github.anchors : [];
       return {

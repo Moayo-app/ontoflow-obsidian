@@ -140,7 +140,7 @@ describe("API 소스 수집 호출 (ISSUE-364)", () => {
   it("ingestSources 는 kinds 를 추리고, 워크스페이스 문맥이면 orgId 가 실린다", async () => {
     const { calls, fetchFn } = captureFetch(200, JSON.stringify({ kinds: ["notion", "jira"] }));
     const hub = hubClient("https://hub.test", async () => "tok", fetchFn, () => "org-1");
-    const info = await hub.ingestSources();
+    const info = await hub.ingestSources("sqlite");
     expect(info.kinds).toEqual(["notion", "jira"]);
     expect(info.githubAnchors).toEqual([]); // github 비연결 — 빈 목록·빈 승계 (ISSUE-482)
     expect(info.githubPrimary).toBe("");
@@ -154,9 +154,26 @@ describe("API 소스 수집 호출 (ISSUE-364)", () => {
       JSON.stringify({ kinds: ["github"], github: { anchors: ["a/b", "c/d"], primary: "a/b" } }),
     );
     const hub = hubClient("https://hub.test", async () => "tok", fetchFn);
-    const info = await hub.ingestSources();
+    const info = await hub.ingestSources("sqlite");
     expect(info.githubAnchors).toEqual(["a/b", "c/d"]);
     expect(info.githubPrimary).toBe("a/b");
+  });
+
+  // 정본 모드 신고 (ISSUE-940 — #936 D3a) — 플러그인이 이미 시작마다 부르는 이 호출에 정본
+  // 모드를 싣는다: 허브가 로컬(SQLite) 정본 계정을 개인 문맥 자동 당김에서 빼는 재료다. 실리는
+  // 것은 모드 한 칸뿐이다 — 기기·vault 의 이름·경로는 싣지 않는다(AC5).
+  it("ingestSources 는 정본 모드를 싣는다 — sqlite·pg 그대로, 그 밖의 칸은 0 (ISSUE-940)", async () => {
+    for (const mode of ["sqlite", "pg"] as const) {
+      const { calls, fetchFn } = captureFetch(200, JSON.stringify({ kinds: [] }));
+      const hub = hubClient("https://hub.test", async () => "tok", fetchFn);
+      await hub.ingestSources(mode);
+      expect(JSON.parse(calls[0]!.init.body ?? "{}")).toEqual({ canonical: mode });
+    }
+    // 워크스페이스 문맥 — orgId 와 나란히 실린다(비트는 계정의 개인 정본 몫이다).
+    const { calls, fetchFn } = captureFetch(200, JSON.stringify({ kinds: [] }));
+    const hub = hubClient("https://hub.test", async () => "tok", fetchFn, () => "org-1");
+    await hub.ingestSources("sqlite");
+    expect(JSON.parse(calls[0]!.init.body ?? "{}")).toEqual({ canonical: "sqlite", orgId: "org-1" });
   });
 
   it("ingestPull 은 kind 라우트에 known 을 싣는다", async () => {

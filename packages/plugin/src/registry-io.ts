@@ -1,4 +1,6 @@
-// 등록부 파일의 플러그인 쪽 입출력 — 정본은 그래프 홈의 registry.yml (vault 안 파일, moayo-hq#271).
+// 등록부 파일의 플러그인 쪽 입출력 — 그래프 홈의 registry.yml (vault 안 파일, moayo-hq#271).
+// SQLite 모드에선 이 파일이 등록부의 자리이고, PG 모드에선 시작 적재가 덮고 flush 가 되미는 작업
+// 사본이다(등록부의 자리는 사용자 PG — sync.ts loadPgCanonical · ISSUE-937: 옛 「정본은 이 파일」은 #63 이전의 말).
 import {
   REGISTRY_FILE,
   StoreError,
