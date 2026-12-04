@@ -9,9 +9,19 @@
 // 모른다. 스키마 분리(#53 조직 결의 ⓒ): 개인 `ontoflow`, 조직 구성원 `ontoflow_<구성원>` —
 // 자리만 조직, 정본은 개인 소유 그대로.
 //
+// ⭕ 예외 하나 (ISSUE-1082): 원격 MCP 의 읽기 도구는 전량 적재를 타지 않는다 — 이 파일 끝의 「부분 적재」 절이
+// 그 질문이 닿는 부분만 읽어 **부분 덤프**를 만들고, 같은 `restoreCanonical` · 같은 판정 엔진이 그 위에서
+// 돈다. 쓰기 길(flush)은 rev 가드 전량 치환이 계약이라 그대로다.
+//
 // 반쪽 커밋 0 (AC5): flush 는 rev 낙관적 잠금 가드를 단 단일 트랜잭션 — 가드 불일치·전송
 // 실패는 전량 롤백 + 명시 오류다. 모아요 보관 0 (AC3): 적재·반영 전부 사용자 PG 와 허브
 // 처리 버퍼 사이만 오간다 — 허브에 앉는 영속 상태가 없다.
+// noteName — 투영(project.ts)의 「경로 → 노트 이름」과 같은 식이다. 정본 경계는 투영 모듈을 모르므로 수집 쪽 것을 쓴다
+// (두 식이 갈리면 부분 적재 등가 시험이 선다 — 이름으로 찾는 노트).
+import { noteName } from "./collect.js";
+import type { NodeHit } from "./node-props.js";
+import { parseNodeProps } from "./node-props.js";
+import { isIdentifierPrefixVariant } from "./normalize.js";
 import { parseRegistry, serializeRegistry, SEED_REGISTRY, type Registry } from "./registry.js";
 import { openWorkingStore, type FileIo, type GraphStore } from "./store.js";
 
@@ -48,6 +58,13 @@ export function assertCanonicalSchema(schema: string): void {
 export const ORG_SCHEMA = "ontoflow_org";
 
 /**
+ * 업무 레코드 그래프 스키마 (ISSUE-926 · #912 — 워크스페이스 소유 자리). 워크스페이스 사용자
+ * 데이터베이스 안의 예약 이름이다 — 멤버 스키마(`ontoflow_<계정>`)도 공용 `ontoflow_org` 도 아니다.
+ * 계정 id 는 UUID 라 이 이름으로 접힐 수 없지만, ORG_SCHEMA 와 같은 결로 memberSchema 가 막는다.
+ */
+export const BUSINESS_GRAPH_SCHEMA = "ontoflow_business_records";
+
+/**
  * 계정 id → 멤버 스키마 이름. 규칙은 CANONICAL_SCHEMA_SHAPE 하나 + 공용 자리 예약이다.
  * 계정 id 는 UUID(하이픈 포함)라 그대로는 비인용 식별자가 못 된다 — 하이픈만 `_` 로 접는다
  * (#426 · 스키마 모양 결의 #53 ⓒ 무변). UUID 에는 `_` 가 없어 접힘이 충돌을 만들지 않는다.
@@ -60,6 +77,9 @@ export function memberSchema(accountId: string): string {
   }
   if (schema === ORG_SCHEMA) {
     throw new PgStoreError(422, [`예약된 자리다 — ${ORG_SCHEMA} 는 조직 공용 스키마라 멤버가 쓸 수 없다`]);
+  }
+  if (schema === BUSINESS_GRAPH_SCHEMA) {
+    throw new PgStoreError(422, [`예약된 자리다 — ${BUSINESS_GRAPH_SCHEMA} 는 업무 레코드 그래프라 멤버가 쓸 수 없다`]);
   }
   return schema;
 }
@@ -338,6 +358,13 @@ function ddl(schema: string): PgStatement[] {
     },
     // 근거 발췌 (ISSUE-876) — 가산 칸. 옛 행은 NULL(발췌 없음)로 남고 재추출·재수집을 강제하지 않는다.
     { sql: `ALTER TABLE ${s}.canonical_edges ADD COLUMN IF NOT EXISTS excerpt TEXT` },
+    // 부분 적재의 색인 (ISSUE-1082) — 원격 MCP 읽기가 「그 노드에 닿은 엣지」「그 노트에서 나온 엣지」
+    // 「그 별칭 · 그 경로의 노드」를 표 전체 훑기 없이 집는다. 멱등이고, 이미 선 표에는 첫 적재가 한 번 세운다.
+    { sql: `CREATE INDEX IF NOT EXISTS canonical_edges_s_idx ON ${s}.canonical_edges(s)` },
+    { sql: `CREATE INDEX IF NOT EXISTS canonical_edges_o_idx ON ${s}.canonical_edges(o)` },
+    { sql: `CREATE INDEX IF NOT EXISTS canonical_edges_src_note_idx ON ${s}.canonical_edges(src_note)` },
+    { sql: `CREATE INDEX IF NOT EXISTS canonical_nodes_path_idx ON ${s}.canonical_nodes(path)` },
+    { sql: `CREATE INDEX IF NOT EXISTS canonical_aliases_alias_idx ON ${s}.canonical_aliases(alias)` },
     { sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_distinctions(a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(a, b))` },
     {
       sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_projections(
@@ -367,7 +394,8 @@ function ddl(schema: string): PgStatement[] {
       // 덤프·flush 전량 교체의 밖이다 (TABLES 비포함 — 수집함과 같은 결: 반영이 보류함을 지우지
       // 않는다). 평결의 영속 자리는 이 표가 아니다 — 합치기 = 별칭(+병합 수술), 아니요 = 분리
       // 박제(canonical_distinctions): 정규화가 그 둘을 이미 다시 묻지 않으므로(별칭 히트·후보
-      // 제외 AC5), 평결난 행은 지우기만 하면 재생성이 구조적으로 없다.
+      // 제외 AC5), 평결난 행은 지우기만 하면 재생성이 구조적으로 없다. 평결 밖에서 행이 지워지는
+      // 길은 당김 끝 다듬기 하나다(ISSUE-1068 `pruneMergeProposalsPg` — 묻지 않을 꼴 · 대상 소멸).
       sql: `CREATE TABLE IF NOT EXISTS ${s}.canonical_proposals(
         name TEXT NOT NULL, node TEXT NOT NULL, confidence REAL NOT NULL, at TEXT NOT NULL, PRIMARY KEY(name, node))`,
     },
@@ -436,6 +464,15 @@ function ddl(schema: string): PgStatement[] {
         PRIMARY KEY(verb_raw, note, s, o))`,
     },
   ];
+}
+
+/**
+ * 정본 표 · 색인 보증 — 멱등. 적재(`loadCanonicalFromPg`)와 부분 적재(이 파일 끝 · ISSUE-1082)가
+ * 같은 DDL 을 지난다: 빈 DB 의 첫 읽기가 정본의 탄생이라는 계약이 어느 길로 와도 같다.
+ */
+export async function ensureCanonicalSchema(session: PgCanonicalSession, schema: string): Promise<void> {
+  assertCanonicalSchema(schema);
+  await session.transact(ddl(schema));
 }
 
 /** 멤버 스키마 프로비저닝 (AC1) — ddl 이 멱등이라 재호출·선적재와 무해하게 겹친다. */
@@ -779,6 +816,9 @@ export interface MergeProposalRow {
   at: string;
   /** 영향도 — 두 끝 노드의 연결 차수 합: 조망을 가장 크게 바꾸는 병합이 카드 맨 앞에 선다. */
   weight: number;
+  /** weight 의 두 항 (#1038) — 카드의 근거 줄: 합치면 남는 이름(node)과 붙는 이름(name)이 각각 얼마나 쓰이나. */
+  nameDegree: number;
+  nodeDegree: number;
 }
 
 /** 당김이 끝날 때마다 upsert — 같은 쌍은 최신 확신도·시각으로 덮는다 (행 증식 0). */
@@ -797,6 +837,39 @@ export async function saveMergeProposalsPg(
       params: [p.name, p.node, p.confidence, now],
     })),
   );
+}
+
+/**
+ * 보류함 다듬기 (ISSUE-1068) — 당김 끝, 제안 저장 직후에 돈다. 보류함은 덮어쓰기만 하고 행이 지워지는
+ * 길이 평결·병합 수술뿐이라, 이제는 묻지 않을 행이 재색인 뒤에도 남았다(실측 2026-12-04: 식별자 접두
+ * 97 · 대상 소멸 33). 지우는 것은 둘이다:
+ *   ① 식별자 접두 쌍(#1019 — 정규화가 더는 후보로 올리지 않는 꼴, 그 전에 쌓인 행)
+ *   ② 대상 노드(`node`)가 정본에 없는 쌍(분해 진단 `merges.stale` 과 같은 판정)
+ * ⛔ 분리 박제(distinctions)는 쓰지 않는다 — 기계는 묻지 않을 뿐 기록하지 않는다(#1016 ②). 지운 수만 돌려준다.
+ */
+export async function pruneMergeProposalsPg(session: PgCanonicalSession, schema: string): Promise<number> {
+  assertCanonicalSchema(schema);
+  const s = schema;
+  const rows = (await session.query(
+    `SELECT p.name, p.node, n.name AS present
+     FROM ${s}.canonical_proposals p
+     LEFT JOIN ${s}.canonical_nodes n ON n.name = p.node`,
+    [],
+  )) as { name: string; node: string; present: string | null }[];
+  const doomed = new Map<string, { name: string; node: string }>();
+  for (const r of rows) {
+    if (r.present === null || r.present === undefined || isIdentifierPrefixVariant(r.name, r.node)) {
+      doomed.set(`${r.name}\u0000${r.node}`, { name: r.name, node: r.node });
+    }
+  }
+  if (doomed.size === 0) return 0;
+  await session.transact(
+    [...doomed.values()].map((d) => ({
+      sql: `DELETE FROM ${s}.canonical_proposals WHERE name = $1 AND node = $2`,
+      params: [d.name, d.node],
+    })),
+  );
+  return doomed.size;
 }
 
 /** 영향도 상위 카드 재료 — 차수는 mapOf(#546)와 같은 한 패스 집계다. totals 는 「외 n건」 줄. */
@@ -864,7 +937,8 @@ export async function listMergeProposalsPg(
        SELECT id, COUNT(*) AS c
        FROM (SELECT s AS id FROM ${s}.canonical_edges UNION ALL SELECT o AS id FROM ${s}.canonical_edges WHERE o <> s) AS de
        GROUP BY id)
-     SELECT p.name, p.node, p.confidence, p.at, COALESCE(dn.c, 0) + COALESCE(dm.c, 0) AS weight
+     SELECT p.name, p.node, p.confidence, p.at, COALESCE(dn.c, 0) + COALESCE(dm.c, 0) AS weight,
+            COALESCE(dm.c, 0) AS name_degree, COALESCE(dn.c, 0) AS node_degree
      FROM ${s}.canonical_proposals p
      LEFT JOIN ${s}.canonical_nodes n ON n.name = p.node
      LEFT JOIN deg dn ON dn.id = n.id
@@ -877,13 +951,23 @@ export async function listMergeProposalsPg(
   return {
     total,
     proposals: rows.map((r) => {
-      const row = r as { name: string; node: string; confidence: unknown; at: string; weight: unknown };
+      const row = r as {
+        name: string;
+        node: string;
+        confidence: unknown;
+        at: string;
+        weight: unknown;
+        name_degree: unknown;
+        node_degree: unknown;
+      };
       return {
         name: row.name,
         node: row.node,
         confidence: Number(row.confidence),
         at: row.at,
         weight: Number(row.weight),
+        nameDegree: Number(row.name_degree),
+        nodeDegree: Number(row.node_degree),
       };
     }),
   };
@@ -909,6 +993,42 @@ export async function recordDistinctionPg(
       params: [a, b, b, a],
     },
   ]);
+}
+
+/** 대기 중인 병합 제안의 쌍 전부 (#1038) — 일괄 「따로 두기」의 분모와 그 버튼의 수. 이름뿐이다. */
+export async function listMergeProposalPairsPg(
+  session: PgCanonicalSession,
+  schema: string,
+): Promise<{ name: string; node: string }[]> {
+  assertCanonicalSchema(schema);
+  const rows = await session.query(`SELECT name, node FROM ${schema}.canonical_proposals ORDER BY name, node`, []);
+  return rows.map((r) => ({ name: (r as { name: string }).name, node: (r as { node: string }).node }));
+}
+
+/**
+ * 여러 쌍의 분리 판정을 한 트랜잭션에 (#1038 — 사람이 누른 일괄 「따로 두기」). 한 쌍의
+ * recordDistinctionPg 와 같은 두 문장을 쌍마다 싣는다: 분리 박제 + 보류 행 소거. 그래프(노드·엣지·별칭)는
+ * 건드리지 않는다 — 기각은 그래프 무변이라 일괄이 안전하다(#801 과 같은 결).
+ */
+export async function recordDistinctionsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  pairs: readonly { name: string; node: string }[],
+): Promise<void> {
+  assertCanonicalSchema(schema);
+  if (pairs.length === 0) return;
+  await session.transact(
+    pairs.flatMap(({ name, node }) => {
+      const [a, b] = name < node ? [name, node] : [node, name];
+      return [
+        { sql: `INSERT INTO ${schema}.canonical_distinctions(a, b) VALUES ($1,$2) ON CONFLICT DO NOTHING`, params: [a, b] },
+        {
+          sql: `DELETE FROM ${schema}.canonical_proposals WHERE (name = $1 AND node = $2) OR (name = $3 AND node = $4)`,
+          params: [a, b, b, a],
+        },
+      ];
+    }),
+  );
 }
 
 /**
@@ -1299,6 +1419,58 @@ export async function listInferenceVerdictFingerprintsPg(
   return new Set(rows.map((r) => (r as { fingerprint: string }).fingerprint));
 }
 
+/**
+ * 분해 진단의 보류함 재료 (ISSUE-1017) — 네 보류함의 **미결 행** 전부와 평결 박제 지문. 이름이
+ * 실리지만 호출자(허브 분해 라우트)의 처리 버퍼 안에서만 쓰이고, 밖으로 나가는 것은 수뿐이다
+ * (insightBreakdown). WHERE 는 화면 창구와 같다 — 동사 임계만 여기서 걸지 않는다(임계 미만도
+ * 따로 세려고 — 판정은 insightBreakdown 이 같은 임계로 한다).
+ */
+export async function loadInsightPendingPg(
+  session: PgCanonicalSession,
+  schema: string,
+): Promise<{
+  merges: { name: string; node: string; confidence: number }[];
+  verbs: { verbRaw: string; seen: number }[];
+  typings: { s: string; o: string; note: string; suggestedVerb: string | null; verbRaw: string | null }[];
+  tableEdges: number;
+  verdictKeys: Set<string>;
+  /** 동사 원문 귀속 자리 (ISSUE-1045) — 원문 칸은 읽지 않는다: 진단은 자리만 센다. */
+  evidencePairs: { note: string; s: string; o: string }[];
+}> {
+  assertCanonicalSchema(schema);
+  const s = schema;
+  const merges = (await session.query(`SELECT name, node, confidence FROM ${s}.canonical_proposals`, [])).map((r) => {
+    const row = r as { name: string; node: string; confidence: unknown };
+    return { name: row.name, node: row.node, confidence: Number(row.confidence) };
+  });
+  const verbs = (
+    await session.query(`SELECT verb_raw, seen FROM ${s}.canonical_verb_proposals WHERE resolved = 0`, [])
+  ).map((r) => {
+    const row = r as { verb_raw: string; seen: unknown };
+    return { verbRaw: row.verb_raw, seen: Number(row.seen) };
+  });
+  const typings = (
+    await session.query(
+      `SELECT s, o, note, suggested_verb, verb_raw FROM ${s}.canonical_typing_proposals WHERE resolved = 0`,
+      [],
+    )
+  ).map((r) => {
+    const row = r as { s: string; o: string; note: string; suggested_verb?: string | null; verb_raw?: string | null };
+    return { s: row.s, o: row.o, note: row.note, suggestedVerb: row.suggested_verb ?? null, verbRaw: row.verb_raw ?? null };
+  });
+  const tableRows = await session.query(`SELECT COUNT(*) AS c FROM ${s}.canonical_table_edges WHERE declined = 0`, []);
+  const tableEdges = Number((tableRows[0] as { c?: unknown } | undefined)?.c ?? 0);
+  // 같은 자리에 원문이 여럿이어도 자리는 하나다 — DISTINCT 로 접는다.
+  const evidencePairs = (
+    await session.query(`SELECT DISTINCT note, s, o FROM ${s}.canonical_verb_proposal_pairs`, [])
+  ).map((r) => {
+    const row = r as { note: string; s: string; o: string };
+    return { note: row.note, s: row.s, o: row.o };
+  });
+  const verdictKeys = await listInferenceVerdictFingerprintsPg(session, s);
+  return { merges, verbs, typings, tableEdges, verdictKeys, evidencePairs };
+}
+
 export async function saveVerbObservationsPg(
   session: PgCanonicalSession,
   schema: string,
@@ -1428,6 +1600,70 @@ export async function clearVerbProposalPairsPg(
  * 재적용이 닿은 타이핑 제안의 평결 (ISSUE-856) — 그 링크는 이미 확정 동사로 섰다: 같은 질문을
  * 다시 세우지 않는다. 대기 행만 고친다(이미 평결난 행은 사람의 답이 이긴다). 고친 행 수를 돌려준다.
  */
+/**
+ * 동사별 기계 엣지 수 (#1044 — 영수증 「자동으로 정한 관계 N건」). `by = 'auto'` 만 센다 — 사람이 만진 엣지는
+ * 기계가 정한 것이 아니다. 수만 돌려준다.
+ */
+export async function countAutoEdgesByVerbsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  verbs: readonly string[],
+): Promise<number> {
+  assertCanonicalSchema(schema);
+  if (verbs.length === 0) return 0;
+  const marks = verbs.map((_, i) => "$" + String(i + 1)).join(",");
+  const rows = await session.query(
+    `SELECT COUNT(*) AS c FROM ${schema}.canonical_edges WHERE by = 'auto' AND v IN (${marks})`,
+    [...verbs],
+  );
+  return Number((rows[0] as { c?: unknown } | undefined)?.c ?? 0);
+}
+
+/**
+ * 타이핑 카드 다시 열기 (#1044 되돌리기) — system 동사로 닫혔거나 처음부터 직발행돼 카드가 없던 링크를 미결
+ * 카드로 세운다. 사람이 고른 답(`verb` 가 system 동사가 아닌 행)은 건드리지 않는다.
+ */
+export async function reopenTypingProposalsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  rows: readonly { s: string; o: string; note: string }[],
+  systemVerbs: readonly string[],
+  now: string,
+): Promise<void> {
+  assertCanonicalSchema(schema);
+  if (rows.length === 0) return;
+  const marks = systemVerbs.map((_, i) => "$" + String(i + 4)).join(",");
+  await session.transact(
+    rows.flatMap((r) => [
+      {
+        sql: `INSERT INTO ${schema}.canonical_typing_proposals(s, o, note, at) VALUES ($1,$2,$3,$4) ON CONFLICT (s, o, note) DO NOTHING`,
+        params: [r.s, r.o, r.note, now],
+      },
+      {
+        sql: `UPDATE ${schema}.canonical_typing_proposals SET resolved = 0, verb = NULL
+          WHERE s = $1 AND o = $2 AND note = $3 AND resolved = 1 AND verb IN (${marks})`,
+        params: [r.s, r.o, r.note, ...systemVerbs],
+      },
+    ]),
+  );
+}
+
+/** 동사 제안 다시 열기 (#1044 되돌리기) — system 동사가 닫은 원문 카드를 미결로 돌린다. 행이 없으면 아무것도 안 한다. */
+export async function reopenVerbProposalsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  raws: readonly string[],
+): Promise<void> {
+  assertCanonicalSchema(schema);
+  if (raws.length === 0) return;
+  await session.transact(
+    raws.map((raw) => ({
+      sql: `UPDATE ${schema}.canonical_verb_proposals SET resolved = 0 WHERE verb_raw = $1`,
+      params: [raw],
+    })),
+  );
+}
+
 export async function resolveTypingProposalsPg(
   session: PgCanonicalSession,
   schema: string,
@@ -1471,4 +1707,285 @@ export async function resolveVerbProposalPg(
     },
   ]);
   return true;
+}
+
+// ---- 부분 적재 (ISSUE-1082) — 원격 MCP 의 읽기 도구가 **그 질문이 닿는 부분만** PG 에서 읽는다.
+//
+// 그전 꼴: 도구 호출마다 `loadCanonicalFromPg` 가 일곱 표를 전량 읽고 `restoreCanonical` 이 행마다
+// INSERT 해 작업본을 세웠다 — 응답은 노드 하나의 이웃 몇십 줄인데 건너오는 것은 그래프 전부였다
+// (비용이 그래프 크기에 선형 · 요청 빈도 문 #353 의 근거가 그것이다).
+//
+// 이 절의 꼴: 「읽는 범위만 좁히고 판정은 한 벌」.
+//   · 검색은 일치 · 차수 · 정렬 · 상한이 PG 한 질의다 — 건너오는 것은 히트와 그 별칭뿐이다.
+//   · 이웃 · 노트 부분 그래프는 **부분 덤프**를 세워 기존 `restoreCanonical` 로 넘긴다. 그 작업본 위에서
+//     `neighborsOf` · `noteSubgraphOf` · `contradictionMarks` 가 **한 줄도 바뀌지 않고** 돈다.
+//
+// ⭐ 부분 덤프가 전량 적재와 같은 답을 내는 까닭 — 응답이 기대는 엣지는 셋뿐이다:
+//   ① 응답 엣지 자체(그 노드에 닿은 것 · 그 노트에서 나온 것).
+//   ② 모순의 쌍 판정(역방향 · 상반 — resurface.ts ①②)은 **같은 두 노드 사이**의 엣지만 본다 ⇒ 응답
+//      엣지의 양끝 쌍 사이에 선 엣지 전부(다른 노트에서 온 것 포함).
+//   ③ 모순의 순환 판정(③)은 분류 · 구성 동사만 걷고 길이가 9 로 막혀 있다 ⇒ 응답 엣지를 지나는
+//      순환의 노드는 씨앗(응답 엣지의 끝점)에서 앞으로 9홉 · 뒤로 9홉 안에 **둘 다** 든다. 그 노드들
+//      사이의 분류 · 구성 엣지 전부(유도 부분 그래프)를 데려온다.
+//   지문은 노드 이름 집합으로 서고(순서 무관) 같은 지문은 첫 발견이 이기는데, 그 「첫」은 그 노드
+//   집합 안의 엣지 순서로만 정해진다 ⇒ 유도 부분 그래프가 다 있으면 전량과 같은 발견이 선다.
+//
+// ⚠️ SQL 은 PG 와 SQLite 가 함께 읽는 꼴로만 쓴다 — 시험의 가짜 PG 가 sql.js 다(자리표 `$n` 은 한 번씩만:
+//    가짜는 `?` 로 바꿔 순서대로 묶는다). 방언이 갈리는 곳은 하나, 바이트 순 대조 `COLLATE "C"` 다
+//    (가짜가 `COLLATE BINARY` 로 옮긴다): 작업본(SQLite)은 이름을 바이트로 정렬하고 `LIKE` 가 ASCII 만
+//    접는다 — PG 기본 대조는 둘 다 다르다. "C" 대조의 `lower()` 는 ASCII 만 접어 그 의미를 그대로 지킨다.
+// ⛔ 읽기 전용 — 이 절이 내보내는 문장에 INSERT · UPDATE · DELETE 가 없다.
+// 자리는 pg-store.ts 다 — 정본 테이블 SQL 은 이 파일 밖에서 금지다(org-boundary 가드 · #191 ⑤).
+
+/** 순환 판정의 걸음 상한 — resurface.ts 의 `path.length >= 8` + 닫는 엣지 하나 = 9. */
+const CYCLE_HOPS = 9;
+
+const escapeLike = (q: string): string => q.replace(/[\\%_]/g, (c) => `\\${c}`);
+
+type Row = Record<string, unknown>;
+
+const NODE_COLS = "id, name, kind, path, props";
+const EDGE_COLS = "e.id, e.s, e.v, e.o, e.confidence, e.fallback, e.by, e.src_note, e.src_lost, e.origin, e.excerpt";
+
+/** 자리표 발급기 — `$n` 을 한 번씩만 쓴다(가짜 PG 는 순서대로 묶는다). */
+function binder(): { p(value: unknown): string; params: unknown[] } {
+  const params: unknown[] = [];
+  return {
+    params,
+    p(value) {
+      params.push(value);
+      return `$${String(params.length)}`;
+    },
+  };
+}
+
+interface Head {
+  rev: number;
+  registryYml: string;
+  meta: CanonicalDump["meta"];
+  /** 분류 · 구성 동사 — 순환 판정이 걷는 동사 집합(resurface.ts ③ 과 같은 식). */
+  hierVerbs: string[];
+}
+
+async function head(session: PgCanonicalSession, schema: string): Promise<Head> {
+  const meta = (await session.query(`SELECT key, value FROM ${schema}.canonical_meta ORDER BY key`)) as {
+    key: string;
+    value: string;
+  }[];
+  const map = new Map(meta.map((m) => [m.key, m.value]));
+  const rev = Number(map.get("rev") ?? "0");
+  if (!Number.isInteger(rev) || rev < 0) throw new PgStoreError(422, [`rev 가 수가 아니다: ${map.get("rev")}`]);
+  const registryYml = map.get("registry_yml") ?? serializeRegistry(SEED_REGISTRY);
+  const hierVerbs = parseRegistry(registryYml)
+    .verbs.filter((v) => v.superclass === "분류" || v.superclass === "구성")
+    .map((v) => v.id);
+  return { rev, registryYml, meta: meta.filter((m) => m.key !== "rev" && m.key !== "registry_yml"), hierVerbs };
+}
+
+/** 동사 등록부만 — `verb_registry` 도구와 모순 판정의 재료. 그래프 표는 읽지 않는다. */
+export async function loadRegistryYmlFromPg(session: PgCanonicalSession, schema: string): Promise<string> {
+  assertCanonicalSchema(schema);
+  await ensureCanonicalSchema(session, schema);
+  return (await head(session, schema)).registryYml;
+}
+
+/**
+ * 검색 — `searchNodes`(graph-query.ts)와 같은 판정을 PG 에서 낸다: 이름 · 별칭 부분 일치(ASCII 만 접는다),
+ * 정확 일치 > 차수 > 이름(바이트 순), 상한 1~100. 빈 질의는 빈 결과다.
+ */
+export async function searchNodesPg(
+  session: PgCanonicalSession,
+  schema: string,
+  query: string,
+  limit = 20,
+): Promise<NodeHit[]> {
+  assertCanonicalSchema(schema);
+  const q = query.trim();
+  if (q.length === 0) return [];
+  await ensureCanonicalSchema(session, schema);
+  const s = schema;
+  const like = `%${escapeLike(q)}%`;
+  const b = binder();
+  const rows = await session.query(
+    `SELECT n.id, n.name, n.kind, n.props,
+            CAST((SELECT COUNT(*) FROM ${s}.canonical_edges e WHERE e.s = n.id OR e.o = n.id) AS INTEGER) AS degree
+     FROM ${s}.canonical_nodes n
+     WHERE lower(n.name COLLATE "C") LIKE lower(${b.p(like)} COLLATE "C") ESCAPE '\\'
+        OR EXISTS (SELECT 1 FROM ${s}.canonical_aliases a
+                   WHERE a.node_id = n.id AND lower(a.alias COLLATE "C") LIKE lower(${b.p(like)} COLLATE "C") ESCAPE '\\')
+     ORDER BY (n.name = ${b.p(q)}) DESC, degree DESC, n.name COLLATE "C"
+     LIMIT ${b.p(Math.max(1, Math.min(limit, 100)))}`,
+    b.params,
+  );
+  const hits: NodeHit[] = [];
+  for (const r of rows) {
+    const aliases = await session.query(
+      `SELECT alias FROM ${s}.canonical_aliases WHERE node_id = $1 ORDER BY alias COLLATE "C"`,
+      [r.id],
+    );
+    hits.push({
+      name: r.name as string,
+      kind: r.kind as string,
+      degree: Number(r.degree),
+      props: parseNodeProps(r.props as string | null),
+      aliases: aliases.map((a) => a.alias as string),
+    });
+  }
+  return hits;
+}
+
+/**
+ * 부분 덤프를 조립한다 — `own` 은 응답 엣지를 고르는 조건(별칭 `e`), `pair` 는 그 양끝 쌍 사이의
+ * 엣지를 더 데려오는 조건(없으면 null — 이웃은 응답 엣지가 이미 그 쌍 전부다), `seed` 는 순환 닫힘의
+ * 씨앗 노드 id 를 내는 부질의다. 조건들은 자리표를 스스로 발급한다(부를 때마다 새 `$n`).
+ */
+async function partialDump(
+  session: PgCanonicalSession,
+  schema: string,
+  h: Head,
+  focusId: string | null,
+  parts: {
+    own: (b: ReturnType<typeof binder>) => string;
+    pair: ((b: ReturnType<typeof binder>) => string) | null;
+    seed: (b: ReturnType<typeof binder>) => string;
+  } | null,
+): Promise<CanonicalDump> {
+  const s = schema;
+  const E = `${s}.canonical_edges`;
+  let edges: CanonicalDump["edges"] = [];
+  if (parts !== null) {
+    const b = binder();
+    const verbs = (): string => h.hierVerbs.map((v) => b.p(v)).join(", ");
+    // 순환 닫힘 — 씨앗에서 분류 · 구성 동사로 앞 · 뒤 9홉 안에 둘 다 드는 노드들의 유도 부분 그래프.
+    const ring =
+      h.hierVerbs.length === 0
+        ? null
+        : `WITH RECURSIVE
+             seed(id) AS (${parts.seed(b)}),
+             fwd(id, d) AS (
+               SELECT id, 0 FROM seed
+               UNION
+               SELECT x.o, f.d + 1 FROM fwd f JOIN ${E} x ON x.s = f.id
+               WHERE f.d < ${String(CYCLE_HOPS)} AND x.v IN (${verbs()})),
+             bwd(id, d) AS (
+               SELECT id, 0 FROM seed
+               UNION
+               SELECT x.s, w.d + 1 FROM bwd w JOIN ${E} x ON x.o = w.id
+               WHERE w.d < ${String(CYCLE_HOPS)} AND x.v IN (${verbs()})),
+             ring(id) AS (SELECT id FROM fwd INTERSECT SELECT id FROM bwd)`;
+    const where = [
+      `(${parts.own(b)})`,
+      ...(parts.pair === null ? [] : [`(${parts.pair(b)})`]),
+      ...(ring === null
+        ? []
+        : [`(e.v IN (${verbs()}) AND e.s IN (SELECT id FROM ring) AND e.o IN (SELECT id FROM ring))`]),
+    ];
+    // ⚠️ 정렬은 전량 적재와 같은 `ORDER BY id`(같은 대조) — 작업본의 행 순서가 같아야 같은 키의 「마지막 행」이 같다.
+    edges = (await session.query(
+      `${ring ?? ""} SELECT ${EDGE_COLS} FROM ${E} e WHERE ${where.join(" OR ")} ORDER BY e.id`,
+      b.params,
+    )) as CanonicalDump["edges"];
+  }
+  // 노드 — 응답 엣지 · 닫힘 엣지의 양끝과 조회 노드. 엣지 수가 닫힘 크기라 id 목록도 그만큼이다.
+  const ids = [...new Set([...(focusId === null ? [] : [focusId]), ...edges.flatMap((e) => [e.s, e.o])])];
+  const nodes: CanonicalDump["nodes"] = [];
+  for (let i = 0; i < ids.length; i += ID_CHUNK) {
+    const b = binder();
+    const list = ids.slice(i, i + ID_CHUNK).map((id) => b.p(id)).join(", ");
+    nodes.push(
+      ...((await session.query(
+        `SELECT ${NODE_COLS} FROM ${s}.canonical_nodes WHERE id IN (${list})`,
+        b.params,
+      )) as CanonicalDump["nodes"]),
+    );
+  }
+  // 전량 적재의 `ORDER BY id` 는 PG 대조를 따른다 — 조각들을 그 순서로 합칠 수 없어 여기서는 엣지가 준
+  // 등장 순서를 따르지 않고 id 로 고정한다. 노드 표의 행 순서에 기대는 판정은 읽기 도구에 없다.
+  nodes.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  const aliases =
+    focusId === null
+      ? []
+      : ((await session.query(
+          `SELECT node_id, alias FROM ${s}.canonical_aliases WHERE node_id = $1 ORDER BY node_id, alias`,
+          [focusId],
+        )) as CanonicalDump["aliases"]);
+  return {
+    schema: CANONICAL_DUMP_SCHEMA,
+    rev: h.rev,
+    registryYml: h.registryYml,
+    nodes,
+    aliases,
+    edges,
+    distinctions: [],
+    projections: [],
+    meta: h.meta,
+    shares: [],
+  };
+}
+
+/** 한 질의의 `IN (…)` 목록 크기 — SQLite 자리표 상한(32,766) · PG(65,535) 아래. */
+const ID_CHUNK = 5000;
+
+/**
+ * `neighbors` 의 부분 덤프 — 그 노드(이름, 없으면 별칭) · 닿은 엣지 · 양끝 노드 · 그 노드의 별칭 + 순환 닫힘.
+ * 그런 노드가 없으면 그래프 행이 빈 덤프다(`neighborsOf` 가 「없다」로 답한다).
+ */
+export async function loadNeighborhoodDump(
+  session: PgCanonicalSession,
+  schema: string,
+  name: string,
+): Promise<CanonicalDump> {
+  assertCanonicalSchema(schema);
+  await ensureCanonicalSchema(session, schema);
+  const s = schema;
+  const h = await head(session, schema);
+  const q = name.trim();
+  const byName = (await session.query(`SELECT id FROM ${s}.canonical_nodes WHERE name = $1`, [q]))[0] as Row | undefined;
+  // 같은 별칭이 두 노드에 서 있으면 작업본은 별칭 표의 기본 키 순(node_id)으로 첫 행을 집는다.
+  const byAlias =
+    byName ??
+    ((
+      await session.query(
+        `SELECT a.node_id AS id FROM ${s}.canonical_aliases a JOIN ${s}.canonical_nodes n ON n.id = a.node_id
+         WHERE a.alias = $1 ORDER BY a.node_id COLLATE "C" LIMIT 1`,
+        [q],
+      )
+    )[0] as Row | undefined);
+  if (byAlias === undefined) return partialDump(session, schema, h, null, null);
+  const id = byAlias.id as string;
+  return partialDump(session, schema, h, id, {
+    own: (b) => `e.s = ${b.p(id)} OR e.o = ${b.p(id)}`,
+    pair: null,
+    seed: (b) => `SELECT ${b.p(id)}`,
+  });
+}
+
+/**
+ * `note_subgraph` 의 부분 덤프 — 그 노트의 노드(경로, 없으면 이름) · 그 노트 출처의 엣지 · 양끝 노드 ·
+ * 그 노드의 별칭 + 같은 쌍의 다른 노트 엣지(역방향 · 상반 판정) + 순환 닫힘.
+ */
+export async function loadNoteSubgraphDump(
+  session: PgCanonicalSession,
+  schema: string,
+  notePath: string,
+): Promise<CanonicalDump> {
+  assertCanonicalSchema(schema);
+  await ensureCanonicalSchema(session, schema);
+  const s = schema;
+  const E = `${s}.canonical_edges`;
+  const h = await head(session, schema);
+  const node =
+    ((await session.query(`SELECT id FROM ${s}.canonical_nodes WHERE path = $1`, [notePath]))[0] as Row | undefined) ??
+    ((await session.query(`SELECT id FROM ${s}.canonical_nodes WHERE name = $1`, [noteName(notePath)]))[0] as
+      | Row
+      | undefined);
+  return partialDump(session, schema, h, node === undefined ? null : (node.id as string), {
+    own: (b) => `e.src_note = ${b.p(notePath)}`,
+    pair: (b) =>
+      `EXISTS (SELECT 1 FROM ${E} n WHERE n.src_note = ${b.p(notePath)}
+               AND ((e.s = n.s AND e.o = n.o) OR (e.s = n.o AND e.o = n.s)))`,
+    seed: (b) =>
+      `SELECT n.s FROM ${E} n WHERE n.src_note = ${b.p(notePath)}
+       UNION SELECT n.o FROM ${E} n WHERE n.src_note = ${b.p(notePath)}`,
+  });
 }

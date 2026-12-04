@@ -5,7 +5,7 @@
 // 포맷이라 BYOAI 정본 직결(어느 도구로든 직접 연다)이 그대로 성립한다. 디스크 원자성은
 // 임시 파일 + rename 으로 진다.
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
-import { FALLBACK_VERB_ID, SEED_REGISTRY, serializeRegistry, verbEnum, type Registry } from "./registry.js";
+import { FALLBACK_VERB_ID, SEED_REGISTRY, serializeRegistry, storableVerbs, verbEnum, type Registry } from "./registry.js";
 
 export const ONTOFLOW_DIR = ".ontoflow";
 export const DB_FILE = "graph.sqlite";
@@ -387,7 +387,8 @@ export async function applyPatch(
   registry: Registry,
   patch: Patch,
 ): Promise<PatchResult> {
-  const verbs = new Set(verbEnum(registry));
+  // 저장 검증은 등록부 + system 동사(#1044)다 — 추출 json_schema(verbEnum)와 다른 집합이다.
+  const verbs = new Set(storableVerbs(registry));
   const problems = patch.add.flatMap((e, i) => validateEdge(verbs, e, i));
   if (problems.length > 0) throw new StoreError(problems);
 
@@ -513,6 +514,9 @@ export async function retractNote(store: GraphStore, notePath: string): Promise<
  *    가리켜지지 않게 된 노드는 고아로 남을 뿐 판단을 지우지 않는다.
  *
  * 돌려주는 수는 걷은 엣지 수다(호출자의 보고용).
+ *
+ * ⚠️ 걷고 다시 넣으면 같은 관계도 새 id 를 받는다 — 재색인 호출자는 걷기 전에 `extractedEdgeIds` 로 잡고
+ *    다시 넣은 뒤 `restoreEdgeIds` 로 신원을 되돌린다 (ISSUE-1071).
  */
 export async function retractExtracted(store: GraphStore): Promise<number> {
   const db = store.db;
@@ -533,6 +537,62 @@ export async function retractExtracted(store: GraphStore): Promise<number> {
   }
   await persist(store);
   return retracted;
+}
+
+/**
+ * 재색인의 신원 보존 (ISSUE-1071) — 걷기 **전에** 추출 자동 엣지의 논리 키(`s, v, o, src_note` —
+ * `ux_edges_logical` 유일 인덱스) → id 를 잡아 둔다. 다시 넣은 뒤 `restoreEdgeIds` 가 같은 키의 새 행에
+ * 옛 id 를 되돌린다. 없으면 재색인 한 번에 다시 나온 같은 관계까지 전부 새 ulid 를 받아, id 시각으로
+ * 「지난 7일」을 세는 주간 리포트·미열람 점이 그래프 전체를 새로 늘어난 것으로 셌다(실측 2026-12-04:
+ * 관계 11,578 「늘었다」 — 대부분 재색인이 다시 넣은 같은 관계).
+ */
+export function extractedEdgeIds(store: GraphStore): Map<string, string> {
+  const ids = new Map<string, string>();
+  const stmt = store.db.prepare("SELECT id, s, v, o, src_note FROM edges WHERE origin = 'extract' AND by = 'auto'");
+  try {
+    while (stmt.step()) {
+      const r = stmt.getAsObject() as { id: string; s: string; v: string; o: string; src_note: string | null };
+      ids.set(edgeLogicalKey(r), r.id);
+    }
+  } finally {
+    stmt.free();
+  }
+  return ids;
+}
+
+const edgeLogicalKey = (r: { s: string; v: string; o: string; src_note: string | null }): string =>
+  [r.s, r.v, r.o, r.src_note ?? ""].join("\u0000");
+
+/**
+ * 다시 넣은 추출 자동 엣지 가운데 옛 논리 키와 같은 행의 id 를 옛 id 로 되돌린다. 값(확신도·발췌·폴백)은 새
+ * 추출의 것 그대로 — 신원만 옛것이다. 옛 행은 `retractExtracted` 가 이미 지웠으므로 PK 충돌이 없다.
+ * 되살린 수를 돌려준다(호출자가 「추가 · 철회」를 실제 차이로 고쳐 센다).
+ */
+export async function restoreEdgeIds(store: GraphStore, before: ReadonlyMap<string, string>): Promise<number> {
+  if (before.size === 0) return 0;
+  const moves: [string, string][] = [];
+  const stmt = store.db.prepare("SELECT id, s, v, o, src_note FROM edges WHERE origin = 'extract' AND by = 'auto'");
+  try {
+    while (stmt.step()) {
+      const r = stmt.getAsObject() as { id: string; s: string; v: string; o: string; src_note: string | null };
+      const old = before.get(edgeLogicalKey(r));
+      if (old !== undefined && old !== r.id) moves.push([old, r.id]);
+    }
+  } finally {
+    stmt.free();
+  }
+  if (moves.length > 0) {
+    store.db.exec("BEGIN");
+    try {
+      for (const [old, fresh] of moves) store.db.run("UPDATE edges SET id = ? WHERE id = ?", [old, fresh]);
+      store.db.exec("COMMIT");
+    } catch (e) {
+      store.db.exec("ROLLBACK");
+      throw e;
+    }
+    await persist(store);
+  }
+  return moves.length;
 }
 
 // 파일 노드 — vault 파일 1:1 (설계 결정 ⓑ). 같은 이름의 개념 노드는 파일 노드로 승격된다.

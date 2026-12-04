@@ -24,6 +24,12 @@ export interface HubApiKey {
   createdAt: string;
   /** 마지막 사용(시간 단위 도장) — 「안 쓰는 키를 회수하라」의 재료다. null = 사용 전. */
   lastUsedAt: string | null;
+  /**
+   * 발급한 로그인 (ISSUE-1114) — 키를 만든 세션의 로그인 공급자와 SSO 테넌트. 키로 들어온 요청은 이 신원을
+   * 물려받아, 「회사 SSO 로만」 워크스페이스는 **그 회사 SSO 세션에서 발급한 키만** 받는다. 이 칸 전에 만든 키는
+   * 없다 = 비SSO 로 친다(닫힌 기본 — 출처를 모르는 키를 SSO 로 추정하지 않는다).
+   */
+  issuedVia?: { provider: string; tenant: string | null };
 }
 
 /** 콘솔이 보는 꼴 — 해시는 내부값이라 응답에 싣지 않는다 (패스키 뷰와 같은 규율). */
@@ -55,6 +61,8 @@ export function apiKeyView(key: HubApiKey): HubApiKeyView {
  *   · GET /v1/orgs — 워크스페이스 전환기 재료(이름·역할뿐 — 관리 정보 없음)
  * 계정·워크스페이스 관리(/v1/orgs/:id·webauthn·apikeys·consent·탈퇴)와 금고(/v1/credentials)·
  * 과금(/v1/billing)은 목록 밖 = 사람 세션만.
+ * ⛔ 업무 데이터베이스 커넥터 경로(`/v1/business-db/` — ISSUE-922)도 목록 밖이다: 그 셋은
+ *    커넥터 키만 지난다(`connectorKeyAllowedPath`). 두 목록은 서로소다 — 테스트가 묶는다.
  */
 export function apiKeyAllowedPath(method: string, path: string): boolean {
   if (method === "GET") {
@@ -93,4 +101,52 @@ export function touchApiKey<T extends { apiKeys?: readonly HubApiKey[] }>(
     return null;
   }
   return { ...account, apiKeys: keys.map((k) => (k.id === keyId ? { ...k, lastUsedAt: now } : k)) };
+}
+
+// ---- 커넥터 키 (ISSUE-922 · 스펙 #919 「커넥터 키와 게이트」) — 위 체계 위의 새 종류 ----
+//
+// 업무 데이터베이스는 허브가 접속하지 않는다(#905 판정) — 고객 환경의 커넥터가 판별·집계·가드를
+// 끝내고 이 키로 허브의 세 경로만 부른다. 규율은 위 키 그대로다(평문은 발급 응답 한 번 · 보관은
+// 해시만 · 로그·오류 비노출). 다른 점 셋: ⑴ 주인이 계정이 아니라 **워크스페이스**다(하나 · 회전
+// 가능 — 레코드는 `connector-key.ts`) ⑵ 허용 경로가 처리면이 아니라 **커넥터 경로 셋뿐**이다
+// ⑶ 접두가 한 마디 길다 — 인증 미들웨어가 모양으로 두 종류를 가른다.
+
+/**
+ * 커넥터 키 평문 접두 — `ofk_` 위의 한 마디. 일반 키의 꼬리는 hex 라 `_` 가 없으므로 일반 키가
+ * 이 접두를 가질 수 없다(모양 분기가 거짓 양성을 내지 않는다).
+ */
+export const CONNECTOR_KEY_PREFIX = `${API_KEY_PREFIX}conn_`;
+
+export function isConnectorKeyShaped(bearer: string): boolean {
+  return bearer.startsWith(CONNECTOR_KEY_PREFIX);
+}
+
+/** 평문 생성 — 엔트로피는 일반 키와 같다(UUID 둘 · hex 64). 해시는 호출자(허브)가 뜬다. */
+export function mintConnectorKeyPlain(): string {
+  return `${CONNECTOR_KEY_PREFIX}${crypto.randomUUID().replace(/-/g, "")}${crypto.randomUUID().replace(/-/g, "")}`;
+}
+
+/**
+ * 커넥터 경로 셋 — 쓰기 문 · 상태 보고 · 멤버 이메일 해시 내려받기(#919). 이 티켓은 **자리만**
+ * 세웠다(키 인증 · 요금제 · 기능 플래그 검사 뒤 본체): 쓰기 문과 상태 보고의 본체는 #926, 해시
+ * 경로는 #928 이 채웠다.
+ */
+export const CONNECTOR_PATHS = {
+  snapshot: "/v1/business-db/snapshot",
+  status: "/v1/business-db/status",
+  memberEmailHashes: "/v1/business-db/member-email-hashes",
+  // VOC 입구 (ISSUE-929) — 커넥터가 DB 안에서 가린 VOC 텍스트 묶음. 허브가 업무 DB 유래 텍스트를 받는 유일한 자리다.
+  voc: "/v1/business-db/voc",
+} as const;
+
+/**
+ * 커넥터 키 허용 목록 (닫힌 기본 — AC5) — 메서드까지 정확히 셋이다. 접두 일치가 아니라 **전체
+ * 일치**인 이유: 본체가 붙는 뒤 티켓이 하위 경로(예: 이전 스냅숏 조회)를 더해도 키에 저절로
+ * 열리지 않게 한다(#919 AC10 「이력 조회 경로 0」).
+ */
+export function connectorKeyAllowedPath(method: string, path: string): boolean {
+  if (method === "POST" && path === CONNECTOR_PATHS.voc) return true; // VOC 입구 (ISSUE-929)
+  if (method === "POST") return path === CONNECTOR_PATHS.snapshot || path === CONNECTOR_PATHS.status;
+  if (method === "GET") return path === CONNECTOR_PATHS.memberEmailHashes;
+  return false;
 }

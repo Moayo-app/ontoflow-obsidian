@@ -177,6 +177,12 @@ export interface Plan {
    */
   remoteMcp: boolean;
   /**
+   * 업무 데이터베이스 연결 (ISSUE-922 · 판정 #915 · 스펙 #919) — **Team Pro 한정**이다. 커넥터 키
+   * 발급·회전과 커넥터 경로가 이 플래그 하나로 게이트된다(`connector-key.ts`
+   * `assertBusinessDbPlan`). 하위 층에는 업그레이드 사유로만 보인다(#919 도달 가설의 쐐기).
+   */
+  businessDb: boolean;
+  /**
    * 구독 대상인가. `free` 는 거짓이다(바닥이라 살 것이 없다), `team` 도 거짓이다 —
    * 조직은 **좌석 과금**이라 개인 구독 축이 아니다(`org.ts` 의 `seatCount`·`updateSeats`).
    */
@@ -207,6 +213,7 @@ export const PLANS: readonly Plan[] = [
     seatStorageGb: 1,
     reindex: false,
     remoteMcp: false,
+    businessDb: false,
     subscribable: false, // 바닥이다 — 살 것이 없다 (약관 제8조 ②③)
     seatBased: false,
   },
@@ -221,6 +228,7 @@ export const PLANS: readonly Plan[] = [
     seatStorageGb: 10,
     reindex: true,
     remoteMcp: false,
+    businessDb: false,
     subscribable: true,
     seatBased: false,
   },
@@ -234,6 +242,7 @@ export const PLANS: readonly Plan[] = [
     seatStorageGb: 30,
     reindex: true,
     remoteMcp: true, // ⭐ 상위 층의 차별점 (#81)
+    businessDb: false,
     subscribable: true,
     seatBased: false,
   },
@@ -250,6 +259,7 @@ export const PLANS: readonly Plan[] = [
     seatStorageGb: 1,
     reindex: false,
     remoteMcp: false,
+    businessDb: false,
     subscribable: false,
     seatBased: true,
   },
@@ -263,6 +273,7 @@ export const PLANS: readonly Plan[] = [
     seatStorageGb: 10,
     reindex: true,
     remoteMcp: true, // ⭕ #193 개정 (2026-11-14) — 팀은 Standard 부터, 버킷은 보수 층 (rate-limit.ts)
+    businessDb: false,
     subscribable: false,
     seatBased: true,
   },
@@ -276,6 +287,7 @@ export const PLANS: readonly Plan[] = [
     seatStorageGb: 30,
     reindex: true,
     remoteMcp: true,
+    businessDb: true, // ⭐ Team Pro 한정 (ISSUE-922 · #915) — 커넥터 키·경로의 유일한 게이트
     subscribable: false,
     seatBased: true,
   },

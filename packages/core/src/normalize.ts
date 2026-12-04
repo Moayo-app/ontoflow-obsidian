@@ -149,10 +149,29 @@ function shapesCompatible(a: string, b: string): boolean {
 // 깨짐을 옮길 뿐이었다(골드가 두 표면을 다 쓴다). 보수 기본(AC16)의 연장 — 자동 병합 0,
 // 판정이 임계를 넘어도 S2 제안으로만: 확정은 사람 몫이다. 괄호 벗긴 꼴이 같은 표기 변형
 // (『딥 워크』↔딥 워크)은 포함이 아니라 동일이라 이 강등을 지나지 않는다.
-function isRootVariant(a: string, b: string): boolean {
+export function isRootVariant(a: string, b: string): boolean {
   const x = titleStrippedOf(a);
   const y = titleStrippedOf(b);
   return x !== y && x.length !== y.length && (x.includes(y) || y.includes(x));
+}
+
+/**
+ * 식별자 꼴 (ISSUE-1017 · #1016 H3) — 「ADR-0008」·「ISSUE-12」·「#123」·「v1.2.0」처럼 이름이
+ * 아니라 번호인 표기. 닫힌 목록이다: 넓히면 진짜 표면 변형(「제텔카스텐」⊂「제텔카스텐 방식」)이
+ * 섞인다.
+ */
+export const IDENTIFIER_SHAPES: readonly RegExp[] = [/^[A-Z][A-Z0-9]*-\d+$/, /^#\d+$/, /^v?\d+(\.\d+)+$/];
+
+/**
+ * 식별자 접두 변형인가 — 짧은 쪽이 식별자 꼴이고, 긴 쪽이 그 식별자 + 공백 + 꼬리다(「ADR-0008
+ * 재판정」↔「ADR-0008」). 그런 쌍은 대개 같은 것이 아니라 그 식별자에 대한 사건·행위다.
+ * 정규화는 이 쌍을 병합 후보로 올리지 않는다(#1019) — 엔진 호출도 제안 카드도 0 이고, 아무것도 기록하지
+ * 않는다. 분해 진단(insight-breakdown.ts)은 이미 쌓인 옛 제안 행을 같은 판정으로 센다.
+ */
+export function isIdentifierPrefixVariant(a: string, b: string): boolean {
+  const [short, long] = a.length <= b.length ? [a.trim(), b.trim()] : [b.trim(), a.trim()];
+  if (short === long || !IDENTIFIER_SHAPES.some((r) => r.test(short))) return false;
+  return long.startsWith(short) && /^\s+\S/.test(long.slice(short.length));
 }
 
 const bigramsOf = (s: string): Set<string> => {
@@ -235,6 +254,51 @@ const pairKey = (a: string, b: string): string => (a < b ? `${a}\u0000${b}` : `$
 
 // 별칭 사전 조회 → 미스 시 엔진 병합 판정(보수 기본). 같은 배치의 앞선 신규 노드도
 // 뒤따르는 표기의 후보가 된다 — 「표면명 변형 둘」 이 한 배치로 와도 한 노드가 된다 (AC1).
+/**
+ * 조직 별칭 시드 (ISSUE-996 · #995 판정 2) — 워크스페이스 문맥의 추출에서 조직 등록부
+ * (`org_aliases` — 정식 이름 → 변형들)를 멤버 정규화 사전에 얹는다. 회사가 LLM 으로 쉽게 쓰는
+ * 용어집 CSV 가 FDE 없이도 멤버 N 명의 같은 확정 반복을 없애는 자리다.
+ *
+ * ⭐ 경계 (#797 ⓒ 개정): 시드는 **새로 추출되는 표기만 안내한다.** 멤버가 이미 가진 것이 항상 이긴다 —
+ *   · 멤버의 노드 이름인 표기는 그 노드로 남는다(기존 노드의 이름 변경·병합 0 — 소급 0).
+ *   · 멤버가 이미 어느 노드의 별칭으로 확정한 표기는 그 노드로 남는다.
+ *   · 멤버의 분리 판정(distinctions) 쌍은 접지 않는다.
+ * 정식 이름이 멤버의 노드면 그 노드에, 멤버의 별칭이면 그 별칭의 주인 노드에 변형을 붙이고,
+ * 어느 쪽도 아니면 정식 이름으로 사전 노드를 하나 세운다(그래프에는 추출 이름이 닿을 때만 선다).
+ * 순수 함수 — 입력 사전을 바꾸지 않는다. 엔진 0 · 과금 0.
+ */
+export function seedDictionaryWithOrgAliases(
+  dictionary: NormalizationDictionary,
+  orgAliases: Readonly<Record<string, readonly string[]>>,
+): NormalizationDictionary {
+  const nodes = dictionary.nodes.map((n) => ({ ...n, aliases: [...n.aliases] }));
+  const byName = new Map(nodes.map((n) => [n.name, n]));
+  const ownerOf = new Map<string, string>(); // 멤버 별칭 → 주인 노드 (멤버 판단 — 시드가 덮지 않는다)
+  for (const n of dictionary.nodes) for (const a of n.aliases) ownerOf.set(a, n.name);
+  const distinct = new Set(dictionary.distinctions.map(([a, b]) => pairKey(a, b)));
+  const claimed = new Set<string>([...byName.keys(), ...ownerOf.keys()]); // 이미 누군가의 표기
+  for (const [rawCanonical, variants] of Object.entries(orgAliases)) {
+    const canonical = rawCanonical.trim();
+    if (canonical.length === 0) continue;
+    const targetName = byName.has(canonical) ? canonical : (ownerOf.get(canonical) ?? canonical);
+    let target = byName.get(targetName);
+    for (const raw of variants) {
+      const alias = raw.trim();
+      if (alias.length === 0 || alias === targetName || claimed.has(alias)) continue;
+      if (distinct.has(pairKey(alias, targetName)) || distinct.has(pairKey(alias, canonical))) continue;
+      if (target === undefined) {
+        target = { name: targetName, aliases: [] };
+        nodes.push(target);
+        byName.set(targetName, target);
+        claimed.add(targetName);
+      }
+      target.aliases.push(alias);
+      claimed.add(alias);
+    }
+  }
+  return { nodes, distinctions: dictionary.distinctions };
+}
+
 export async function normalizeEntities(
   engine: Engine,
   request: NormalizationRequest,
@@ -289,8 +353,15 @@ export async function normalizeEntities(
     //    어휘 유사 순위로 자른다 — K 이하 사전에서는 자르지 않아 종전과 같다.
     //    지시어 노드(기존 오염 그래프의 「이 티켓」류)는 누구의 병합 후보도 되지 않는다 (ISSUE-519).
     //    꼴이 다른 노드(경로↔평문 — ISSUE-554 · 제목↔평문 — ISSUE-597, 표기 변형 예외)도 후보가 아니다.
+    //    식별자 접두 변형(#1019 — 「ADR-0008 재판정」↔「ADR-0008」)도 후보가 아니다: 같은 것이 아니라
+    //    그 식별자에 대한 사건이고, 노드는 이미 따로 선다. 기계는 **묻지 않을 뿐 기록하지 않는다** —
+    //    분리 박제(distinctions)를 쓰면 그 쌍이 영구히 후보에서 빠져 사람 판단을 대신하게 된다(#1016 ②).
     let candidates = [...working.values()].filter(
-      (c) => !distinct.has(pairKey(name, c.name)) && !DEICTIC_NAME_RE.test(c.name) && shapesCompatible(name, c.name),
+      (c) =>
+        !distinct.has(pairKey(name, c.name)) &&
+        !DEICTIC_NAME_RE.test(c.name) &&
+        shapesCompatible(name, c.name) &&
+        !isIdentifierPrefixVariant(name, c.name),
     );
     if (candidates.length > MAX_JUDGMENT_CANDIDATES) {
       const grams = bigramsOf(strippedOf(name));

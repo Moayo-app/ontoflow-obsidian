@@ -6,15 +6,18 @@
 // 콘솔 내보내기(#618)가 서는 때 함께 판정한다: 같은 그래프를 Relate(Neo4j 임베디드)·Aura 로
 // 그대로 여는 길이고, 우리가 그 엔진을 돌리지 않으므로 상시 돌봄 외부 표면 +0 이다(텍스트 생성).
 // ⚠️ 후보 기록이지 집합 변경이 아니다 — 판정 ① 로 v1 집합은 무변이고 형식은 지금 둘이다.
-import type { Registry } from "./registry.js";
+import { SYSTEM_META_VERBS, type Registry } from "./registry.js";
 import { StoreError, type GraphStore } from "./store.js";
 
-// `of:` 네임스페이스 자리표시 — 단일 상수 (이슈 AC5). `.invalid` 는 예약 TLD 라 실제 도메인과
-// 충돌할 수 없다. 도메인 확정(moayo-hq#273 재론, 첫 공개 출고 직전) 시 이 한 자리만 바꾼다.
-export const OF_NAMESPACE = "https://ontoflow.invalid/vocab#";
+// `of:` 네임스페이스 — 단일 상수 (이슈 AC5). ⭕ **확정** (ISSUE-1105 · Henry 2026-12-04): 옛 자리표시
+// (예약 TLD `.invalid` 의 주소)가 물러났다. 이 주소는 실제로 열린다 — 사이트의 `/vocab`
+// (`apps/website/src/vocab/`)이 기본 동사마다 `#<id>` 닻을 두고, 그 사본의 드리프트는 사이트 가드가
+// 이 파일과 대조해 막는다. ⚠️ 공개된 어휘 주소는 **사실상 영구값**이다 — 내보낸 파일 안에 박혀
+// 나가므로, 바꾸면 그 전에 내보낸 파일의 주소가 전부 다른 어휘가 된다.
+export const OF_NAMESPACE = "https://ontoflow.app/vocab#";
 
 // 스펙 「JSON-LD @context」 — 있는 표준만 매핑, 나머지(causes·precedes·커스텀)는 자체 어휘.
-const STANDARD_TERMS: Record<string, string> = {
+export const STANDARD_TERMS: Readonly<Record<string, string>> = {
   "is-a": "skos:broader",
   "instance-of": "rdf:type",
   "part-of": "schema:isPartOf",
@@ -92,7 +95,10 @@ function snapshot(store: GraphStore): { nodes: NodeRow[]; edges: EdgeRow[] } {
 
 // 정본과 등록부가 갈라졌다면(참조 동사 실종) 내보내기는 보고하고 선다 — 임의 보정 0.
 function superclassOf(registry: Registry, verbs: Set<string>): Map<string, string> {
-  const map = new Map(registry.verbs.map((v) => [v.id, v.superclass as string]));
+  // system 동사(#1044)는 등록부에 적히지 않는다 — 그 관계가 선 그래프의 내보내기가 여기서 멈췄다
+  // (ISSUE-1105). 정본 저장 검증(`storableVerbs`)과 같은 집합을 받되, 사용자 등록부가 이긴다.
+  const map = new Map<string, string>(SYSTEM_META_VERBS.map((v) => [v.id, v.superclass]));
+  for (const v of registry.verbs) map.set(v.id, v.superclass);
   const missing = [...verbs].filter((v) => !map.has(v));
   if (missing.length > 0) {
     throw new StoreError(missing.map((v) => `정본의 동사가 등록부에 없다: ${v}`));
@@ -111,7 +117,10 @@ export function exportJsonLd(store: GraphStore, registry: Registry): string {
     name: "schema:name",
     alternateName: "schema:alternateName",
   };
-  const verbIds = [...new Set([...registry.verbs.map((v) => v.id)])].sort();
+  // 등록부 동사 전부 + **실제로 쓰인** system 동사(ISSUE-1105 — 안 쓰인 것까지 싣지 않는다).
+  const systemIds = new Set(SYSTEM_META_VERBS.map((v) => v.id));
+  const usedSystem = [...new Set(edges.map((e) => e.v))].filter((v) => systemIds.has(v));
+  const verbIds = [...new Set([...registry.verbs.map((v) => v.id), ...usedSystem])].sort();
   for (const v of verbIds) {
     context[v] = { "@id": STANDARD_TERMS[v] ?? `of:${v}`, "@type": "@id" };
   }

@@ -28,7 +28,11 @@ export function suggestVerbId(raw: string): string {
 }
 
 // 같은 미등록 관계 후보가 이 횟수 이상 관측되면 제안으로 승격된다 (스펙 AC21).
-export const PROPOSAL_THRESHOLD = 2;
+// 5 (#1037 — #1016 1.3.0 실측): 2 는 「한 번 본 것으로 사람을 부르지 않는다」의 최소값이었는데, 노트
+// 수천 장짜리 그래프에서 두 번은 신호가 아니라 우연에 가깝다 — Henry 계정 동사 카드 484 중 387(80%)이
+// 2~4회였다. 문턱은 보기만 거른다: 관측은 계속 쌓이고(보류함 seen · 큐 observations) 다섯 번째에 선다.
+// 한 상수라 플러그인 큐 · 허브 보류함 목록 · 개요 수치 · 분해 진단 · 검토 부담 측정이 함께 따른다.
+export const PROPOSAL_THRESHOLD = 5;
 
 export interface Verb {
   id: string;
@@ -48,6 +52,57 @@ export interface Registry {
   version: number;
   superclasses: readonly Superclass[];
   verbs: Verb[];
+  /**
+   * 끈 system 원문 (#1044) — 사용자가 「되돌리기」로 끈 수집기 메타 원문. 여기 있는 원문은 system 동사로
+   * 직발행·재적용하지 않는다(폴백 + 타이핑 제안 · 동사 관측의 현행으로 돌아간다). 없거나 빈 목록이면 전부 켜짐.
+   */
+  systemOff?: string[];
+}
+
+/**
+ * 수집기 메타 낱말의 system 동사 (#1044 · #1016 판정 Q3 — Henry 2026-12-02). 수집기(`sources.ts`
+ * `sourceIssueMd`)가 **스스로 합성한** 메타 줄의 낱말이라 뜻을 우리가 안다 — 사용자에게 확정을 묻지
+ * 않고 첫 수집부터 이 동사로 세운다(#856 「사람이 한 번 확정」의 이 범위 개정). moayo-hq#271 결의 4
+ * (커스텀 동사는 AI 제안 + 사용자 확정)는 **사용자 노트의 원문** 규칙이라 여기 걸리지 않는다는 해석이다.
+ *
+ * ⛔ 씨앗이 아니다 — 사용자 등록부에 적히지 않고(`verbs` 밖), 추출 프롬프트의 등록부 블록·json_schema
+ *    enum(`verbEnum`)·품질 게이트에 들어가지 않는다: PROMPT_VERSION · 게이트 기록 · A/B 기준선 영향 0.
+ *    정본 저장의 검증(`storableVerbs`)만 이 id 를 받는다.
+ * ⭐ 사용자 확정이 이긴다 — 사용자가 같은 원문을 어느 동사로 확정했거나(`raws`), 같은 id 의 동사를
+ *    이미 두었거나, 「되돌리기」로 껐으면(`systemOff`) 그 system 동사는 서지 않는다(`activeSystemVerbs`).
+ * 방향: 주어 = 이슈·문서 노트, 목적어 = 사람 — 「로그인 오류」 authored-by 「alice」.
+ */
+export const SYSTEM_META_VERBS: readonly Verb[] = [
+  { id: "authored-by", superclass: "연관", label: "작성자", raws: ["작성"] },
+  { id: "assigned-to", superclass: "연관", label: "담당자", raws: ["담당"] },
+  { id: "commented-on", superclass: "연관", label: "코멘트 작성자", raws: ["코멘트"] },
+];
+
+/** 지금 이 등록부에서 켜진 system 동사 — 사용자 확정·같은 id·끔이 이긴다. */
+export function activeSystemVerbs(registry: Registry): Verb[] {
+  const off = new Set(registry.systemOff ?? []);
+  return SYSTEM_META_VERBS.filter((sv) => {
+    const raw = (sv.raws ?? [])[0] ?? "";
+    if (off.has(raw)) return false;
+    if (registry.verbs.some((v) => v.id === sv.id)) return false;
+    return !registry.verbs.some((v) => (v.raws ?? []).includes(raw));
+  });
+}
+
+/** 원문 → 켜진 system 동사 (#1044). 사용자 확정 원문(`verbForRaw`)을 먼저 본 뒤에만 부른다. */
+export function systemVerbForRaw(registry: Registry, verbRaw: string): Verb | null {
+  const raw = verbRaw.trim();
+  if (raw.length === 0) return null;
+  return activeSystemVerbs(registry).find((v) => (v.raws ?? []).includes(raw)) ?? null;
+}
+
+/**
+ * 정본에 저장할 수 있는 동사 id — 등록부 동사 + 켜진 system 동사 (#1044). 꺼진 system 동사의 엣지도 이미
+ * 서 있을 수 있어(되돌리기 직전) 검증은 SYSTEM_META_VERBS 전부를 받는다. ⛔ 추출 json_schema 는 이것이 아니라
+ * `verbEnum` 이다 — system 동사는 추출이 낼 수 있는 동사가 아니다.
+ */
+export function storableVerbs(registry: Registry): string[] {
+  return [...new Set([...verbEnum(registry), ...SYSTEM_META_VERBS.map((v) => v.id)])];
 }
 
 export class RegistryError extends Error {
@@ -154,8 +209,19 @@ function validate(doc: unknown): Registry {
     }
   }
 
+  // 끈 system 원문 (#1044) — 선택 칸. 꼴이 틀리면 거부(임의 보정 0 — AC23 규율).
+  let systemOff: string[] | undefined;
+  if (raw.systemOff !== undefined) {
+    if (!Array.isArray(raw.systemOff) || raw.systemOff.some((r) => typeof r !== "string" || r.trim().length === 0)) {
+      problems.push("systemOff 는 비지 않은 문자열 목록이어야 한다");
+    } else {
+      systemOff = [...new Set((raw.systemOff as string[]).map((r) => r.trim()))];
+    }
+  }
   if (problems.length > 0) throw new RegistryError(problems);
-  return { version: raw.version as number, superclasses: SUPERCLASSES, verbs };
+  return systemOff === undefined || systemOff.length === 0
+    ? { version: raw.version as number, superclasses: SUPERCLASSES, verbs }
+    : { version: raw.version as number, superclasses: SUPERCLASSES, verbs, systemOff };
 }
 
 // 손상 등록부는 거부·보고한다 — 임의 보정 0 (스펙 AC23).
@@ -174,6 +240,7 @@ export function serializeRegistry(registry: Registry): string {
     version: registry.version,
     superclasses: [...registry.superclasses],
     verbs: registry.verbs.map((v) => ({ ...v })),
+    ...(registry.systemOff !== undefined && registry.systemOff.length > 0 ? { systemOff: [...registry.systemOff] } : {}),
   });
 }
 

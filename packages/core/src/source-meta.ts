@@ -5,9 +5,14 @@
 // 위키링크 승격은 그것을 폴백 연관 + 타이핑 제안으로 바꾸므로, 기계가 **아는** 관계의 종류를
 // 버리고 사람에게 매번 복원을 요구했다 — #797 실측 타이핑 1,281 의 몸통이다.
 //
+// ⭕ 개정 (#1044 · #1016 판정 Q3) — 이 낱말들은 수집기가 **스스로 합성한** 우리 어휘라, 끄지 않은 기본은
+//    사람에게 묻지 않고 system 동사(registry.ts `SYSTEM_META_VERBS`)로 첫 수집부터 직발행한다. 아래 「한 번
+//    확정」 흐름은 사용자가 「되돌리기」로 끈 원문(`systemOff`)과, 사용자가 다른 동사로 확정한 원문에서 산다.
+//
 // 여기서 하는 일:
 // - 메타 줄의 원문(작성·담당·코멘트)을 동사 관측으로 올린다 → 기존 동사 검토 큐 꼴 그대로
-//   사람이 **한 번** 확정한다(AI 제안 + 사용자 확정 — moayo-hq#271 결의 4).
+//   사람이 **한 번** 확정한다(AI 제안 + 사용자 확정 — moayo-hq#271 결의 4). system 동사가 켜진 원문은
+//   관측하지 않는다(#1044).
 // - 확정 뒤에는 그 원문의 메타 링크를 확정 동사로 **직발행**한다(결정론 · 엔진 0 · 타이핑 제안 0).
 // - 확정 순간에는 같은 원문의 기존 폴백 엣지에 그 동사를 재적용한다(`reapplyPatch`).
 //
@@ -15,7 +20,7 @@
 //    판단 하나(「이 원문은 이 동사다」)를 같은 원문에 다시 쓰는 것이다(#192 「증분 재적용」).
 // ⛔ 사용자가 쓴 위키링크는 건드리지 않는다 — 메타 줄은 합성하는 API 소스의 노트에서만 읽는다.
 import { extractWikilinks, noteName, type CollectedChange, type CollectState } from "./collect.js";
-import { FALLBACK_VERB_ID, verbForRaw, type Observation, type Registry } from "./registry.js";
+import { FALLBACK_VERB_ID, systemVerbForRaw, verbForRaw, type Observation, type Registry } from "./registry.js";
 import { autoFallbackEdge, type GraphStore, type Patch } from "./store.js";
 
 /** 메타 줄을 합성하는 API 소스 (`sourceIssueMd` 소비처). Dropbox·OneNote·Confluence 는 합성하지 않는다. */
@@ -98,7 +103,8 @@ export function resolveSourceMeta(changes: readonly CollectedChange[], registry:
     const wikilinkAdds = c.wikilinkAdds.map((e) => {
       const raw = meta.now[e.o];
       if (raw === undefined || e.v !== FALLBACK_VERB_ID) return e;
-      const verb = verbForRaw(registry, raw);
+      // 사용자 확정 원문이 먼저, 없으면 켜진 system 동사(#1044 — 우리 어휘). 둘 다 없으면 현행(폴백 + 관측).
+      const verb = verbForRaw(registry, raw) ?? systemVerbForRaw(registry, raw);
       if (verb === null) {
         pending.set(raw, [...(pending.get(raw) ?? []), { s: e.s, o: e.o }]);
         return e;
@@ -108,7 +114,7 @@ export function resolveSourceMeta(changes: readonly CollectedChange[], registry:
     });
     const verbRetracts = c.wikilinkRetracts.flatMap((r) => {
       const raw = meta.before[r.o];
-      const verb = raw === undefined ? null : verbForRaw(registry, raw);
+      const verb = raw === undefined ? null : (verbForRaw(registry, raw) ?? systemVerbForRaw(registry, raw));
       return verb === null ? [] : [{ ...r, v: verb.id }];
     });
     for (const [verbRaw, pairs] of pending) {

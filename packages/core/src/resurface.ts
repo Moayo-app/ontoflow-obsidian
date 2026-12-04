@@ -2,6 +2,9 @@
 // 공백(출처 얇은 허브·고립 섬), 주간 델타. 전부 LLM 없는 결정론 그래프 연산이다 — 같은
 // 그래프는 같은 산출(AC1). 이 모듈은 읽기 전용이다: 해소는 기계가 하지 않는다 — 산출은
 // 리뷰 큐(사용자 판정 대기)와 리포트 노트뿐이고, 철회는 사용자 승인 경로만 지난다 (AC2).
+// 분해 진단(insight-breakdown.ts · ISSUE-1017)은 이 모듈의 판정(findContradictions · gapStructure)을
+// 그대로 불러 버킷으로 나눠 센다 — 화면과 진단이 같은 수를 말하는 한 자리다.
+import { noteName } from "./collect.js";
 import type { Registry } from "./registry.js";
 import { idFloorAt, resolveHome, type FileIo, type GraphStore } from "./store.js";
 
@@ -162,7 +165,7 @@ export const GAP_ISLAND_SIZE = 2;
  * 결정론으로 유도한다. 복수 닻 소스 id(`github--<slug>`)는 `--` 앞이 kind 다. 접두가 없으면
  * null — 플러그인 vault 노트(노트류)다.
  */
-function sourceKindOfNote(note: string): string | null {
+export function sourceKindOfNote(note: string): string | null {
   const sep = note.indexOf(":/");
   if (sep <= 0) return null;
   const sourceId = note.slice(0, sep);
@@ -184,8 +187,17 @@ function repoShapedOnly(srcNotes: Set<string> | undefined): boolean {
   return true;
 }
 
-export function findGaps(store: GraphStore): ResurfaceFinding[] {
-  const out: ResurfaceFinding[] = [];
+/**
+ * 공백 판정의 구조 (ISSUE-1017) — 얇은출처 허브와 고립 섬의 **이름 목록**. 화면 문장(findGaps)과
+ * 분해 진단(insight-breakdown.ts)이 같은 판정을 보게 하는 한 자리다: 둘이 따로 세면 진단이
+ * 화면과 다른 수를 말한다. 순서도 여기서 정한다(허브는 차수 내림차순, 섬은 첫 구성원 이름순).
+ */
+export interface GapStructure {
+  hubs: { name: string; degree: number; srcNotes: number }[];
+  islands: string[][];
+}
+
+export function gapStructure(store: GraphStore): GapStructure {
   const rows = edgeRows(store);
 
   // ① 출처 얇은 허브 — 차수 ≥ 문턱인데 출처 노트가 1개 이하.
@@ -203,21 +215,14 @@ export function findGaps(store: GraphStore): ResurfaceFinding[] {
   }
   // 순서 = 신호 크기 (ISSUE-520) — 상위 N 자름(리포트·콘솔)의 분모라 순서가 의미를 진다:
   // 얇은출처 허브(차수 내림차순)가 앞, 섬(이름순)이 뒤. 결정론(AC1)은 그대로다.
-  const hubs: { name: string; d: number }[] = [];
+  const hubs: GapStructure["hubs"] = [];
   for (const [name, d] of [...degree.entries()].sort()) {
     // 소스 꼴별 문턱 (#798) — 저장소류 출처뿐인 노드는 높은 문턱을 받는다. 결정론(AC1) 그대로.
     const floor = repoShapedOnly(notes.get(name)) ? GAP_HUB_DEGREE_REPO : GAP_HUB_DEGREE;
-    if (d >= floor && (notes.get(name)?.size ?? 0) <= 1) hubs.push({ name, d });
+    const srcNotes = notes.get(name)?.size ?? 0;
+    if (d >= floor && srcNotes <= 1) hubs.push({ name, degree: d, srcNotes });
   }
-  hubs.sort((a, b) => b.d - a.d || a.name.localeCompare(b.name));
-  for (const { name, d } of hubs) {
-    out.push({
-      fingerprint: `공백:얇은출처:${name}`,
-      kind: "gap",
-      summary: `「${name}」 은 연결이 ${d}개인데 출처 노트가 ${notes.get(name)?.size ?? 0}개뿐이다 — 이 개념을 받칠 노트가 비어 있다`,
-      edges: [],
-    });
-  }
+  hubs.sort((a, b) => b.degree - a.degree || a.name.localeCompare(b.name));
 
   // ② 고립 섬 — 본 그래프가 충분히 자란 뒤 끊겨 있는 작은 성분.
   const parent = new Map<string, string>();
@@ -230,23 +235,51 @@ export function findGaps(store: GraphStore): ResurfaceFinding[] {
   };
   const union = (a: string, b: string) => parent.set(find(a), find(b));
   for (const e of rows) union(e.s, e.o);
+  // 출처 노트 경유 연결 (#1018 · #1016 H1) — 엣지의 출처 노트 **제목 노드가 그래프에 (엣지 끝점으로)
+  // 있으면** 그 엣지는 제목 노드와 이어진 것으로 친다. 저장소 이슈 한 장에서 추출된 삼항은 이름이
+  // 다른 데 안 나와도 그 이슈로 이어져 있다 — 섬이 아니다. 제목 노드가 없으면 아무것도 잇지 않는다:
+  // src_note 를 무조건 연결로 치면(변형 B) 진짜 섬까지 지워져 진단이 소리 없이 죽는다. 연결 판정에만
+  // 쓰고 노드를 만들지 않으므로 섬의 표기(「X·Y」)에는 끼어들지 않는다. 결정론(AC1) 그대로.
+  for (const e of rows) {
+    if (e.note === null) continue;
+    const title = noteName(e.note);
+    if (title !== e.s && degree.has(title)) union(e.s, title);
+  }
   const components = new Map<string, string[]>();
   for (const n of degree.keys()) {
     const root = find(n);
     components.set(root, [...(components.get(root) ?? []), n]);
   }
   const sizes = [...components.values()].map((c) => c.length);
+  const islands: string[][] = [];
   if (Math.max(0, ...sizes) >= GAP_MAIN_SIZE) {
     for (const members of [...components.values()].sort((a, b) => (a[0] ?? "").localeCompare(b[0] ?? ""))) {
       if (members.length > GAP_ISLAND_SIZE) continue;
-      const names = members.sort().join("·");
-      out.push({
-        fingerprint: `공백:섬:${names}`,
-        kind: "gap",
-        summary: `「${names}」 이(가) 본 그래프와 끊겨 있다 — 잇는 관계가 비어 있거나, 지울 찌꺼기다`,
-        edges: [],
-      });
+      islands.push(members.sort());
     }
+  }
+  return { hubs, islands };
+}
+
+export function findGaps(store: GraphStore): ResurfaceFinding[] {
+  const { hubs, islands } = gapStructure(store);
+  const out: ResurfaceFinding[] = [];
+  for (const { name, degree, srcNotes } of hubs) {
+    out.push({
+      fingerprint: `공백:얇은출처:${name}`,
+      kind: "gap",
+      summary: `「${name}」 은 연결이 ${degree}개인데 출처 노트가 ${srcNotes}개뿐이다 — 이 개념을 받칠 노트가 비어 있다`,
+      edges: [],
+    });
+  }
+  for (const members of islands) {
+    const names = members.join("·");
+    out.push({
+      fingerprint: `공백:섬:${names}`,
+      kind: "gap",
+      summary: `「${names}」 이(가) 본 그래프와 끊겨 있다 — 잇는 관계가 비어 있거나, 지울 찌꺼기다`,
+      edges: [],
+    });
   }
   return out; // 신호 순서 그대로 (ISSUE-520) — 지문 가나다 정렬이 순위를 지우던 자리
 }

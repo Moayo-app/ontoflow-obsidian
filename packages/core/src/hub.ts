@@ -332,12 +332,17 @@ export function estimateTokens(text: string): number {
 
 class SplitError extends Error {}
 
-// unified diff 를 헝크 경계로 예산 안에 나눈다. 헝크 하나가 예산을 넘으면 분할 실패.
+// unified diff 를 예산 안에 나눈다 — 분할 단위: 헝크 → 줄 → 포기 (ISSUE-1085).
+// 새로 들어오거나 크게 바뀐 노트는 diff 전체가 헝크 하나다. 헝크 경계로만 나누면 그 노트가 예산을 넘는
+// 순간 영구 보류였다(실측 2026-12-04: 최장 줄 297~1,206자인 노트 7건). 헝크 하나가 넘으면 줄 단위로 한 번
+// 더 나누고 조각마다 헝크 머리 줄(`@@ …`)을 다시 붙인다 — 번호는 원 헝크의 것 그대로다(추출은 +/- 줄의
+// 뜻을 읽는다). 파일 머리는 packUnits 가 조각마다 붙인다. 헝크가 없는 입력(수신함 캡처 본문 — diff 가
+// 아니다)은 본문 분할로 간다. 줄 하나가 예산을 넘을 때만 분할 실패다.
 export function splitDiff(diff: string, budget: number): string[] {
   if (estimateTokens(diff) <= budget) return [diff];
   const lines = diff.split("\n");
   const firstHunk = lines.findIndex((l) => l.startsWith("@@"));
-  if (firstHunk < 0) throw new SplitError("헝크 경계가 없어 나눌 수 없다");
+  if (firstHunk < 0) return splitBody(diff, budget);
   const header = lines.slice(0, firstHunk).join("\n");
   const hunks: string[] = [];
   let current: string | null = null;
@@ -350,14 +355,64 @@ export function splitDiff(diff: string, budget: number): string[] {
     }
   }
   if (current !== null) hunks.push(current);
-  return packUnits(hunks, header, budget, "헝크");
+  const room = budget - (header.length > 0 ? header.length + 1 : 0);
+  const units = hunks.flatMap((h) => {
+    if (estimateTokens(h) <= room) return [h];
+    const [at, ...rest] = h.split("\n");
+    return packLines(rest, [at as string], [], room);
+  });
+  return packUnits(units, header, budget, "헝크");
 }
 
-// 전문을 빈 줄(문단) 경계로 예산 안에 나눈다. 문단 하나가 예산을 넘으면 분할 실패.
+// 전문을 예산 안에 나눈다 — 분할 단위 셋: 문단(빈 줄) → 줄 → 포기 (ISSUE-1060).
+// 빈 줄 없이 이어진 덩어리(표·코드 블록·긴 목록)가 예산을 넘으면 줄 단위로 한 번 더 나눈다.
+// 표는 머리 줄 둘(제목 줄 + 구분 줄)을 덩어리마다 다시 붙이고, 코드 블록은 펜스를 덩어리마다
+// 닫고 다시 연다. 줄 하나가 예산을 넘을 때만 분할 실패(= 영구 보류, ISSUE-852)다.
 export function splitBody(body: string, budget: number): string[] {
   if (estimateTokens(body) <= budget) return [body];
   const paragraphs = body.split(/\n{2,}/).filter((p) => p.trim().length > 0);
-  return packUnits(paragraphs, "", budget, "문단");
+  const units = paragraphs.flatMap((p) => (estimateTokens(p) <= budget ? [p] : splitBlock(p, budget)));
+  return packUnits(units, "", budget, "문단");
+}
+
+const TABLE_SEPARATOR = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const FENCE_OPEN = /^\s*(`{3,}|~{3,})/;
+
+// 예산을 넘는 한 덩어리를 줄 단위로 나눈다. 덩어리마다 표 머리 줄 · 코드 펜스를 다시 씌운다.
+function splitBlock(block: string, budget: number): string[] {
+  const lines = block.split("\n");
+  const first = lines[0] ?? "";
+  const second = lines[1] ?? "";
+  if (first.trimStart().startsWith("|") && second.includes("-") && TABLE_SEPARATOR.test(second)) {
+    return packLines(lines.slice(2), [first, second], [], budget);
+  }
+  const fence = FENCE_OPEN.exec(first);
+  if (fence !== null) {
+    const marker = fence[1] as string;
+    const rest = lines.slice(1);
+    const last = rest[rest.length - 1];
+    const closed = last !== undefined && last.trim().startsWith(marker) && last.trim().replace(/[`~]/g, "") === "";
+    return packLines(closed ? rest.slice(0, -1) : rest, [first], [marker], budget);
+  }
+  return packLines(lines, [], [], budget);
+}
+
+function packLines(lines: string[], header: string[], footer: string[], budget: number): string[] {
+  const wrap = (body: string[]): string => [...header, ...body, ...footer].join("\n");
+  const chunks: string[] = [];
+  let current: string[] = [];
+  for (const line of lines) {
+    if (estimateTokens(wrap([line])) > budget) {
+      throw new SplitError(`줄 하나가 예산(${budget})을 넘는다 — 더 나눌 수 없다`);
+    }
+    if (current.length > 0 && estimateTokens(wrap([...current, line])) > budget) {
+      chunks.push(wrap(current));
+      current = [];
+    }
+    current.push(line);
+  }
+  if (current.length > 0) chunks.push(wrap(current));
+  return chunks;
 }
 
 function packUnits(units: string[], header: string, budget: number, unitName: string): string[] {

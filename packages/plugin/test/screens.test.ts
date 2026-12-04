@@ -19,7 +19,7 @@ import {
   startInitialIndex,
 } from "../src/core.js";
 import { PLUGIN_VAULT_DIR, obsidianFileIo } from "../src/obsidian-io.js";
-import { loadRegistryFile } from "../src/registry-io.js";
+import { loadRegistryFile, saveRegistryFile } from "../src/registry-io.js";
 import {
   acceptMergeAction,
   acceptTypingAction,
@@ -38,6 +38,7 @@ import { emptyCollectState } from "../../core/src/collect.js";
 import { attachSourceMeta } from "../../core/src/source-meta.js";
 import { emptySourceStates, saveSourceStates, sourceIssueMd } from "../../core/src/sources.js";
 import { applyLocal } from "../src/sync.js";
+import { PROPOSAL_THRESHOLD } from "../../core/src/registry.js"; // 동사 제안 임계 (#1037)
 
 async function openTestVault() {
   const io = obsidianFileIo(fakeVault().adapter);
@@ -154,14 +155,13 @@ describe("S2 검토함 — 수락·기각만이 정본을 움직인다 (이슈 #
   it("동사 확정 → 등록부 버전 업(재색인 트리거) · 기각 → 박제", async () => {
     const { io } = await openTestVault();
     let queue = await loadReviewQueue(io, PLUGIN_VAULT_DIR);
+    // 두 원문 다 임계(#1037)만큼 서로 다른 노트에서 관측 → 제안 승격
     queue = observeVerbs(queue, [
-      { verbRaw: "대표한다", superclassHint: "연관", note: "a.md" },
-      { verbRaw: "대표한다", superclassHint: "연관", note: "b.md" },
-      { verbRaw: "스친다", note: "c.md" },
-      { verbRaw: "스친다", note: "d.md" },
+      ...Array.from({ length: PROPOSAL_THRESHOLD }, (_, i) => ({ verbRaw: "대표한다", superclassHint: "연관" as const, note: `a${String(i)}.md` })),
+      ...Array.from({ length: PROPOSAL_THRESHOLD }, (_, i) => ({ verbRaw: "스친다", note: `c${String(i)}.md` })),
     ]);
     await saveReviewQueue(io, PLUGIN_VAULT_DIR, queue);
-    expect((await reviewView(io, PLUGIN_VAULT_DIR)).verbs).toHaveLength(2); // 임계 2 로 제안 승격
+    expect((await reviewView(io, PLUGIN_VAULT_DIR)).verbs).toHaveLength(2);
 
     const registry = await confirmVerbAction(io, PLUGIN_VAULT_DIR, "대표한다", {
       id: "represents",
@@ -181,23 +181,32 @@ describe("S2 검토함 — 수락·기각만이 정본을 움직인다 (이슈 #
 // 소스 메타 줄 (ISSUE-856) — 옵시디언 검토함 쪽 확정 경로. 콘솔(허브)과 같은 코어 함수를 탄다.
 describe("소스 메타 원문 확정 — 재적용과 카드 닫힘 (ISSUE-856)", () => {
   it("API 소스의 「작성」 관측이 동사 제안으로 서고, 확정하면 같은 원문의 폴백 엣지가 재적용된다", async () => {
-    const { io, store, registry } = await openTestVault();
+    const { io, store, registry: seeded } = await openTestVault();
+    // #856 의 「사람이 한 번 확정」 계약은 #1044 뒤로 system 동사를 **끈** 등록부에서 산다(되돌리기 뒤의 꼴).
+    const registry = { ...seeded, systemOff: ["작성", "담당", "코멘트"] };
+    await saveRegistryFile(io, PLUGIN_VAULT_DIR, registry);
     const state = emptyCollectState();
-    const changes = [
+    // alice 가 작성한 이슈를 임계(#1037)만큼 둔다 — 「작성」이 그만큼 관측돼야 제안이 선다. 「담당」은 1회.
+    const issues = [
       { path: "github:/i-1/로그인 오류.md", md: sourceIssueMd({ author: "alice", assignees: ["bob"], body: "재현" }, []) },
       { path: "github:/i-2/검색 느림.md", md: sourceIssueMd({ author: "alice", body: "색인" }, []) },
-    ].map(({ path, md }) => {
+      ...Array.from({ length: PROPOSAL_THRESHOLD - 2 }, (_, i) => ({
+        path: `github:/i-${String(i + 3)}/기록 ${String(i + 3)}.md`,
+        md: sourceIssueMd({ author: "alice", body: "메모" }, []),
+      })),
+    ];
+    const changes = issues.map(({ path, md }) => {
       const before = new Map(Object.entries(state.files).map(([p, f]) => [p, f.body]));
       const change = collectWrite(state, path, md, { mtime: 1, size: md.length })!;
       return attachSourceMeta([change], before, state)[0]!;
     });
     await saveSourceStates(io, PLUGIN_VAULT_DIR, { ...emptySourceStates(), sources: { github: state } });
 
-    // 미확정 — 현행 그대로(폴백 + 타이핑) + 「작성」 관측이 두 번 쌓여 제안이 선다 (AC1).
+    // 미확정 — 현행 그대로(폴백 + 타이핑) + 「작성」 관측이 임계만큼 쌓여 제안이 선다 (AC1).
     await applyLocal(io, PLUGIN_VAULT_DIR, store, registry, changes);
     const view = await reviewView(io, PLUGIN_VAULT_DIR);
     expect(view.verbs.map((v) => v.verbRaw)).toEqual(["작성"]);
-    expect(view.typings.filter((t) => t.o === "alice")).toHaveLength(2);
+    expect(view.typings.filter((t) => t.o === "alice")).toHaveLength(PROPOSAL_THRESHOLD);
 
     const grown = await confirmVerbAction(
       io,
@@ -207,7 +216,7 @@ describe("소스 메타 원문 확정 — 재적용과 카드 닫힘 (ISSUE-856)
       store,
     );
     expect(grown.verbs.find((v) => v.id === "authored-by")?.raws).toEqual(["작성"]);
-    for (const note of ["github:/i-1/로그인 오류.md", "github:/i-2/검색 느림.md"]) {
+    for (const { path: note } of issues) {
       const edges = projectionDataFor(store, note).edges.filter((e) => e.to === "alice");
       expect(edges.map((e) => e.v)).toEqual(["authored-by"]); // 재적용 (AC3)
     }
@@ -287,5 +296,22 @@ describe("검토 행동 되돌림 (ISSUE-939)", () => {
     const q = await loadReviewQueue(io, PLUGIN_VAULT_DIR);
     const current = enqueueTypings(q, [{ kind: "typing", s: "a", o: "b", note: "n.md" }]);
     expect(revertActed(q, q, current)).toEqual(current);
+  });
+});
+
+// system 동사 (#1044) — 옵시디언 쪽도 같은 코어 해석을 탄다: 끄지 않은 기본은 첫 수집부터 우리 어휘로 선다.
+describe("수집기 메타 낱말의 system 동사 (#1044)", () => {
+  it("끄지 않은 기본 — API 소스의 작성자 링크가 authored-by 로 서고 그 다듬기 카드가 서지 않는다", async () => {
+    const { io, store, registry } = await openTestVault();
+    const state = emptyCollectState();
+    const md = sourceIssueMd({ author: "alice", body: "재현" }, []);
+    const change = collectWrite(state, "github:/i-1/로그인 오류.md", md, { mtime: 1, size: md.length })!;
+    const [withMeta] = attachSourceMeta([change], new Map(), state);
+    await saveSourceStates(io, PLUGIN_VAULT_DIR, { ...emptySourceStates(), sources: { github: state } });
+    await applyLocal(io, PLUGIN_VAULT_DIR, store, registry, [withMeta!]);
+    expect(projectionDataFor(store, "github:/i-1/로그인 오류.md").edges.find((e) => e.to === "alice")?.v).toBe("authored-by");
+    const view = await reviewView(io, PLUGIN_VAULT_DIR);
+    expect(view.typings.filter((t) => t.o === "alice")).toEqual([]);
+    expect(view.verbs.map((v) => v.verbRaw)).not.toContain("작성");
   });
 });
