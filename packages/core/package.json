@@ -13,6 +13,7 @@
     "yaml": "^2.6.1"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.5.16",
     "@types/node": "^26.6.6",
     "@types/sql.js": "^1.4.11",
     "fast-xml-parser": "^4.5.0",
