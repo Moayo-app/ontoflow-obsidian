@@ -22,7 +22,7 @@
 2. vault 선택 → 민감정보 동의 → 색인 시작.
 3. 완료 화면에서 당신 노트에서 나온 발견 3건을 본다 — 거기서부터다.
 
-Obsidian 밖의 노트(일반 md 폴더·Logseq·Bear·OneNote·Evernote·Notion·Google Drive·Dropbox·GitLab·GitHub·Jira·Confluence)도 OntoFlow 콘솔의 「연결」 버튼 하나로 가져오기에 들어온다 — 토큰 발급 없이(Notion 만 내부 통합 토큰 입력). 연결된 API 소스는 플러그인이 시작할 때와 「가져오기 소스 따라잡기」 커맨드에서 증분으로 당긴다 — 따로 등록할 것이 없다: 연결이 곧 등록이다.
+Obsidian 밖의 노트(일반 md 폴더·Logseq·Bear·OneNote·Evernote·Notion·Dropbox·GitLab·GitHub·Jira·Confluence)도 OntoFlow 콘솔의 「연결」 버튼 하나로 가져오기에 들어온다 — 토큰 발급 없이(Notion 만 내부 통합 토큰 입력). 연결된 API 소스는 플러그인이 시작할 때와 「가져오기 소스 따라잡기」 커맨드에서 증분으로 당긴다 — 따로 등록할 것이 없다: 연결이 곧 등록이다.
 
 ## 설치
 
@@ -51,7 +51,7 @@ Obsidian 밖의 노트(일반 md 폴더·Logseq·Bear·OneNote·Evernote·Notion
 | 당신 소유 PostgreSQL (서버 경유) | 그래프 데이터베이스 | 데이터베이스 위치를 `pg` 로 골랐을 때 |
 
 - **당신 기기에만 있는 것**: API 키·BYO API 키는 이 플러그인의 설정 저장소(`data.json`)에만 있고, 호출 헤더로만 흐른다 — 노트 본문·로그·오류 문구에 실리지 않는다.
-- **외부 소스 연결**(OneNote·Evernote·Google Drive·Dropbox)의 OAuth 는 OntoFlow 콘솔에서 끝난다 — 토큰은 서버의 암호화 보관으로 직행하고 **이 플러그인은 토큰을 보지 않는다**. 설정 탭의 버튼은 그 화면을 브라우저로 여는 손잡이다.
+- **외부 소스 연결**(OneNote·Evernote·Dropbox)의 OAuth 는 OntoFlow 콘솔에서 끝난다 — 토큰은 서버의 암호화 보관으로 직행하고 **이 플러그인은 토큰을 보지 않는다**. 설정 탭의 버튼은 그 화면을 브라우저로 여는 손잡이다.
 - **계정**: 온톨로지 추출(색인·가져오기 반영)은 OntoFlow 계정이 있어야 돈다 — 무료 요금제가 기한 없이 있다. 계정 없이 쓸 수 있는 범위는 아래 줄 그대로다.
 - **결제**: 무료 요금제의 처리량(월 30크레딧)을 넘는 추출은 유료 요금제가 필요하다. 가격은 [ontoflow.app](https://ontoflow.app) 의 요금제 화면이 기준이다 — 이 플러그인 안에는 결제가 없다.
 - **서버 없이 쓸 수 있는 범위**: 데이터베이스 열람·JSON-LD/GraphML 내보내기·주간 리포트(인사이트 판정)·로컬 MCP 연계는 전부 로컬 판정이라 네트워크가 필요 없다. 내보내기는 로컬·무료다 — 떠나는 문은 항상 열려 있다.

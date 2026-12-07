@@ -326,6 +326,14 @@ export function markHeld(state: CollectState, path: string): void {
 export const isHeldStat = (f: { mtime: number; size: number }): boolean => f.mtime === HELD_STAT && f.size === HELD_STAT;
 
 /**
+ * 비운 표지 (ISSUE-1370) — 연결을 해제해 본문을 지우고 링크 대상만 남긴 항목이다(source-copies.ts). 보류 표지처럼
+ * 실제 스탯과 같을 수 없어 다음 대조가 반드시 다시 읽는다. 링크 대조는 남은 대상으로 하고, 디프는 전량이다.
+ */
+export const CLEARED_STAT = -2;
+
+export const isClearedStat = (f: { mtime: number; size: number }): boolean => f.mtime === CLEARED_STAT && f.size === CLEARED_STAT;
+
+/**
  * 생성·수정 수집. 수집 입력이 그대로면(투영만 바뀐 저장 포함) null — 디프 0 · 허브 호출 0
  * (AC2·AC3). 스탯은 null 이어도 갱신해 둔다 — 따라잡기의 선별이 다시 읽지 않게.
  */
@@ -345,12 +353,13 @@ export function collectWrite(
   const kept = state.files[path];
   const prev = kept !== undefined && isHeldStat(kept) ? undefined : kept;
   state.files[path] = { mtime: stat.mtime, size: stat.size, body };
-  if (prev && prev.body === body) return null;
+  const cleared = prev !== undefined && isClearedStat(prev);
+  if (prev && !cleared && prev.body === body) return null;
   const name = noteName(path);
   return {
     note: path,
     kind: prev ? "modified" : "created",
-    diff: createPatch(path, prev?.body ?? "", body),
+    diff: createPatch(path, cleared ? "" : (prev?.body ?? ""), body),
     ...linkDelta(name, path, prev ? extractWikilinks(prev.body) : [], extractWikilinks(body), wikilinkExcerpts(body)),
   };
 }

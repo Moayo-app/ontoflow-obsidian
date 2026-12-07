@@ -38,6 +38,12 @@ export function isDocumentNotePath(note: string): boolean {
   return id !== null && DOCUMENT_SOURCE_IDS.includes(id);
 }
 
+/**
+ * Google Drive 유래 노트인가 (ISSUE-1370) — 그 노트의 평결 · 자동 제안은 건수로도 개선 신호에 들지 않는다:
+ * Google 의 Limited Use 는 집계 · 파생 데이터까지 덮고, 모델 개선에 쓰는 것을 금지한다.
+ */
+export const isDriveNotePath = (note: string): boolean => sourceIdOfNote(note) === "gdrive";
+
 /** 공유로 나가지 않는 노트 경로 — 트래커 유래와 문서류 유래 (ISSUE-1176 · ISSUE-1188). */
 export function isUnshareableNotePath(note: string): boolean {
   return isTrackerNotePath(note) || isDocumentNotePath(note);

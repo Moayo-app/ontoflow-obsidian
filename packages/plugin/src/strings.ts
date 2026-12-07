@@ -385,7 +385,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     mcpGuideUrl: "https://ontoflow.app/ko/docs/personal/connect-ai",
     externalSourcesName: "외부 소스 연결",
     externalSourcesDesc:
-      "OneNote·Notion·Google Drive·Dropbox 등을 토큰 발급 없이 연결합니다. OntoFlow 콘솔의 「연결」 버튼이 동의 화면으로 안내하고, 접속 정보는 암호화되어 서버에 보관됩니다(이 플러그인은 토큰을 보지 않습니다).",
+      "OneNote·Notion·Dropbox 등을 토큰 발급 없이 연결합니다. OntoFlow 콘솔의 「연결」 버튼이 동의 화면으로 안내하고, 접속 정보는 암호화되어 서버에 보관됩니다(이 플러그인은 토큰을 보지 않습니다).",
     openConsoleBtn: "연결 관리 열기",
     hubUrlFirst: "서버 주소를 먼저 설정해 주세요",
     sourcesHeading: "가져오기 소스",
@@ -576,7 +576,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     mcpGuideUrl: "https://ontoflow.app/en/docs/personal/connect-ai",
     externalSourcesName: "Connect external sources",
     externalSourcesDesc:
-      "Connect OneNote, Notion, Google Drive, Dropbox and more without issuing tokens. The OntoFlow console's Connect button walks you through consent. Tokens are stored encrypted on the server, and this plugin never sees them.",
+      "Connect OneNote, Notion, Dropbox and more without issuing tokens. The OntoFlow console's Connect button walks you through consent. Tokens are stored encrypted on the server, and this plugin never sees them.",
     openConsoleBtn: "Open connection manager",
     hubUrlFirst: "Set the server address first",
     sourcesHeading: "Import sources",

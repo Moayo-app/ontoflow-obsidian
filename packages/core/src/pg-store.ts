@@ -969,6 +969,45 @@ export async function savePullState(
   ]);
 }
 
+async function tableExists(session: PgCanonicalSession, schema: string, table: string): Promise<boolean> {
+  const found = (await session.query("SELECT to_regclass($1)::text AS t", [`${schema}.${table}`])) as { t: string | null }[];
+  return (found[0]?.t ?? null) !== null;
+}
+
+/**
+ * 이미 있는 수집 상태만 읽는다 (ISSUE-1370) — 표가 없으면 null. `loadPullState` 와 달리 스키마를 만들지 않는다:
+ * 연결 해제의 뒷정리가 쓴 적 없는 데이터베이스에 표를 세우지 않게.
+ */
+export async function peekPullState(session: PgCanonicalSession, schema: string): Promise<string | null> {
+  assertCanonicalSchema(schema);
+  if (!(await tableExists(session, schema, "hub_pull_state"))) return null;
+  const rows = (await session.query(`SELECT doc FROM ${schema}.hub_pull_state WHERE id = 1`)) as { doc: string }[];
+  return rows[0]?.doc ?? null;
+}
+
+/** 읽은 뒤 그대로일 때만 바꾼다 (ISSUE-1370) — 도는 가져오기가 방금 저장한 상태를 옛것으로 덮지 않는다. */
+export async function swapPullState(session: PgCanonicalSession, schema: string, before: string, doc: string, now: string): Promise<boolean> {
+  assertCanonicalSchema(schema);
+  const rows = await session.query(
+    `UPDATE ${schema}.hub_pull_state SET doc = $1, saved_at = $2 WHERE id = 1 AND doc = $3 RETURNING id`,
+    [doc, now, before],
+  );
+  return rows.length > 0;
+}
+
+/** 표 미리보기의 앞 줄을 비운다 (ISSUE-1370) — 사람이 고른 선택과 만든 노드 목록은 남는다. */
+export async function clearTableSamplesPg(session: PgCanonicalSession, schema: string, source: string): Promise<void> {
+  assertCanonicalSchema(schema);
+  if (!(await tableExists(session, schema, "hub_table_choices"))) return;
+  const statements = (await listTableSourcesPg(session, schema, source))
+    .filter((r) => r.sheets.some((sheet) => sheet.sample.length > 0))
+    .map((r) => ({
+      sql: `UPDATE ${schema}.hub_table_choices SET sheets = $1 WHERE source = $2 AND file_id = $3`,
+      params: [JSON.stringify(r.sheets.map((sheet) => ({ ...sheet, sample: [] }))), source, r.fileId],
+    }));
+  if (statements.length > 0) await session.transact(statements);
+}
+
 /**
  * ⚠️ 한 판 드레인 — SELECT 직후 DELETE 라 응답 유실 시 캡처가 소실되는 창이 있다 (#439 ③).
  * 새 경로는 peekInbox→ackInbox 2단이고, 이 함수는 배포된 구버전 플러그인의 `/inbox/drain`
@@ -2971,7 +3010,6 @@ export function noteVisible(scope: ReadScope, note: string | null): boolean {
 
 /** SQL 글자값 — 한 질의에 표가 여러 번 나와 자리표로 싣지 못한다. 역슬래시 · 제어 문자는 서버 설정에 따라 뜻이 달라 거부한다. */
 function quoted(text: string): string {
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f\\]/.test(text)) throw new PgStoreError(422, ["읽을 수 있는 자리에 쓸 수 없는 글자가 있다"]);
   return `'${text.replaceAll("'", "''")}'`;
 }

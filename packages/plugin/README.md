@@ -22,7 +22,7 @@ The engine behind all of this is a knowledge graph of closed verbs — notes con
 2. Pick a vault → consent to sensitive-data processing → start indexing.
 3. On the completion screen, see three findings drawn from your own notes — start there.
 
-Notes outside Obsidian (plain Markdown folders, Logseq, Bear, OneNote, Evernote, Notion, Google Drive, Dropbox, GitLab, GitHub, Jira, Confluence) join the import with a single **Connect** button in the OntoFlow console — no token juggling (only Notion takes an internal integration token). Connected API sources are pulled incrementally when the plugin starts and by the **Catch up import sources** command — there is nothing else to register: connecting is registering.
+Notes outside Obsidian (plain Markdown folders, Logseq, Bear, OneNote, Evernote, Notion, Dropbox, GitLab, GitHub, Jira, Confluence) join the import with a single **Connect** button in the OntoFlow console — no token juggling (only Notion takes an internal integration token). Connected API sources are pulled incrementally when the plugin starts and by the **Catch up import sources** command — there is nothing else to register: connecting is registering.
 
 ## Install
 
@@ -46,7 +46,7 @@ After you connect, it talks to these places only:
 | Your own PostgreSQL (via the server) | Your graph database | When you choose `pg` as your database |
 
 - **Stays on your device**: the API key and BYO API key exist only in this plugin's settings store (`data.json`) and flow only as call headers — never in note content, logs, or error messages.
-- **External source connections** (OneNote, Evernote, Google Drive, Dropbox) finish their OAuth in the OntoFlow console — tokens go straight to the server's encrypted credential store and **this plugin never sees them**. The settings-tab buttons just open that page in your browser.
+- **External source connections** (OneNote, Evernote, Dropbox) finish their OAuth in the OntoFlow console — tokens go straight to the server's encrypted credential store and **this plugin never sees them**. The settings-tab buttons just open that page in your browser.
 - **Account**: ontology extraction (indexing and import) needs an OntoFlow account — a free plan exists with no time limit. What works without an account is exactly the line below.
 - **Payment**: extraction beyond the free plan's monthly allowance needs a paid plan. Prices live on the plans page at [ontoflow.app](https://ontoflow.app) — there is no payment inside this plugin.
 - **What works without the server**: browsing your database, JSON-LD/GraphML export, the weekly report (insight verdicts), and local MCP are all local — no network needed. Export is local and free — the door out is always open.
