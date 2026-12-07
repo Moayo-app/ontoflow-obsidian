@@ -1,0 +1,53 @@
+// 트래커 유래 노트의 판별 (ISSUE-1174 · ISSUE-1176 — #1167 범위 규칙)
+//
+// ⭐ 트래커 소스는 원본이 **그 사람에게** 보여 준 것만 그 사람의 데이터베이스에 선다. 그래서
+//    트래커에서 온 노트는 조직 공유로 나가지 않는다 — 공유는 원본 권한 밖의 멤버에게 닿는 유일한
+//    경로다(store.ts markShared · org-graph.ts sharedProjection 이 이 판별을 쓴다).
+// ⭐ 문서류 소스(Notion · Drive · OneDrive · Dropbox · OneNote · Evernote)도 같다 (ISSUE-1188 — #1182
+//    판정 「셋 다 같게」): 본인 연결로 좁힌 범위가 공유 한 번에 풀리지 않게, 문서류 유래 노트도 공유로
+//    나가지 않는다. 파일 기반 소스(일반 폴더 · Logseq · 동기화 폴더 · Bear)와 vault 노트는 그대로다.
+// ⚠️ 이 파일은 **임포트가 0** 이다 — store.ts 가 물기 때문에 플러그인 공개 미러의 빌드 폐쇄에
+//    든다(scripts/sync-obsidian-mirror.mjs). 타입 임포트 하나도 폐쇄 밖을 물면 미러 타입 검사가 선다.
+
+// Google Calendar (ISSUE-1281) 도 여기 선다 — 캘린더는 사람마다의 것이라 조직 금고 길이 없고, 공유 표시도 거부한다
+// (캘린더 권한을 우리가 다시 구현하지 않는다).
+const TRACKER_SOURCE_IDS: readonly string[] = ["gitlab", "github", "linear", "asana", "jira", "confluence", "gcal"];
+
+/**
+ * 수집 상태의 소스 id 가 워크스페이스 문맥에서 본인 금고로 당기는 소스의 것인가 (ISSUE-1174).
+ * GitHub 은 저장소별 id(`github--<슬러그>`)까지다 — api-sources.ts githubSourceInstances.
+ */
+export function isWorkspaceOwnVaultSourceId(sourceId: string): boolean {
+  return TRACKER_SOURCE_IDS.includes(sourceId) || sourceId.startsWith("github--");
+}
+
+/** 문서류 소스의 수집 상태 id — api-sources.ts API_SOURCE_KINDS 의 문서류 여섯. */
+const DOCUMENT_SOURCE_IDS: readonly string[] = ["notion", "gdrive", "onedrive", "dropbox", "onenote", "evernote"];
+
+const sourceIdOfNote = (note: string): string | null => {
+  const sep = note.indexOf(":/");
+  return sep > 0 ? note.slice(0, sep) : null;
+};
+
+/**
+ * 노트 경로가 문서류 소스의 것인가 — `<소스id>:/…` 의 소스 id 로 가른다 (ISSUE-1188).
+ * ⚠️ 닫힌 쪽으로 넓다: 파일 소스에 같은 id(예: `notion`)를 손으로 붙였다면 그 노트도 여기 걸린다.
+ */
+export function isDocumentNotePath(note: string): boolean {
+  const id = sourceIdOfNote(note);
+  return id !== null && DOCUMENT_SOURCE_IDS.includes(id);
+}
+
+/** 공유로 나가지 않는 노트 경로 — 트래커 유래와 문서류 유래 (ISSUE-1176 · ISSUE-1188). */
+export function isUnshareableNotePath(note: string): boolean {
+  return isTrackerNotePath(note) || isDocumentNotePath(note);
+}
+
+/**
+ * 노트 경로가 트래커 소스의 것인가 — `<소스id>:/…` 의 소스 id 로 가른다 (ISSUE-1176).
+ * ⚠️ 닫힌 쪽으로 넓다: 파일 소스에 같은 id(예: `gitlab`)를 손으로 붙였다면 그 노트도 여기 걸린다.
+ */
+export function isTrackerNotePath(note: string): boolean {
+  const sep = note.indexOf(":/");
+  return sep > 0 && isWorkspaceOwnVaultSourceId(note.slice(0, sep));
+}

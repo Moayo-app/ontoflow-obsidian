@@ -15,8 +15,13 @@ export type Destination =
   | "evernote"
   | "evernote-synthesis"
   | "confluence-synthesis"
+  | "gdocs-synthesis"
   | "gdrive"
+  | "gcal"
+  | "onedrive"
   | "dropbox"
   | "gitlab"
+  | "linear"
+  | "asana"
   | "github"
   | "atlassian";

@@ -8,6 +8,7 @@ import {
   type Observation,
   type Registry,
   type Superclass,
+  type Verb,
 } from "./registry.js";
 import type { EdgeRetract, EdgeWrite } from "./store.js";
 
@@ -18,6 +19,9 @@ export const ENGINE_MODEL = "gemma4:26b-a4b"; // moayo-hq#270 결의 1
 // ⭕ p3 (2026-11-21, #554 AC1): 합성 표면명 분리 — 사람 이름+행위·판정 명사 합성 표기
 //    (「Henry 검수」 꼴, 라이브 실측 결함)를 끝점으로 만들지 않는 다섯째 줄(extraRulesBlock).
 //    선검증(note-35): 합성 끝점 0 · 사람 폴백 엣지 2 · 기존 관계 무변. 게이트 재기록 동반.
+// ⚠️ p3 그대로 (2026-12-06, ISSUE-1240): 검증 단 셋이 바뀌었다 — 연관 표시 위반의 내려 받기 ·
+//    재시도 요청의 위반 꼬리 · 낫표 복원. **첫 요청은 바이트 단위로 같아** 버전을 올리지 않는다.
+//    산출은 달라진다(보류되던 노트가 선다) — 기록은 ISSUE-1245 가 다시 잰다.
 export const PROMPT_VERSION = "p3"; // 현행 1본 — A/B 측정은 품질 게이트 하네스 몫
 export const MAX_ENGINE_RETRIES = 2; // 스키마 위반 출력의 재시도 상한 (AC8)
 // 분할 예산 기본값 — 서빙 설정값으로 덮어쓴다. 단위는 추정 토큰 (estimateTokens).
@@ -152,6 +156,8 @@ export interface EngineOutput {
   edges: RawEdge[];
   retracts: RawRetract[];
   proposals: RawProposal[];
+  /** 연관으로 내려 받은 관계 수 (ISSUE-1240) — 등록부 동사에 연관 표시가 붙어 온 것. */
+  coerced: number;
 }
 
 function isSuperclass(value: unknown): value is Superclass {
@@ -225,6 +231,7 @@ export function parseEngineOutput(text: string, registry: Registry): EngineOutpu
   const raw = doc as Record<string, unknown>;
   const verbs = new Set(verbEnum(registry));
   const problems: string[] = [];
+  let coerced = 0;
 
   const edges: RawEdge[] = [];
   if (!Array.isArray(raw.edges)) {
@@ -235,7 +242,18 @@ export function parseEngineOutput(text: string, registry: Registry): EngineOutpu
         problems.push(`edges[${i}] 가 객체가 아닙니다`);
         return;
       }
-      const { s, v, o, confidence, fallback } = e as Record<string, unknown>;
+      const { s, confidence, fallback, o } = e as Record<string, unknown>;
+      let { v } = e as Record<string, unknown>;
+      // 내려 받기 (ISSUE-1240) — 등록부 동사에 연관 표시가 붙어 오면 노트를 버리지 않고 그 관계만
+      // 연관으로 받는다. 모델은 「등록부에 없는 구체적 동사」라고 말한 것이고(표시), 고른 동사는
+      // 가장 가까운 것일 뿐이다 — 표시 쪽을 믿는다. 동사 원문은 모델이 낸 proposals 에 그대로
+      // 남는다(여기서 지어내지 않는다). 등록부 **밖** 동사는 여전히 위반이다 — 이탈 0 무변.
+      // 전에는 이 한 건이 노트 전체를 기각했고, temperature 0 이라 재시도도 같은 답이었다
+      // (품질 픽스처 35장 중 2장이 매 기록 보류 — #1235 실측).
+      if (fallback === true && typeof v === "string" && v !== FALLBACK_VERB_ID && verbs.has(v)) {
+        v = FALLBACK_VERB_ID;
+        coerced += 1;
+      }
       if (typeof s !== "string" || s.trim().length === 0) problems.push(`edges[${i}].s 가 비어 있습니다`);
       if (typeof o !== "string" || o.trim().length === 0) problems.push(`edges[${i}].o 가 비어 있습니다`);
       if (typeof v !== "string" || !verbs.has(v)) {
@@ -246,15 +264,13 @@ export function parseEngineOutput(text: string, registry: Registry): EngineOutpu
       }
       if (typeof fallback !== "boolean") {
         problems.push(`edges[${i}].fallback 이 불리언이 아닙니다`);
-      } else if (fallback && v !== FALLBACK_VERB_ID) {
-        problems.push(`edges[${i}] 폴백 표시는 ${FALLBACK_VERB_ID} 에만 섭니다 (현재 동사: ${JSON.stringify(v)})`);
       }
       if (
         typeof s === "string" && s.trim().length > 0 &&
         typeof o === "string" && o.trim().length > 0 &&
         typeof v === "string" && verbs.has(v) &&
         typeof confidence === "number" && confidence >= 0 && confidence <= 1 &&
-        typeof fallback === "boolean" && (!fallback || v === FALLBACK_VERB_ID)
+        typeof fallback === "boolean"
       ) {
         // 연락처 차단 (ISSUE-242 AC2 · A6) — 이메일·전화번호 꼴 이름의 엣지는 산출 0.
         if (isContactShaped(s) || isContactShaped(o)) return;
@@ -320,7 +336,36 @@ export function parseEngineOutput(text: string, registry: Registry): EngineOutpu
   }
 
   if (problems.length > 0) throw new HubError(422, problems);
-  return { edges, retracts, proposals };
+  return { edges, retracts, proposals, coerced };
+}
+
+// ---- 낫표 복원 (ISSUE-1240) ----
+
+/**
+ * 본문에 『이름』 꼴로**만** 나오는 끝점을 그 꼴로 되돌린다 — 엔진이 낫표를 떼고 내면 같은 작품이
+ * 「명상록」과 「『명상록』」 두 이름으로 갈린다. 결정론이고 엔진 호출 0 이다.
+ * ⛔ 낫표 없는 꼴이 본문에 한 번이라도 따로 나오면 손대지 않는다 — 어느 쪽을 가리켰는지 알 수 없다.
+ * ⛔ 추가(관계 · 제안의 끝점)에만 쓴다. 철회는 정본에 이미 선 이름과 맞아야 해서 엔진이 낸 그대로 둔다.
+ */
+export function restoreCornerBrackets(name: string, text: string): string {
+  if (name.length === 0 || name.includes("『") || name.includes("』")) return name;
+  const bracketed = `『${name}』`;
+  if (!text.includes(bracketed)) return name;
+  if (text.split(bracketed).join("").includes(name)) return name;
+  return bracketed;
+}
+
+/** 한 노트의 엔진 산출에 낫표 복원을 적용한다 — 철회는 건드리지 않는다. */
+function restoreOutputBrackets(out: EngineOutput, text: string): EngineOutput {
+  return {
+    ...out,
+    edges: out.edges.map((e) => ({ ...e, s: restoreCornerBrackets(e.s, text), o: restoreCornerBrackets(e.o, text) })),
+    proposals: out.proposals.map((p) =>
+      p.s !== undefined && p.o !== undefined
+        ? { ...p, s: restoreCornerBrackets(p.s, text), o: restoreCornerBrackets(p.o, text) }
+        : p,
+    ),
+  };
 }
 
 // ---- 분할 처리 (AC11) ----
@@ -469,15 +514,106 @@ function rulesBlock(kind: "incremental" | "reindex"): string {
  *    실행). 문장은 같아도 자리가 다르면 다른 물건이다: 그래서 **측정된 꼴 그대로** 맨 끝에
  *    선다. 자리를 옮기려면 먼저 그 꼴로 다시 측정한다.
  */
-function extraRulesBlock(): string {
+function extraRulesBlock(candidateRules: readonly string[] = []): string {
   const rules = [
     "instance-of 의 목적어는 범주 이름 하나다 — 서술구·정의문을 목적어로 쓰지 않고, 인물을 사상·학파에 instance-of 로 걸지 않는다(그런 관계는 related-to 다).",
     "refutes 는 증거·반론이 주어(s)에 선다 — 반박당하는 쪽이 목적어(o)다.",
     "fallback 판정: 노트의 서술이 등록부 다섯 동사의 뜻(분류·구성·인과·순차·연관) 중 하나에 들어맞으면 그 동사에 fallback: false 다. 노트가 등록부에 없는 구체적 동사(예: 악화시킨다·의심한다·치료한다)로 서술했을 때만 related-to 에 fallback: true 로 내려앉고 proposals 에 그 동사 원문을 남긴다.",
     "한 문장 안에 주어와 목적어가 함께 서술된 관계만 추출한다 — 노트 전체의 요지·분류·평가를 새 관계로 만들지 않고, 제목·주제에서 유도한 instance-of·is-a 를 내지 않는다.",
     "끝점 이름에서 사람 이름 뒤에 붙은 행위·판정 명사와 날짜는 뗀다 — 「하림 검수」·「하림 검수 대상」·「하림 지시」·「하림 판정 2026-11-19」 는 끝점이 될 수 없고, 그 자리의 끝점은 「하림」이다(「A 는 하림 검수 대상이다」도 범주 분류가 아니라 하림과의 관계 서술이다). 이 규칙은 끝점 표기만 바꾼다 — 어떤 관계를 추출할지는 규칙 1~6 그대로이고, 이 규칙을 이유로 새 엣지를 만들지 않는다.",
+    ...candidateRules, // A/B 후보(ISSUE-1262) — 현행 다섯 줄 뒤에 붙는다. 비면 p3 와 글자까지 같다.
   ];
   return `추가 규칙:\n${rules.map((r, i) => `${i + 1}. ${r}`).join("\n")}`;
+}
+
+/**
+ * 추출 지시문 A/B 후보 (ISSUE-1262 · 결정 #1230) — **측정용이다. 서빙 길은 이것을 읽지 않는다**
+ * (`extractReindex` 의 마지막 인자로만 들어오고, 그 인자를 넘기는 것은 품질 하네스뿐이다).
+ * 요소마다 「추가 규칙:」 블록 끝에 붙는 문장과, 추출 동사 목록에 더할 동사가 있다.
+ * 예시 문장은 픽스처 본문에서 따오지 않는다 — 정답을 가르치는 예시는 측정을 흐린다.
+ */
+export interface PromptCandidate {
+  id: string;
+  rules: readonly string[];
+  /** 추출 동사 목록(등록부 블록 · json_schema enum)에 더할 동사 — 사용자 등록부에 같은 id 가 있으면 그쪽이 이긴다. */
+  verbs: readonly Verb[];
+}
+
+export const PROMPT_CANDIDATES: readonly PromptCandidate[] = [
+  {
+    id: "authorship",
+    rules: [
+      "authored-by 는 작품·문서가 주어(s)이고 지은 사람이 목적어(o)다 — 「『바람의 기록』은 서윤이 썼다」 → (『바람의 기록』) -[authored-by]-> (서윤). assigned-to 는 일·과제가 주어이고 맡은 사람·팀이 목적어다 — 「배포 점검은 운영팀이 맡는다」 → (배포 점검) -[assigned-to]-> (운영팀). 둘 다 fallback: false 다. 이 두 동사에 한해, 주어가 되는 작품·일의 이름이 그 문장이 아니라 노트의 제목·첫 줄에 있어도 추출한다(「담당은 하림이 맡는다」 → 제목의 일 -[assigned-to]-> 하림).",
+    ],
+    verbs: [
+      { id: "authored-by", superclass: "연관", label: "작성자" },
+      { id: "assigned-to", superclass: "연관", label: "담당자" },
+    ],
+  },
+  {
+    id: "modifier",
+    rules: [
+      "끝점 이름은 수식어를 뗀 가장 짧은 이름이다 — 때·횟수·그날의 사정을 꾸미는 말(「어제 읽은」·「이번 달」·「세 번째」)은 뗀다: 「어제 읽은 논문」의 끝점은 「논문」이다. 뜻을 바꾸는 수식어(「과도한」·「잦은」·「높은」)는 남긴다. 이 규칙은 끝점 표기만 바꾼다 — 이 규칙을 이유로 새 엣지를 만들지 않는다.",
+    ],
+    verbs: [],
+  },
+  {
+    id: "hedge",
+    rules: [
+      "판단을 유보한 서술(「~인지는 확신이 없다」·「단정하기 어렵다」·「아직 모르겠다」)은 causes·supports·refutes 로 올리지 않는다 — 노트가 「관련이 있어 보인다」고만 적었으면 related-to 에 fallback: false 다. 부정문(「A 는 B 를 일으키지 않는다」·「A 는 B 의 일부가 아니다」)은 관계의 부재다 — 엣지를 내지 않는다.",
+    ],
+    verbs: [],
+  },
+  // 둘째 판 (ISSUE-1324) — 합친 분모 첫 정식 기록의 미달 원인 둘을 겨냥한다: 골드에 없는 관계(개발 분할 오답
+  // 22건 중 20건) · 함정 두 꼴(나열을 순차로 · 겸하는 역할을 분류로). 문장은 옛 분모와 개발 분할만 보고 썼다.
+  {
+    id: "claims",
+    rules: [
+      "노트가 일반적인 사실·원리·절차·구성으로 적은 관계만 추출한다 — 지나가는 언급, 한 번 있었던 일의 경위(「그날은 A 를 하고 나서 B 를 했다」), 예시·비유 속에만 나오는 관계는 엣지로 내지 않는다. 이 규칙은 엣지를 줄일 뿐이다 — 이 규칙을 이유로 새 엣지를 만들지 않는다.",
+    ],
+    verbs: [],
+  },
+  {
+    id: "sequence",
+    rules: [
+      "precedes 는 본문이 앞뒤를 말할 때만 고른다(「먼저」·「다음에」·「~한 뒤」·「~하기 전에」). 나란히 든 항목, 함께 하는 일, 번갈아 하는 일은 순서가 아니다 — 「장보기와 설거지를 같은 날 한다」에서 precedes 를 내지 않는다.",
+    ],
+    verbs: [],
+  },
+  {
+    id: "kind",
+    rules: [
+      "is-a·instance-of 는 「X 는 Y 의 한 종류·한 사례다」일 때만 고른다. 역할을 겸한다, 어디에 속한다, 무엇을 맡는다·한다는 분류가 아니다 — 「편집장이 교열도 겸한다」에서 (편집장) -[is-a]-> (교열) 을 내지 않는다. 전체의 부분·구성 요소는 part-of 다.",
+    ],
+    verbs: [],
+  },
+];
+
+/** 후보 id 들 → 후보. 모르는 id · 겹친 id 는 선다 — 오타 난 후보가 조용히 p3 로 재어지면 안 된다. */
+export function promptCandidatesOf(ids: readonly string[]): PromptCandidate[] {
+  if (new Set(ids).size !== ids.length) throw new HubError(400, [`후보가 겹친다: ${ids.join(" + ")}`]);
+  return ids.map((id) => {
+    const found = PROMPT_CANDIDATES.find((c) => c.id === id);
+    if (found === undefined) throw new HubError(400, [`모르는 후보다: ${id} (${PROMPT_CANDIDATES.map((c) => c.id).join(" · ")})`]);
+    return found;
+  });
+}
+
+/**
+ * 후보가 연 동사를 더한 등록부 — 추출 요청과 채점이 같은 것을 쓴다. 사용자 등록부에 같은 id 가 이미 서
+ * 있으면 더하지 않는다: 동사 목록에 그 id 는 한 번이고 사용자의 정의가 이긴다(`activeSystemVerbs` 와 같은 규칙).
+ */
+export function registryWithCandidates(registry: Registry, candidates: readonly PromptCandidate[]): Registry {
+  const have = new Set(registry.verbs.map((v) => v.id));
+  const added: Verb[] = [];
+  for (const c of candidates) {
+    for (const v of c.verbs) {
+      if (have.has(v.id)) continue;
+      have.add(v.id);
+      added.push({ ...v });
+    }
+  }
+  return added.length === 0 ? registry : { ...registry, verbs: [...registry.verbs, ...added] };
 }
 
 function contextBlock(context: readonly ContextEdge[]): string {
@@ -503,14 +639,20 @@ export function buildIncrementalPrompt(
   ].join("\n\n");
 }
 
-export function buildReindexPrompt(note: string, bodyChunk: string, registry: Registry): string {
+export function buildReindexPrompt(
+  note: string,
+  bodyChunk: string,
+  registry: Registry,
+  /** A/B 후보의 추가 규칙 (ISSUE-1262) — 하네스만 넘긴다. 서빙 길은 넘기지 않는다. */
+  candidateRules: readonly string[] = [],
+): string {
   return [
     "너는 노트의 관계 서술을 닫힌 동사의 그래프로 추출한다. 출력은 JSON 하나 — {edges, retracts, proposals}.",
     registryBlock(registry),
     rulesBlock("reindex"),
     `대상 노트: ${note}`,
     `본문:\n${bodyChunk}`,
-    extraRulesBlock(), // ⚠️ 맨 끝 — 측정된 자리다 (extraRulesBlock 머리주석)
+    extraRulesBlock(candidateRules), // ⚠️ 맨 끝 — 측정된 자리다 (extraRulesBlock 머리주석)
   ].join("\n\n");
 }
 
@@ -547,6 +689,18 @@ export interface HeldNote {
    * 재시도 유지. ⚠️ additive 만 — 이 꼴은 플러그인도 소비한다: 기존 필드의 변경·제거 금지.
    */
   permanent?: boolean;
+  /**
+   * 엔진 기각 (ISSUE-1139) — 재시도를 다 쓰도록 출력이 스키마에서 기각됐다(422). 일시 보류로 남지만,
+   * 같은 입력이 당김마다 같은 기각을 낸다면 그것은 결정론이다 — 그 판정의 재료로 **수만** 센다.
+   * 미설정 = 기각이 아니다(전송·분할 등). ⚠️ additive 만 — 플러그인도 소비하는 꼴이다.
+   */
+  engineRejected?: boolean;
+}
+
+/** 엔진 예외 → 보류 항목. 422(스키마 기각 소진)만 기각 표지를 단다 (ISSUE-1139). */
+function heldFromEngineFailure(note: string, e: HubError): HeldNote {
+  const reason = e.problems.join(" · ");
+  return e.status === 422 ? { note, reason, engineRejected: true } : { note, reason };
 }
 
 /**
@@ -563,6 +717,11 @@ export interface IncrementalResponse {
   retract: EdgeRetract[];
   proposals: Observation[];
   held: HeldNote[]; // 보류·통지 대상 — 파이프라인 전체 중단 0 (AC11)
+  /**
+   * 연관으로 내려 받은 관계 수 (ISSUE-1240) — 등록부 동사에 연관 표시가 붙어 온 것. 0 이면 싣지 않는다.
+   * ⚠️ additive 만 — 이 꼴은 플러그인도 소비한다.
+   */
+  coerced?: number;
 }
 
 // 허브는 등록부를 저장하지 않는다 — 안 실려 오면 400 (AC12, 무상태의 집행).
@@ -576,17 +735,35 @@ function validateRegistry(registry: Registry | undefined): asserts registry is R
   if (problems.length > 0) throw new HubError(400, problems);
 }
 
+/** 재시도 요청에 붙는 위반 내용의 상한 — 위반이 길어도 본문의 문맥 예산을 먹지 않게. */
+export const RETRY_FEEDBACK_MAX_PROBLEMS = 5;
+export const RETRY_FEEDBACK_MAX_CHARS = 600;
+
+/**
+ * 재시도 요청 (ISSUE-1240) — 첫 요청 뒤에 직전 출력의 위반 내용을 붙인다. 전에는 같은 요청을 그대로
+ * 다시 보냈다: temperature 0 이라 같은 답이 왔고 재시도 둘이 헛돌았다(#1235 실측 — 세 시도가 글자까지
+ * 같았다). ⚠️ **첫 요청은 건드리지 않는다** — 지시문(PROMPT_VERSION)은 그대로이고 이 꼬리는 위반이
+ * 났을 때만 선다. 위반 내용은 허브가 만든 문장이고, 그 안의 값은 모델 자신의 직전 출력이다.
+ */
+export function buildRetryPrompt(prompt: string, problems: readonly string[]): string {
+  const listed = problems.slice(0, RETRY_FEEDBACK_MAX_PROBLEMS).map((p) => `- ${p}`).join("\n");
+  const feedback = listed.length > RETRY_FEEDBACK_MAX_CHARS ? `${listed.slice(0, RETRY_FEEDBACK_MAX_CHARS)}…` : listed;
+  return `${prompt}\n\n직전 출력은 아래 계약을 어겨 버려졌다. 같은 입력에서 이 위반만 고쳐 다시 출력한다.\n${feedback}`;
+}
+
 // 스키마 위반 출력은 기각·재시도, 소진되면 호출 측이 그 노트만 보류한다 (AC8·AC11).
 async function callEngine(engine: Engine, prompt: string, registry: Registry): Promise<EngineOutput> {
-  const call = buildEngineCall(prompt, registry);
-  assertEngineContract(call as unknown as Record<string, unknown>);
   const problems: string[] = [];
+  let last: readonly string[] = [];
   for (let attempt = 0; attempt <= MAX_ENGINE_RETRIES; attempt += 1) {
+    const call = buildEngineCall(attempt === 0 ? prompt : buildRetryPrompt(prompt, last), registry);
+    assertEngineContract(call as unknown as Record<string, unknown>);
     const text = await engine.complete(call);
     try {
       return parseEngineOutput(text, registry);
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
+      last = e.problems;
       problems.push(`시도 ${attempt + 1}: ${e.problems.join(" · ")}`);
     }
   }
@@ -681,13 +858,16 @@ export async function extractIncremental(
     try {
       for (const chunk of chunks) {
         outputs.push(
-          await callEngine(engine, buildIncrementalPrompt(change.note, chunk, context, request.registry), request.registry),
+          restoreOutputBrackets(
+            await callEngine(engine, buildIncrementalPrompt(change.note, chunk, context, request.registry), request.registry),
+            change.diff,
+          ),
         );
       }
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
       // 그 노트만 보류 — 다른 노트의 처리는 계속된다 (AC8·AC11 · ISSUE-855 AC3)
-      return { held: { note: change.note, reason: e.problems.join(" · ") } };
+      return { held: heldFromEngineFailure(change.note, e) };
     }
     return { outputs, context };
   };
@@ -720,6 +900,7 @@ function mergeOutputs(
   const seenProposals = new Set(response.proposals.map((p) => `${p.verbRaw}\u0000${p.note}`));
 
   for (const out of outputs) {
+    if (out.coerced > 0) response.coerced = (response.coerced ?? 0) + out.coerced;
     for (const e of out.edges) {
       const key = edgeKey(e);
       if (known.has(key) || seenAdds.has(key)) continue;
@@ -786,6 +967,11 @@ export interface ReindexResponse {
   proposals: Observation[];
   held: HeldNote[];
   versions: { registry: number; prompt: string }; // meta 기록용 버전 메타
+  /**
+   * 연관으로 내려 받은 관계 수 (ISSUE-1240) — 등록부 동사에 연관 표시가 붙어 온 것. 0 이면 싣지 않는다.
+   * ⚠️ additive 만 — 이 꼴은 플러그인도 소비한다.
+   */
+  coerced?: number;
 }
 
 export async function extractReindex(
@@ -798,6 +984,8 @@ export async function extractReindex(
    * record(#575 단독 규율)와 BYO(남의 끝점)는 이 인자를 넘기지 않아 직렬 그대로다.
    */
   concurrency?: number,
+  /** A/B 후보의 추가 규칙 (ISSUE-1262) — **품질 하네스만 넘긴다.** 요청 본문에서 오지 않는다(지시문 주입 길이 된다). */
+  candidateRules?: readonly string[],
 ): Promise<ReindexResponse> {
   validateRegistry(request.registry);
   const budget = request.budget ?? DEFAULT_CONTEXT_BUDGET;
@@ -831,12 +1019,12 @@ export async function extractReindex(
     try {
       for (const chunk of chunks) {
         outputs.push(
-          await callEngine(engine, buildReindexPrompt(note, chunk, request.registry), request.registry),
+          restoreOutputBrackets(await callEngine(engine, buildReindexPrompt(note, chunk, request.registry, candidateRules), request.registry), body),
         );
       }
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
-      return { held: { note, reason: e.problems.join(" · ") } };
+      return { held: heldFromEngineFailure(note, e) };
     }
     return { outputs };
   };
@@ -856,6 +1044,7 @@ export async function extractReindex(
     }
 
     for (const out of result.outputs) {
+      if (out.coerced > 0) response.coerced = (response.coerced ?? 0) + out.coerced;
       // 재색인에 철회는 없다 — 전체 재생성이므로 엔진의 retracts 는 버린다
       for (const e of out.edges) {
         const key = `${note}\u0000${edgeKey(e)}`;

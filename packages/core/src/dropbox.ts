@@ -31,11 +31,24 @@ export class DropboxApiError extends Error {
     readonly status: number,
     message: string,
     readonly retryAfterMs?: number,
+    /** 오류 태그 (ISSUE-1211) — 409 의 `error_summary` 머리(예: `path/not_found`). 본문 원문은 싣지 않는다. */
+    readonly tag?: string,
   ) {
     super(message);
     this.name = "DropboxApiError";
   }
 }
+
+/** 닻 경로가 없다 (ISSUE-1211) — 409 `path/not_found`. 죽은 토큰은 401 이라 이 답은 토큰이 살아 있다는 뜻이다. */
+export const DROPBOX_PATH_NOT_FOUND = "path/not_found";
+/**
+ * 가져올 폴더를 찾지 못했을 때 화면에 서는 문구 (ISSUE-1228) — 원본의 영어 요약(`path/not_found/..`) 대신
+ * 무엇을 하면 되는지 말한다. 경로 · 폴더 이름은 싣지 않는다(「내용 0」). 통일어 가드(#619)가 잰다.
+ */
+export const DROPBOX_FOLDER_NOT_FOUND =
+  "Dropbox 에서 가져올 폴더를 찾을 수 없습니다. 폴더가 옮겨졌거나 지워졌거나 공유가 해제되었을 수 있습니다. 가져오기 화면에서 폴더를 다시 골라 주세요.";
+export const isDropboxPathNotFound = (e: unknown): boolean =>
+  e instanceof DropboxApiError && e.status === 409 && e.tag === DROPBOX_PATH_NOT_FOUND;
 
 /** 후퇴 대상 판정 (AC5) — 429 뿐이다: 그 밖은 재시도 폭주의 입구라 즉시 실패다. */
 export function isDropboxBackoffTarget(e: unknown): boolean {
@@ -52,7 +65,14 @@ export interface DropboxEntry {
   name: string;
   /** RFC3339 server_modified — file 만 든다. */
   serverModified?: string;
+  /** `is_downloadable` (ISSUE-1269) — false 면 직수가 안 되고 export 로만 읽힌다(Paper 문서 `.paper`). */
+  downloadable?: boolean;
+  /** `export_info.export_options` (ISSUE-1269) — 내보낼 수 있는 형식(`markdown` · `html` …). */
+  exportFormats?: string[];
 }
+
+/** Paper 문서 export 의 결과 (ISSUE-1269) — 일시 오류(`retry_error`)는 「이번엔 못 읽었다」로 따로 센다. */
+export type DropboxExportResult = { md: string } | "retry" | null;
 
 export interface DropboxIngestClient {
   /** 닻 폴더의 재귀 전량 목록 — 페이지 소비(has_more)는 어댑터 몫, 커서는 끝 커서다. */
@@ -67,9 +87,15 @@ export interface DropboxIngestClient {
    * `null` = 읽지 못했다(상한 초과·글자 0·깨짐) → 건너뛴 수. 없으면 그 형식은 건너뛴다.
    */
   downloadDocument?(file: { id: string; name: string }): Promise<string | null>;
+  /**
+   * Paper 문서 → 마크다운 (ISSUE-1269) — `/files/export`. `format` 은 코어가 `export_options` 에서 고른다
+   * (markdown 이 먼저 · 없으면 html 을 어댑터가 풀어 준다). `"retry"` = Dropbox 가 아직 못 냈다(`retry_error`) ·
+   * `null` = 읽지 못했다(내보낼 수 없음 · 상한 초과 · 글자 0). 선택 구현 — 없으면 건너뛴다(닫힌 기본).
+   */
+  exportPaper?(file: { id: string; format: "markdown" | "html" }): Promise<DropboxExportResult>;
 }
 
-// ---- 꼴 판별 — md·txt 만 들어온다 (AC1·AC3). Paper 문서는 별도 API 라 비범위다 ----
+// ---- 꼴 판별 — md·txt 만 들어온다 (AC1·AC3). Paper 문서는 export 로 들어온다 (ISSUE-1269) ----
 
 export function isDropboxDocument(entry: DropboxEntry): boolean {
   return entry.tag === "file" && isSourceText(entry.name);
@@ -79,15 +105,30 @@ export function isDropboxDocument(entry: DropboxEntry): boolean {
  * 꼴 판별 (ISSUE-672 ⓑ) — Dropbox 는 **확장자**가 길이다(목록 응답에 MIME 이 없다).
  * `document` = 받아서 변환해 들이는 형식 · `skip` = 이미지·바이너리·표(#679).
  */
-export function dropboxEntryKind(entry: DropboxEntry): "text" | "document" | "skip" {
+export function dropboxEntryKind(entry: DropboxEntry): "text" | "document" | "paper" | "skip" {
   if (entry.tag !== "file") return "skip";
+  // 내보내기로만 읽히는 파일 (ISSUE-1269) — 판정은 확장자가 아니라 Dropbox 의 표지(`is_downloadable=false`)다.
+  if (entry.downloadable === false) return paperExportFormat(entry) === null ? "skip" : "paper";
   if (isSourceText(entry.name)) return "text";
   return isSourceReadable(entry.name) ? "document" : "skip";
+}
+
+/** Paper 문서를 무엇으로 내보낼까 (ISSUE-1269) — markdown 이 먼저, 없으면 html, 둘 다 없으면 못 읽는다. */
+export function paperExportFormat(entry: Pick<DropboxEntry, "exportFormats">): "markdown" | "html" | null {
+  const formats = entry.exportFormats ?? [];
+  if (formats.includes("markdown")) return "markdown";
+  if (formats.includes("html")) return "html";
+  return null;
 }
 
 /** 노트 경로의 꼴 — API 소스 공통: `<파일id>/<이름(확장자 제거)>.md`. */
 export function dropboxFilePath(file: { id: string; name: string }): string {
   return sourceEntryPath({ id: file.id, title: stripSourceExt(file.name) });
+}
+
+/** 노트 제목 — `.paper` 는 형식 표에 없는 확장자라 여기서 뗀다(「회의록.paper」 → 「회의록」). */
+function dropboxTitle(name: string): string {
+  return stripSourceExt(name).replace(/\.paper$/i, "");
 }
 
 // ---- 커서 증분 (AC4) ----
@@ -101,18 +142,52 @@ export interface DropboxPulledFile {
 }
 
 export interface DropboxPull {
-  /** 다음 known.cursor — list_folder 의 끝 커서. */
-  cursor: string;
+  /** 다음 known.cursor — list_folder 의 끝 커서. 닻을 잃은 묶음(`accessLost`)은 null — 옛 커서를 버린다. */
+  cursor: string | null;
   /** true 면 커서 이후 변경 0 — continue 1호출로 끝났다 (AC4). */
   unchanged: boolean;
   files: DropboxPulledFile[];
   /** 비문서 건수 — 이름·내용은 나르지 않는다 (AC3 · zero-retention 지표 규율). */
   skippedBinaries: number;
+  /** 닻 폴더를 잃었다 (ISSUE-1211) — 빈 전량 묶음이다: 대조가 이 소스 유래를 전부 걷는다. */
+  accessLost?: true;
 }
 
 export interface DropboxKnown {
   cursor: string | null;
   files: Record<string, number>;
+  /** 접근권을 잃어 걷힌 적이 있는 연결 (ISSUE-1228) — 가져온 것이 없어도 같은 답을 「여전히 못 들어간다」로 읽는다. */
+  accessLost?: boolean;
+}
+
+/**
+ * 닻 폴더의 전량 목록 — 닻을 잃었으면 null (ISSUE-1211 · 실호출 #1187, 2026-12-05).
+ *
+ * Dropbox 는 닻 폴더가 사라지면(삭제 — 실측 · 공유 해제 — 문서) 목록도 옛 커서의 continue 도
+ * 409 `path/not_found` 로 답한다. 그대로 던지면 삭제 0 · 매 동기화가 같은 오류라, #1187 AC1(접근권을
+ * 잃으면 다음 동기화에 걷는다)이 폴더 단위로 서지 않는다. Drive 는 같은 일에 200 · 0건이라 이미 걷힌다.
+ * 접는 조건은 GitLab · Asana(#1175)와 같은 결이다:
+ *   - 전에 가져온 것이 있다 — 첫 수집의 `path/not_found` 는 닻 오타일 수 있어 오류 그대로다
+ *   - 한 번 더 물어도 같은 답이다 — 일시적 오답에 지우지 않는다
+ * 토큰 생존은 따로 묻지 않는다: 죽은 토큰은 401 이고 409 는 인증을 지난 뒤의 답이다.
+ * 그 밖의 409(버린 커서 등) · 429 · 5xx 는 그대로 던진다 — 삭제 0.
+ */
+async function listAnchorOrLost(
+  client: DropboxIngestClient,
+  rootPath: string,
+  known: DropboxKnown,
+): Promise<{ entries: DropboxEntry[]; cursor: string } | null> {
+  try {
+    return await client.listFolder(rootPath);
+  } catch (e) {
+    if (!isDropboxPathNotFound(e) || (Object.keys(known.files).length === 0 && known.accessLost !== true)) throw e;
+  }
+  try {
+    return await client.listFolder(rootPath); // 재확인 — 돌아왔으면 평소대로 간다
+  } catch (e) {
+    if (!isDropboxPathNotFound(e)) throw e;
+    return null;
+  }
 }
 
 /**
@@ -127,17 +202,29 @@ export async function pullDropboxChanges(
   known: DropboxKnown,
 ): Promise<DropboxPull> {
   if (known.cursor !== null) {
-    const delta = await client.listFolderContinue(known.cursor);
-    if (delta.entryCount === 0) return { cursor: delta.cursor, unchanged: true, files: [], skippedBinaries: 0 };
+    try {
+      const delta = await client.listFolderContinue(known.cursor);
+      if (delta.entryCount === 0) return { cursor: delta.cursor, unchanged: true, files: [], skippedBinaries: 0 };
+    } catch (e) {
+      // 커서 거절 (ISSUE-1142) — Dropbox 는 버린 커서를 409(reset)·400 으로 돌려준다. 그대로 던지면 이 소스의
+      // 증분이 영구 불능이라 첫 수집 꼴로 접는다(Drive 의 410 과 같은 결 — #441). 한도·단절·자격은 그대로 던진다.
+      if (!(e instanceof DropboxApiError) || (e.status !== 409 && e.status !== 400)) throw e;
+    }
   }
-  const listed = await client.listFolder(rootPath);
+  const listed = await listAnchorOrLost(client, rootPath, known);
+  if (listed === null) return { cursor: null, unchanged: false, files: [], skippedBinaries: 0, accessLost: true };
   const files: DropboxPulledFile[] = [];
   let skippedBinaries = 0;
+  let retried = false; // Paper export 가 「잠시 뒤」로 답했다 — 커서를 넘기면 다음 가져오기가 무변으로 닫혀 다시 묻지 않는다
   for (const entry of listed.entries) {
     if (entry.tag !== "file") continue; // folder 는 재귀 목록이 이미 폈고, deleted 는 부재가 가린다
     const kind = dropboxEntryKind(entry);
     // 변환 경로가 없는 클라이언트(구판·플러그인 직결)에서는 문서도 건너뛴다 — 닫힌 기본.
-    if (kind === "skip" || (kind === "document" && client.downloadDocument === undefined)) {
+    if (
+      kind === "skip" ||
+      (kind === "document" && client.downloadDocument === undefined) ||
+      (kind === "paper" && client.exportPaper === undefined)
+    ) {
       skippedBinaries += 1;
       continue;
     }
@@ -160,13 +247,32 @@ export async function pullDropboxChanges(
           continue;
         }
         md = text;
+      } else if (kind === "paper") {
+        const got = await (client.exportPaper as NonNullable<DropboxIngestClient["exportPaper"]>)({
+          id: entry.id,
+          format: paperExportFormat(entry) as "markdown" | "html",
+        });
+        if (got === "retry") {
+          retried = true;
+          // Dropbox 가 아직 못 냈다 — 이번엔 건너뛰되 **지우지 않는다**: 들어와 있던 것은 옛 스탯으로 남겨
+          // 대조가 무변으로 보게 하고(본문 재독 0), 다음 가져오기가 다시 시도한다. 처음 보는 문서는 이번엔 없다.
+          const before = known.files[entry.id];
+          if (before !== undefined) files.push({ id: entry.id, title: dropboxTitle(entry.name), mtime: before, md: null });
+          continue;
+        }
+        if (got === null || got.md.trim().length === 0) {
+          skippedBinaries += 1;
+          continue;
+        }
+        md = got.md;
       } else {
         md = await client.downloadText(entry.id);
       }
     }
-    files.push({ id: entry.id, title: stripSourceExt(entry.name), mtime, md });
+    files.push({ id: entry.id, title: dropboxTitle(entry.name), mtime, md });
   }
-  return { cursor: listed.cursor, unchanged: false, files, skippedBinaries };
+  // 다시 물을 것이 남았으면 커서를 비운다 — 다음 가져오기가 전량 목록으로 가서 그 문서를 다시 시도한다.
+  return { cursor: retried ? null : listed.cursor, unchanged: false, files, skippedBinaries };
 }
 
 /** 플러그인 면 — #55 수집 상태에서 known 을 만든다 (커서는 CollectState.cursor 자리). */

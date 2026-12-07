@@ -20,11 +20,11 @@
 //    판단 하나(「이 원문은 이 동사다」)를 같은 원문에 다시 쓰는 것이다(#192 「증분 재적용」).
 // ⛔ 사용자가 쓴 위키링크는 건드리지 않는다 — 메타 줄은 합성하는 API 소스의 노트에서만 읽는다.
 import { extractWikilinks, noteName, type CollectedChange, type CollectState } from "./collect.js";
-import { FALLBACK_VERB_ID, systemVerbForRaw, verbForRaw, type Observation, type Registry } from "./registry.js";
+import { FALLBACK_VERB_ID, sameVerbRaw, systemVerbForRaw, verbForRaw, type Observation, type Registry } from "./registry.js";
 import { autoFallbackEdge, type GraphStore, type Patch } from "./store.js";
 
 /** 메타 줄을 합성하는 API 소스 (`sourceIssueMd` 소비처). Dropbox·OneNote·Confluence 는 합성하지 않는다. */
-export const SOURCE_META_KINDS = ["github", "gitlab", "jira", "gdrive", "evernote", "notion"] as const;
+export const SOURCE_META_KINDS = ["github", "gitlab", "linear", "asana", "jira", "gdrive", "onedrive", "evernote", "notion", "gcal"] as const;
 
 /** 메타 원문 — 합성기가 쓰는 낱말 그대로다(동사 원문 보존 · moayo-hq#271). */
 export const SOURCE_META_RAWS = ["작성", "담당", "코멘트"] as const;
@@ -150,7 +150,7 @@ export function sourceMetaTargets(states: Readonly<Record<string, CollectState>>
     for (const [path, f] of Object.entries(state.files)) {
       const name = noteName(path);
       for (const [o, key] of sourceMetaLinks(f.body)) {
-        if (key === raw && o !== name) out.push({ s: name, o, note: path });
+        if (sameVerbRaw(key, raw) && o !== name) out.push({ s: name, o, note: path });
       }
     }
   }

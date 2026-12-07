@@ -8,6 +8,7 @@ import {
   chooseVault,
   collectApiSource,
   collectGitHubSources,
+  removedByAccessLoss,
   collectRegisteredSources,
   isApiSourceKind,
   firstIndexHighlights,
@@ -59,6 +60,7 @@ const P = pluginStrings(typeof getLanguage === "function" ? getLanguage() : "en"
 // 확신 밴드 (ISSUE-372) — 경계는 추출 게이트의 관례(0.8 고확신)와 0.5 중간선이다.
 const confidenceBand = (v: number): string => (v >= 0.8 ? P.confidenceHigh : v >= 0.5 ? P.confidenceMid : P.confidenceLow);
 import { configureEmbeddedSqlJs } from "./sql-wasm.js";
+import { desktopVaultPath, mcpConfigSnippet } from "./mcp-config.js";
 import { PLUGIN_VAULT_DIR, obsidianFileIo } from "./obsidian-io.js";
 import { BEAR_DEFAULT_ROOT, bearDbPath, isMacDesktop, nodeBearFs, readBearDbBytes } from "./bear-io.js";
 import { electronFolderPicker } from "./folder-picker.js";
@@ -455,13 +457,16 @@ export default class OntoFlowPlugin extends Plugin {
             (k, known, anchor) => this.hub().ingestPull(k, known, anchor),
           );
           for (const p of r.problems) new Notice(fmt(P.apiSourceFailed, { kind, msg: p }));
+          // 접근권을 잃어 지운 저장소 (ISSUE-1175 · #1228) — 허브 당김 화면과 같은 안내. 지운 주행에만 선다.
+          for (const anchor of r.accessLost) new Notice(fmt(P.apiSourceAccessLost, { source: `${kind} — ${anchor}` }));
           changes = r.changes;
         } else {
           // 닻 목록이 비면(구 허브) 종전 단일 소스 길 그대로 — 조용한 0 수집으로 바꾸지 않는다.
           // 건너뛴 수(ISSUE-672 ⓑ)는 허브 당김 화면이 말한다 — 플러그인은 종전대로 변경만 센다.
-          changes = (
-            await collectApiSource(this.io, PLUGIN_VAULT_DIR, kind, (k, known) => this.hub().ingestPull(k, known))
-          ).changes;
+          const r = await collectApiSource(this.io, PLUGIN_VAULT_DIR, kind, (k, known) => this.hub().ingestPull(k, known));
+          // 접근권을 잃어 지웠다 (ISSUE-1228) — 조용히 사라지지 않게 그 주행에 한 번 말한다(허브 당김과 같은 판정).
+          if (removedByAccessLoss(r)) new Notice(fmt(P.apiSourceAccessLost, { source: kind }));
+          changes = r.changes;
         }
         await this.processChanges(changes);
         if (verbose) new Notice(fmt(P.apiSourceCollected, { kind, n: changes.length }));
@@ -1350,6 +1355,32 @@ class OntoFlowSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         });
       });
+
+    // ---- AI 연결 (ISSUE-879) — 데스크톱에만 선다. 글상자는 읽기 전용이고, 복사가 막히면 직접 고르는 길이다 ----
+    const vaultAbsPath = desktopVaultPath(this.app.vault.adapter);
+    if (vaultAbsPath !== null) {
+      const snippet = mcpConfigSnippet(vaultAbsPath);
+      new Setting(containerEl)
+        .setName(P.mcpName)
+        .setDesc(this.plugin.settings.canonical === "pg" ? `${P.mcpDesc} ${P.mcpPgDesc}` : P.mcpDesc)
+        .addTextArea((t) => {
+          t.setValue(snippet);
+          t.inputEl.readOnly = true;
+          t.inputEl.rows = 8;
+          t.inputEl.cols = 36;
+          t.inputEl.spellcheck = false;
+          t.inputEl.setAttribute("aria-label", P.mcpName);
+        })
+        .addButton((b) =>
+          b.setButtonText(P.mcpCopyBtn).onClick(() =>
+            void navigator.clipboard.writeText(snippet).then(
+              () => new Notice(P.mcpCopied),
+              () => new Notice(P.mcpCopyFailed),
+            ),
+          ),
+        )
+        .addButton((b) => b.setButtonText(P.mcpGuideBtn).onClick(() => void window.open(P.mcpGuideUrl)));
+    }
 
     // ---- 외부 소스 연결 (#74) — OAuth 중개는 허브 콘솔에서 완결된다: 토큰은 플러그인을
     // 결코 지나지 않는다 (금고 직행). 여기 버튼은 그 한 화면을 여는 손잡이다 ----

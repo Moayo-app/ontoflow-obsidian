@@ -318,7 +318,9 @@ describe("워크스페이스 투영 — 전량 치환 금지 (ISSUE-939 — D3c)
       add: [edge("카페인", "불면", "a.md"), edge("소음", "불면", "gone.md"), edge("옛 표현", "관계", "notion:/p1.md"), edge("회의", "불면", ORG)],
       retract: [],
     });
-    await markShared(base.store, "note", ORG, "2026-11-30T00:00:00Z");
+    // 문서류 유래 노트의 공유 표시는 이제 거부된다(ISSUE-1188) — 여기 것은 그 전에 선 옛 행이라 표에 직접 심는다.
+    // 합치기는 행을 고르지 않고 나른다(거르는 자리는 sharedProjection 이다).
+    base.store.db.run("INSERT INTO shares(kind, ref, shared_at) VALUES ('note', ?, ?)", [ORG, "2026-11-30T00:00:00Z"]);
     // 내 그래프(ours) — gone.md 는 지웠고 notion:/p1.md 는 새 판이다. 「불면」은 base 와 다른 id 로 선다.
     const ours = await restoreCanonical(h.io, h.pg.personal);
     await applyPatch(ours.store, ours.registry, { add: [edge("카페인", "불면", "a.md"), edge("새 표현", "관계", "notion:/p1.md")], retract: [] });

@@ -5,6 +5,7 @@
 // 포맷이라 BYOAI 정본 직결(어느 도구로든 직접 연다)이 그대로 성립한다. 디스크 원자성은
 // 임시 파일 + rename 으로 진다.
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
+import { isDocumentNotePath, isTrackerNotePath } from "./tracker-paths.js";
 import { FALLBACK_VERB_ID, SEED_REGISTRY, serializeRegistry, storableVerbs, verbEnum, type Registry } from "./registry.js";
 
 export const ONTOFLOW_DIR = ".ontoflow";
@@ -177,7 +178,7 @@ function ulidTime(now: number): string {
   return time;
 }
 
-function ulid(now = Date.now()): string {
+export function ulid(now = Date.now()): string {
   const rand = crypto.getRandomValues(new Uint8Array(16));
   let out = "";
   for (let i = 0; i < 16; i++) out += CROCKFORD[(rand[i] as number) % 32];
@@ -513,23 +514,30 @@ export async function retractNote(store: GraphStore, notePath: string): Promise<
  *    노드·별칭·분리·공유·투영 테이블은 **손대지 않는다** — 재추출이 같은 노드를 다시 가리키고,
  *    가리켜지지 않게 된 노드는 고아로 남을 뿐 판단을 지우지 않는다.
  *
+ * `replaced` 가 참인 출처 노트의 것만 걷는다 (ISSUE-1333) — 새 추출이 대신하지 않는 노트(처리된 수신함 캡처 ·
+ * 플러그인의 vault 노트 · 보류)까지 걷으면 다시 세울 본문이 없어 영영 사라진다.
+ *
  * 돌려주는 수는 걷은 엣지 수다(호출자의 보고용).
  *
  * ⚠️ 걷고 다시 넣으면 같은 관계도 새 id 를 받는다 — 재색인 호출자는 걷기 전에 `extractedEdgeIds` 로 잡고
  *    다시 넣은 뒤 `restoreEdgeIds` 로 신원을 되돌린다 (ISSUE-1071).
  */
-export async function retractExtracted(store: GraphStore): Promise<number> {
+export async function retractExtracted(store: GraphStore, replaced: (note: string) => boolean): Promise<number> {
   const db = store.db;
+  const notes: string[] = [];
+  const stmt = db.prepare("SELECT DISTINCT src_note FROM edges WHERE origin = 'extract' AND by = 'auto' AND src_note IS NOT NULL");
+  try {
+    while (stmt.step()) notes.push((stmt.getAsObject() as { src_note: string }).src_note);
+  } finally {
+    stmt.free();
+  }
   let retracted = 0;
   db.exec("BEGIN");
   try {
-    const stmt = db.prepare("SELECT COUNT(*) AS n FROM edges WHERE origin = 'extract' AND by = 'auto'");
-    try {
-      if (stmt.step()) retracted = Number((stmt.getAsObject() as { n: number }).n ?? 0);
-    } finally {
-      stmt.free();
+    for (const note of notes.filter(replaced)) {
+      db.run("DELETE FROM edges WHERE src_note = ? AND origin = 'extract' AND by = 'auto'", [note]);
+      retracted += db.getRowsModified();
     }
-    db.run("DELETE FROM edges WHERE origin = 'extract' AND by = 'auto'");
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -762,6 +770,13 @@ export async function markShared(store: GraphStore, kind: ShareKind, ref: string
     if (!one(store.db, "SELECT 1 AS ok FROM nodes WHERE id = ?", [r])) {
       throw new StoreError([`공유할 노드가 없다: ${r}`]);
     }
+  } else if (isTrackerNotePath(r)) {
+    // ⛔ 트래커 유래 노트는 공유로 나가지 않는다 (ISSUE-1176 — #1167). 원본이 그 사람에게만 보여 준
+    //    것이고, 공유는 원본 권한 밖의 멤버에게 닿는 유일한 경로다. 옛 행은 sharedProjection 이 거른다.
+    throw new StoreError([`이슈 트래커에서 가져온 노트는 공유할 수 없다: ${r}`]);
+  } else if (isDocumentNotePath(r)) {
+    // ⛔ 문서류 유래 노트도 같다 (ISSUE-1188 — #1182 「셋 다 같게」). 본인 연결로 좁힌 범위가 공유 한 번에 풀린다.
+    throw new StoreError([`연결한 문서 소스에서 가져온 노트는 공유할 수 없다: ${r}`]);
   } else if (
     !one(store.db, "SELECT 1 AS ok FROM edges WHERE src_note = ?", [r]) &&
     !one(store.db, "SELECT 1 AS ok FROM nodes WHERE path = ?", [r])

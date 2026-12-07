@@ -17,6 +17,7 @@
 // ⚠️ 레이트리밋 (AC3) — Confluence 풀은 **앱 전역**이다: 429 재시도는 남의 워크스페이스
 // 예산을 태우는 일이라 어댑터에 자동 재시도가 없고, 코어는 중단 + 재개 커서로 돌려준다.
 import type { CollectState, VaultFileStat } from "./collect.js";
+import { participationOf, type Participation } from "./tracker-participation.js";
 import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
 import { ATLASSIAN_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 
@@ -32,6 +33,18 @@ export class AtlassianAuthError extends AtlassianError {
   constructor(problems: string[]) {
     super(problems);
     this.name = "AtlassianAuthError";
+  }
+}
+
+/**
+ * 가져올 Jira 프로젝트가 안 보인다 (ISSUE-1228) — 가져온 것이 없는 연결의 검색 0건 + 프로젝트 404.
+ * 토큰은 살아 있으니 재연결 안내가 아니다: 서버 라우트가 「프로젝트 멤버인지 확인」 안내로 번역한다
+ * (GitLab 404 · Asana 403 · Linear 팀과 같은 결). 프로젝트 키는 싣지 않는다(「내용 0」).
+ */
+export class JiraProjectUnreachableError extends AtlassianError {
+  constructor() {
+    super(["가져올 Jira 프로젝트가 보이지 않는다"]);
+    this.name = "JiraProjectUnreachableError";
   }
 }
 
@@ -76,11 +89,15 @@ export interface JiraIssueEntry {
   reporter?: string | null;
   /** Jira 담당자는 단수다 — 합성 경계(sourceIssueMd)의 배열에 코어가 싸 넣는다. */
   assignee?: string | null;
+  /** 보고자·담당자의 Atlassian account id (ISSUE-1177) — 참여 대조의 재료다. displayName 으로 대조하지 않는다. */
+  reporterId?: string | null;
+  assigneeId?: string | null;
 }
 
 /** 이슈 코멘트 한 건 (ISSUE-529) — 본문은 ADF 로 오고 md 변환은 코어(adfToMd) 몫이다. */
 export interface JiraIssueComment {
   author: string | null;
+  authorId?: string | null;
   createdAt: string;
   bodyAdf: string | null;
 }
@@ -112,6 +129,12 @@ export interface AtlassianIngestClient {
   /** 이슈 코멘트 (ISSUE-529) — **변경 이슈에만** 불린다(코멘트 활동도 updated 를 올리므로 기존
    * 커서가 변경을 공짜로 잡는다). 선택 구현 — 없으면 코멘트 절 없이 간다(구 가짜·구 조립). */
   listJiraComments?(issueKey: string): Promise<JiraIssueComment[]>;
+  /**
+   * 이 연결에 프로젝트가 보이는가 (ISSUE-1175) — 보이면 true, 프로젝트 404 면 false. 사이트가 안 보이면(0곳)
+   * 던진다: 그것은 자격 상실이라 재연결 안내로 간다. **가져온 것이 있는 연결에만** 불린다. 선택 구현 —
+   * 없으면 접근권 상실을 가르지 않는다(전량 대조가 지금처럼 빈 목록으로 걷는다).
+   */
+  jiraProjectVisible?(projectKey: string): Promise<boolean>;
 }
 
 // ---- ADF → md — 결정적 변환: 같은 입력은 같은 출력이다 (스탬프의 전제) ----
@@ -255,20 +278,49 @@ export interface JiraPulledItem {
   mtime: number;
   md: string | null;
   // 1비트 필드가 없다 — Jira 는 신호를 못 줘 「신호 없음 = 비공유」 상수다 (#215 결).
+  /** 호출자의 참여 꼴 (ISSUE-1177) — 부재 = 적어 둔 값을 그대로 둔다. */
+  participation?: Participation;
 }
 
 export interface JiraPull {
   cursor: string | null;
   unchanged: boolean;
   items: JiraPulledItem[];
+  /** 이 연결의 나를 알았는가 (ISSUE-1177) — 무변 묶음에는 없다. */
+  viewerKnown?: boolean;
+  /** 접근권 상실 (ISSUE-1175) — 항목 0 · 커서 없음과 함께 선다: 대조가 그 프로젝트 유래를 전부 걷는다. */
+  accessLost?: true;
 }
 
 export interface JiraKnown {
   cursor: string | null;
   files: Record<string, number>;
+  /** 접근권을 잃어 걷힌 적이 있는 연결 (ISSUE-1228) — 가져온 것이 없어도 같은 답을 「여전히 못 들어간다」로 읽는다. */
+  accessLost?: boolean;
 }
 
 const jiraId = (key: string): string => key;
+
+const JIRA_ACCESS_LOST: JiraPull = { cursor: null, unchanged: false, items: [], viewerKnown: true, accessLost: true };
+
+/**
+ * 접근권 상실 판정 (ISSUE-1175 · 실호출 2026-12-06, OAuth 경로) — 프로젝트 역할에서만 빠지면 Jira 는 검색에
+ * **오류 없이 200 · 0건**을 준다(변경분 질의도 0건). 그래서 변경 0 지름길이 그것을 「무변」으로 닫아, 전체 대조
+ * 바닥(8회, #1142)까지 지우지 못했다. 검색 0건 자리에서 프로젝트를 한 번 묻는다:
+ *   ① 지울 것이 있다(known 에 항목 · 또는 걷힌 적이 있다) — 변경 0 지름길은 그때만 묻는다. 전량 0건은
+ *      가져온 것이 없던 연결도 묻는다: 안 보이면 조용한 빈 수집 대신 「멤버인지 확인」 안내다(ISSUE-1228)
+ *   ② 사이트가 보인다 — 사이트에서 빠졌거나 동의를 철회하면 사이트 목록이 0곳이라 어댑터가 던지고,
+ *      그것은 자격 상실(재연결 안내 · 삭제 0)로 간다
+ *   ③ 프로젝트가 404 다 — 보이면 정말로 변경 0 이다(AC4: 본문 재수집 · 추출 · 크레딧 0 그대로)
+ * 지름길의 비용은 「변경 0 일 때 프로젝트 조회 1회」가 늘 뿐이다 — #1175 구현 메모 「호출 1회로 끝나야 한다」.
+ * ⚠️ 프로젝트 삭제 · 키 변경도 같은 꼴이다. 원본에 없으면 지우는 것이 「부재 = 삭제」(#55)다.
+ */
+async function jiraProjectHidden(client: AtlassianIngestClient, projectKey: string): Promise<boolean> {
+  if (client.jiraProjectVisible === undefined) return false;
+  return !(await client.jiraProjectVisible(projectKey));
+}
+
+const jiraHasKnown = (known: JiraKnown): boolean => Object.keys(known.files ?? {}).length > 0 || known.accessLost === true;
 
 /**
  * 허브 면의 증분 판정 — ① 커서가 있으면 델타로 무변을 싸게 가린다 (어댑터의 JQL 시각 여유
@@ -281,12 +333,27 @@ export async function pullJiraChanges(client: AtlassianIngestClient, projectKey:
     if (known.cursor !== null) {
       const cursor = known.cursor;
       const delta = (await client.listJiraIssues(projectKey, cursor)).filter((i) => i.updatedAt > cursor);
-      if (delta.length === 0) return { cursor, unchanged: true, items: [] };
+      if (delta.length === 0) {
+        return jiraHasKnown(known) && (await jiraProjectHidden(client, projectKey)) ? JIRA_ACCESS_LOST : { cursor, unchanged: true, items: [] };
+      }
     }
     issues = await client.listJiraIssues(projectKey, null);
+    // 전량 0건 — 가져온 것이 있던 연결이면 걷고(#1175), 없던 연결이면 「멤버인지 확인」으로 말한다(#1228).
+    // 빈 프로젝트는 보이므로 그대로 빈 수집이다(늘어난 것은 조회 1회).
+    if (issues.length === 0 && (await jiraProjectHidden(client, projectKey))) {
+      if (jiraHasKnown(known)) return JIRA_ACCESS_LOST;
+      throw new JiraProjectUnreachableError();
+    }
   } catch (e) {
     if (isAuthLoss(e)) throw authError(e);
     throw e;
+  }
+  // 이 연결의 나 (ISSUE-1177) — 못 읽으면 참여 꼴을 싣지 않는다. 자격 상실은 위 목록 호출이 이미 제 꼴로 냈다.
+  let me: string | null = null;
+  try {
+    me = await client.myAccountId();
+  } catch {
+    me = null;
   }
   const items: JiraPulledItem[] = [];
   let cursor = known.cursor;
@@ -297,6 +364,7 @@ export async function pullJiraChanges(client: AtlassianIngestClient, projectKey:
     // 코멘트는 변경 이슈에만 (ISSUE-529) — 무변 항목은 본문도 코멘트도 다시 나르지 않는다.
     const changed = known.files[jiraId(issue.key)] !== mtime;
     let md: string | null = null;
+    let commenters: (string | null | undefined)[] | null = null;
     if (changed) {
       let comments: JiraIssueComment[];
       try {
@@ -309,15 +377,18 @@ export async function pullJiraChanges(client: AtlassianIngestClient, projectKey:
         { author: issue.reporter, assignees: issue.assignee == null ? [] : [issue.assignee], body: adfToMd(issue.descriptionAdf) },
         comments.map((c) => ({ author: c.author, createdAt: c.createdAt, bodyMd: adfToMd(c.bodyAdf) })),
       );
+      commenters = comments.map((c) => c.authorId);
     }
+    const participation = participationOf(me, [issue.reporterId, issue.assigneeId], commenters);
     items.push({
       id: jiraId(issue.key),
       title: issue.summary,
       mtime,
       md,
+      ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { cursor, unchanged: false, items };
+  return { cursor, unchanged: false, items, viewerKnown: me !== null };
 }
 
 // ---- Confluence — 내용 스탬프 + 전역 예산 가드 (AC2·AC3) ----
@@ -382,7 +453,7 @@ export async function pullConfluencePages(
     if (isAuthLoss(e)) throw authError(e);
     throw e;
   }
-  if (space === null) throw new AtlassianError([`공간을 찾을 수 없다: ${spaceKey} — 닻을 다시 확인한다`]);
+  if (space === null) throw new AtlassianError([`공간을 찾을 수 없다: ${spaceKey} — 공간 키를 다시 확인한다`]);
   const signal = spaceSignal(space, me);
   const tail = known.resumeCursor !== null;
   const items: ConfluencePulledItem[] = [];

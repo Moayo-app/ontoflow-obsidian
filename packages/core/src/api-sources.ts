@@ -12,12 +12,18 @@
 // 산출은 사용자 PG 에 선다(허브 저장 자리 0 — 보관 0 무변). 워크스페이스 소스(관리자가 금고에 연결)는
 // 어느 동인이든 workspaceId 문맥으로 같은 길을 당긴다 — 산출이 멤버 그래프에 서고 공유 표시·
 // 투영이 합집합으로 나른다 (#53·#214).
+// ⚠️ 트래커 소스는 예외다 (ISSUE-1173): 워크스페이스 문맥에서도 관리자의 금고가 아니라 멤버 본인의
+// 금고로 당기고, 대상은 본인 금고의 닻과 워크스페이스 프리셋의 교집합이다 (workspace-sources.ts).
 import { confluenceKnownOf, confluencePulledReader, jiraKnownOf, jiraPulledReader } from "./atlassian.js";
 import { dropboxKnownOf, dropboxPulledReader } from "./dropbox.js";
 import { evernoteKnownOf, evernotePulledReader } from "./evernote.js";
-import { gdriveKnownOf, gdrivePulledReader } from "./gdrive.js";
+import { gcalKnownOf, gcalPulledReader } from "./gcal.js";
+import { gdriveKnownOf, gdrivePulledReader, type GDrivePulledTable } from "./gdrive.js";
+import { oneDriveKnownOf, oneDrivePulledReader } from "./onedrive.js";
 import { githubKnownOf, githubPulledReader } from "./github.js";
 import { gitlabKnownOf, gitlabPulledReader } from "./gitlab.js";
+import { linearKnownOf, linearPulledReader } from "./linear.js";
+import { asanaKnownOf, asanaPulledReader } from "./asana.js";
 import { notionKnownStatsOf, notionPulledReader } from "./notion-ingest.js";
 import { oneNotePulledReader } from "./onenote.js";
 import {
@@ -37,11 +43,15 @@ export const API_SOURCE_KINDS = [
   "notion",
   "evernote",
   "gdrive",
+  "onedrive",
   "dropbox",
   "gitlab",
   "github",
+  "linear",
+  "asana",
   "jira",
   "confluence",
+  "gcal",
 ] as const;
 export type ApiSourceKind = (typeof API_SOURCE_KINDS)[number];
 
@@ -58,8 +68,12 @@ export const INGEST_DESTINATION_KINDS: Readonly<Record<string, readonly ApiSourc
   "notion-ingest": ["notion"],
   evernote: ["evernote"],
   gdrive: ["gdrive"],
+  onedrive: ["onedrive"],
+  gcal: ["gcal"],
   dropbox: ["dropbox"],
   gitlab: ["gitlab"],
+  linear: ["linear"],
+  asana: ["asana"],
   github: ["github"],
   atlassian: ["jira", "confluence"],
 };
@@ -92,6 +106,14 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
     known: (state, id) => gdriveKnownOf(state, id),
     reader: (doc) => gdrivePulledReader(doc as Parameters<typeof gdrivePulledReader>[0]),
   },
+  gcal: {
+    known: (state, id) => gcalKnownOf(state, id),
+    reader: (doc) => gcalPulledReader(doc as Parameters<typeof gcalPulledReader>[0]),
+  },
+  onedrive: {
+    known: (state, id) => oneDriveKnownOf(state, id),
+    reader: (doc) => oneDrivePulledReader(doc as Parameters<typeof oneDrivePulledReader>[0]),
+  },
   dropbox: {
     known: (state, id) => dropboxKnownOf(state, id),
     reader: (doc) => dropboxPulledReader(doc as Parameters<typeof dropboxPulledReader>[0]),
@@ -99,6 +121,14 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
   gitlab: {
     known: (state, id) => gitlabKnownOf(state, id),
     reader: (doc) => gitlabPulledReader(doc as Parameters<typeof gitlabPulledReader>[0]),
+  },
+  linear: {
+    known: (state, id) => linearKnownOf(state, id),
+    reader: (doc) => linearPulledReader(doc as Parameters<typeof linearPulledReader>[0]),
+  },
+  asana: {
+    known: (state, id) => asanaKnownOf(state, id),
+    reader: (doc) => asanaPulledReader(doc as Parameters<typeof asanaPulledReader>[0]),
   },
   github: {
     known: (state, id) => githubKnownOf(state, id),
@@ -128,7 +158,58 @@ export interface ApiSourceCollected {
   changes: CollectedChange[];
   /** 들이지 못한 파일 수 — 이미지·표(#679)·상한 초과·글자 0. 이름도 이유도 나르지 않는다. */
   skipped: number;
+  /**
+   * 접근권을 잃었다 (ISSUE-1228) — 원본이 「토큰은 살아 있는데 가져올 대상이 안 보인다」로 답해 당김이 빈
+   * 전량으로 접은 묶음이다(GitLab 404 · Asana 403 · Dropbox 409 path/not_found). `changes` 의 삭제가 그
+   * 결과다. 부르는 쪽이 「왜 지워졌는지」를 말할 재료이고, 표지뿐이다(대상 이름은 나르지 않는다).
+   */
+  accessLost?: true;
+  /**
+   * 바뀐 표 (ISSUE-1272) — `{ tables: true }` 로 부른 호출자에게만 실린다(지금은 Drive). 노트가 아니라 노드 +
+   * 속성의 재료라 `changes` 에 들지 않는다(#679 경계) — 그래프에 앉히는 것은 호출자 몫이다.
+   */
+  tables?: GDrivePulledTable[];
+  /**
+   * 이번 목록에 있는 표 전부의 파일 id (ISSUE-1272 AC3) — 전체 목록을 걸은 주행에만 실린다(커서 지름길에는 없다).
+   * 호출자가 사라진 파일의 기록(선택 · 미리보기)을 치우는 재료다.
+   */
+  tableIds?: string[];
+  /**
+   * 사람에게 한 줄씩 말할 것 (ISSUE-1270) — 어댑터가 싣는 것만(지금은 OneDrive 의 상한 넘은 Loop 파일).
+   * 실패가 아니라 안내다: 주행은 끝까지 가고 부르는 쪽이 문제 줄에 덧붙인다.
+   */
+  notices?: string[];
 }
+
+/** 표를 받는 소스 (ISSUE-1272) — 표를 노드 + 속성으로 앉힐 수 있는 호출자(허브 가져오기)만 옵트인한다. */
+const TABLE_KINDS: ReadonlySet<ApiSourceKind> = new Set(["gdrive"]);
+
+/** 수집 선택 — 표를 받는 호출자만 쓴다 (ISSUE-1272). */
+export interface ApiSourceCollectOptions {
+  /** 표를 노드 재료로 받는다 — `TABLE_KINDS` 의 소스에만 걸린다. */
+  tables?: boolean;
+  /** 사람이 고른 표 선택 (AC3) — 파일 id → 시트 이름 → 선택. 꼴 검사는 어댑터가 한다(맞지 않으면 기본값). */
+  tableChoices?: Record<string, Record<string, unknown>>;
+  /** 선택이 바뀌어 이번에 다시 읽을 표의 파일 id (AC3) — 스탯이 같아도 읽는다. */
+  tableRefresh?: string[];
+}
+
+/**
+ * 증분 커서를 수집 상태에 남기는 소스 (ISSUE-1142). 어댑터의 pull 은 처음부터 다음 커서를 돌려줬지만
+ * 저장하는 곳이 없어 `known.cursor` 가 늘 null 이었고, 「바뀐 것 없음」 지름길이 한 번도 서지 않았다.
+ * Evernote(`syncState` 는 참고값 — 목록 1호출이 바닥)와 Confluence(`resumeCursor` 는 429 중단 뒤의
+ * 이어받기 자리)는 커서 지름길이 없어 여기 없다. OneNote·Notion·OneDrive 는 커서 꼴이 없다.
+ */
+const CURSOR_KINDS: ReadonlySet<ApiSourceKind> = new Set(["github", "gitlab", "jira", "linear", "asana", "gdrive", "dropbox", "gcal"]);
+/**
+ * 그중 커서가 **수정 시각**인 소스 — 원본에서 지워진 항목은 「이 시각 뒤에 바뀐 것」 질의에 잡히지 않는다.
+ * 그래서 지름길이 연속으로 이만큼 서면 한 번은 커서 없이 전체 목록을 대조한다(목록 부재 = 삭제 · 같은 시각
+ * 경계에서 놓친 수정도 이때 주워진다). Drive(changes)·Dropbox(continue)는 공급자 커서가 삭제도 세어 바닥이 없다.
+ * Google Calendar(ISSUE-1281)는 공급자 커서(syncToken)지만 **창이 시간에 따라 움직인다** — 아무것도 안 바뀌어도
+ * 창 밖으로 나간 일정 · 창 안으로 들어온 일정이 생긴다. 그래서 같은 바닥을 탄다.
+ */
+const TIMESTAMP_CURSOR_KINDS: ReadonlySet<ApiSourceKind> = new Set(["github", "gitlab", "jira", "linear", "asana", "gcal"]);
+export const CURSOR_FULL_RECONCILE_EVERY = 8;
 
 export async function collectApiSource(
   io: FileIo,
@@ -136,21 +217,61 @@ export async function collectApiSource(
   kind: ApiSourceKind,
   pull: IngestPull,
   instance?: ApiSourceInstance,
+  options: ApiSourceCollectOptions = {},
 ): Promise<ApiSourceCollected> {
   const adapter = ADAPTERS[kind];
   const sourceId = instance?.sourceId ?? kind;
   const states = await loadSourceStates(io, vaultDir);
   const state = states.sources[sourceId] ?? emptyCollectState();
   states.sources[sourceId] = state;
-  const doc = await pull(kind, adapter.known(state, sourceId), instance?.anchor);
+  // 전체 대조 바닥 (ISSUE-1142) — 수정 시각 커서 소스가 지름길로만 연속 N회 닫혔으면 이번은 커서 없이 묻는다.
+  if (TIMESTAMP_CURSOR_KINDS.has(kind) && (state.cursorSkips ?? 0) >= CURSOR_FULL_RECONCILE_EVERY) delete state.cursor;
+  // 어느 대상의 것인지 모르는 커서는 보내지 않는다 (ISSUE-1372) — 전체 목록을 한 번 걷는다.
+  if (CURSOR_KINDS.has(kind) && state.cursorTarget === undefined) delete state.cursor;
+  // 걷힌 적이 있는 연결 (ISSUE-1228) — known 에 표지를 얹는다: 당김이 같은 답을 오류가 아니라 빈 전량으로 접는다.
+  // 표를 받는 호출자 (ISSUE-1272) — 표 스탯이 아직 없는 장부(이 기능 전의 상태)는 커서를 버리고 한 번 전체를
+  // 걷는다: 커서 지름길이 「바뀐 것 없음」으로 닫으면 폴더에 이미 있던 표가 영영 들어오지 않는다.
+  const takesTables = options.tables === true && TABLE_KINDS.has(kind);
+  if (takesTables && state.tables === undefined) delete state.cursor;
+  // 선택이 바뀐 표 (ISSUE-1272 AC3) — 그 파일의 스탯을 빼고 커서를 버린다: 파일이 그대로여도 이번 가져오기가 새 선택으로
+  // 다시 읽는다(커서 지름길이 「바뀐 것 없음」으로 닫으면 사람이 고른 것이 다음 파일 수정까지 미뤄진다).
+  const refresh = takesTables ? (options.tableRefresh ?? []) : [];
+  const tableStatsKnown = { ...(state.tables ?? {}) };
+  for (const id of refresh) delete tableStatsKnown[id];
+  if (refresh.length > 0) delete state.cursor;
+  const baseStats = adapter.known(state, sourceId);
+  const knownStats =
+    takesTables && typeof baseStats === "object" && baseStats !== null
+      ? { ...baseStats, tables: tableStatsKnown, ...(options.tableChoices === undefined ? {} : { tableChoices: options.tableChoices }) }
+      : baseStats;
+  const marks = {
+    ...(state.accessLost === true ? { accessLost: true } : {}),
+    ...(CURSOR_KINDS.has(kind) && state.cursor !== undefined ? { cursorTarget: state.cursorTarget } : {}),
+  };
+  const known = Object.keys(marks).length > 0 && typeof knownStats === "object" && knownStats !== null ? { ...knownStats, ...marks } : knownStats;
+  const doc = await pull(kind, known, instance?.anchor);
+  // 커서는 대상의 표지와 함께 온 것만 남긴다 (ISSUE-1372) — 표지를 싣지 않는 옛 허브에서는 커서 없이 매번 전체를 걷는다.
+  const target = (doc as { cursorTarget?: unknown }).cursorTarget;
+  const nextCursor = CURSOR_KINDS.has(kind) && typeof target === "string" ? (doc as { cursor?: unknown }).cursor : undefined;
+  if (typeof target === "string") state.cursorTarget = target;
+  else delete state.cursorTarget;
   // 무변 묶음 (증분의 싼 문 — ISSUE-482 에서 공통화): reader 는 무변을 명시 거부하므로(빈 목록
-  // = 전체 삭제 오판 방지) 여기서 변경 0 으로 닫는다 — 상태·커서 무변, reconcile 비진입.
+  // = 전체 삭제 오판 방지) 여기서 변경 0 으로 닫는다 — 파일 상태 무변, reconcile 비진입.
+  // 커서는 여기서도 쓴다 (ISSUE-1142): Drive·Dropbox 는 무변 응답이 **새** 커서를 싣고 온다.
   // 전에는 이 throw 가 「수집 실패」 Notice 로 새던 잠복 소음이기도 했다.
   if (typeof doc === "object" && doc !== null && (doc as { unchanged?: unknown }).unchanged === true) {
+    if (CURSOR_KINDS.has(kind)) {
+      if (typeof nextCursor === "string") state.cursor = nextCursor;
+      state.cursorSkips = (state.cursorSkips ?? 0) + 1;
+      await saveSourceStates(io, vaultDir, states);
+    }
     return { changes: [], skipped: 0 };
   }
   // 건너뛴 수는 어댑터가 센 값이다 — 가진 어댑터만(Drive·Dropbox) 싣는다.
   const counted = (doc as { skippedBinaries?: unknown }).skippedBinaries;
+  // 안내 줄 (ISSUE-1270) — 문자열 배열일 때만 나른다(허브 응답이 어긋나도 화면에 이상한 것을 싣지 않는다).
+  const said = (doc as { notices?: unknown }).notices;
+  const notices = Array.isArray(said) ? said.filter((n): n is string => typeof n === "string") : [];
   // 메타 줄 합성 소스 (ISSUE-856) — 대조 전 본문을 떠 둔다: 사라진 메타 링크의 원문은 옛 본문에만 있다.
   const metaSource = isSourceMetaSource(sourceId);
   const before = metaSource ? new Map(Object.entries(state.files).map(([p, f]) => [p, f.body])) : null;
@@ -160,11 +281,70 @@ export async function collectApiSource(
     state,
   );
   const changes = before === null ? collected : attachSourceMeta(collected, before, state);
+  // 전체 대조가 끝났다 — 다음 커서를 남기고 바닥 셈을 비운다 (ISSUE-1142 · Asana 는 #1128 부터 이 길이었다).
+  // 커서가 오지 않았으면(항목 0 · 커서 꼴이 없는 소스) 옛 커서를 지운다: 낡은 커서로 지름길을 타지 않는다.
+  if (typeof nextCursor === "string") state.cursor = nextCursor;
+  else if (CURSOR_KINDS.has(kind)) delete state.cursor;
+  delete state.cursorSkips;
+  // 접근권 상실의 기억 (ISSUE-1228) — 잃은 묶음이면 적고, 전체 대조가 평소대로 끝났으면(다시 보인다) 지운다.
+  const lost = (doc as { accessLost?: unknown }).accessLost === true;
+  if (lost) state.accessLost = true;
+  else delete state.accessLost;
+  // 표 스탯 (ISSUE-1272) — 이번 목록에 있는 표 전부. 다음 당김은 스탯이 같은 표를 받지도 읽지도 않는다.
+  const tableStats = (doc as { tableStats?: unknown }).tableStats;
+  const tables = (doc as { tables?: unknown }).tables;
+  if (takesTables && typeof tableStats === "object" && tableStats !== null) state.tables = tableStats as Record<string, number>;
   await saveSourceStates(io, vaultDir, states);
-  return { changes, skipped: typeof counted === "number" ? counted : 0 };
+  return {
+    changes,
+    skipped: typeof counted === "number" ? counted : 0,
+    ...(lost ? { accessLost: true as const } : {}),
+    ...(notices.length === 0 ? {} : { notices }),
+    ...(takesTables && Array.isArray(tables) ? { tables: tables as GDrivePulledTable[] } : {}),
+    ...(takesTables && typeof tableStats === "object" && tableStats !== null ? { tableIds: Object.keys(tableStats) } : {}),
+  };
+}
+
+/**
+ * 이번 주행이 접근권 상실로 지웠다 (ISSUE-1228) — 「왜 지워졌는지」 안내를 세울 때다. 표지만으로는 아니다:
+ * 걷힌 뒤의 주행도 표지를 싣지만 지울 것이 없어 조용해야 한다(대상을 못 바꾸는 멤버에게 매번 뜨지 않는다).
+ * 허브 당김과 플러그인이 같은 판정을 쓴다.
+ */
+export function removedByAccessLoss(r: Pick<ApiSourceCollected, "changes" | "accessLost">): boolean {
+  return r.accessLost === true && r.changes.some((c) => c.kind === "deleted");
 }
 
 // ---- 복수 닻 (ISSUE-482) — 저장소 = 소스: known·커서·경로가 소스 id 층에서 공짜로 갈린다 ----
+
+/**
+ * 소스 걷어 내기 (ISSUE-1174) — 더는 당길 수 없게 된 소스의 수집 상태를 지우고, 그 소스가 남긴
+ * 노트 전부를 삭제 변경으로 돌려준다(빈 목록과의 대조 = 전량 부재). 반영은 평소의 삭제와 같은
+ * 길을 탄다 — 노트 철회가 그 노트 유래 엣지를 걷는다. 상태가 없는 id 는 무연산이다.
+ */
+export async function retireApiSources(
+  io: FileIo,
+  vaultDir: string,
+  retired: (sourceId: string) => boolean,
+): Promise<CollectedChange[]> {
+  const states = await loadSourceStates(io, vaultDir);
+  const ids = Object.keys(states.sources).filter(retired);
+  if (ids.length === 0) return [];
+  const changes: CollectedChange[] = [];
+  for (const id of ids) {
+    const state = states.sources[id] ?? emptyCollectState();
+    const metaSource = isSourceMetaSource(id);
+    const before = metaSource ? new Map(Object.entries(state.files).map(([p, f]) => [p, f.body])) : null;
+    const gone = await collectSource(
+      { list: async () => [], read: async () => null } as unknown as SourceReader,
+      { id, kind: "md", root: `api:${id}` },
+      state,
+    );
+    changes.push(...(before === null ? gone : attachSourceMeta(gone, before, state)));
+    delete states.sources[id];
+  }
+  await saveSourceStates(io, vaultDir, states);
+  return changes;
+}
 
 /** 복수 닻 kind 의 소스 한 벌 — sourceId 가 수집 상태의 키이자 vault 경로 접두의 뿌리다. */
 export interface ApiSourceInstance {
@@ -203,15 +383,20 @@ export async function collectGitHubSources(
   anchors: readonly string[],
   primary: string,
   pull: IngestPull,
-): Promise<{ changes: CollectedChange[]; problems: string[] }> {
+): Promise<{ changes: CollectedChange[]; problems: string[]; accessLost: string[] }> {
   const changes: CollectedChange[] = [];
   const problems: string[] = [];
+  // 접근권을 잃어 이번에 지운 저장소 (ISSUE-1175) — 안내는 부르는 쪽 몫이다. 지운 것이 있을 때만 싣는다:
+  // 그 뒤의 주행은 지울 것이 없어 조용하다(#1228).
+  const accessLost: string[] = [];
   for (const instance of githubSourceInstances(anchors, primary)) {
     try {
-      changes.push(...(await collectApiSource(io, vaultDir, "github", pull, instance)).changes);
+      const r = await collectApiSource(io, vaultDir, "github", pull, instance);
+      changes.push(...r.changes);
+      if (removedByAccessLoss(r)) accessLost.push(instance.anchor);
     } catch (e) {
       problems.push(`${instance.anchor}: ${(e as Error).message}`);
     }
   }
-  return { changes, problems };
+  return { changes, problems, accessLost };
 }

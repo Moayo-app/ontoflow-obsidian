@@ -154,7 +154,15 @@ export const GAP_HUB_DEGREE = 5;
  * (fixtures/resurface-gate/README 「문턱」 표가 재론 자리다).
  */
 export const REPO_SOURCE_KINDS: readonly string[] = ["github", "gitlab"];
-/** 저장소류 출처뿐인 노드의 얇은출처 문턱 — 항목 하나가 관계 여럿을 싣는 꼴이 정상이라 노트류(5)보다 높다. */
+/**
+ * 높은 얇은출처 문턱을 받는 소스 kind — 저장소류 + Google Calendar (#1281). 캘린더도 「일정 1건 = 출처
+ * 노트 1장」이 구조이고, 일정 제목 노드의 차수는 참석자 수다: 노트류 문턱(5)이면 다섯 명 이상 미팅마다
+ * 얇은출처로 선다(15개월 창 · 주간 회의 하나만으로 60장 남짓). 같은 미팅의 회의록과 이어 줄 노트 간
+ * 연결 제안은 보류라(#849) 받침이 생길 길도 없다 — 공백이 묻는 것은 사람이 답할 수 없는 질문이다.
+ * 분해 진단(insight-breakdown)의 「저장소」 갈래는 REPO_SOURCE_KINDS 그대로다(캘린더는 메타 합성 소스 갈래).
+ */
+export const HIGH_GAP_FLOOR_SOURCE_KINDS: readonly string[] = [...REPO_SOURCE_KINDS, "gcal"];
+/** 높은 문턱 소스 출처뿐인 노드의 얇은출처 문턱 — 항목 하나가 관계 여럿을 싣는 꼴이 정상이라 노트류(5)보다 높다. */
 export const GAP_HUB_DEGREE_REPO = 20;
 /** 섬 판정 — 본 그래프가 이만큼 자랐을 때, 이 이하 크기의 성분은 섬이다. */
 export const GAP_MAIN_SIZE = 5;
@@ -182,7 +190,7 @@ function repoShapedOnly(srcNotes: Set<string> | undefined): boolean {
   if (srcNotes === undefined || srcNotes.size === 0) return false;
   for (const n of srcNotes) {
     const kind = sourceKindOfNote(n);
-    if (kind === null || !REPO_SOURCE_KINDS.includes(kind)) return false;
+    if (kind === null || !HIGH_GAP_FLOOR_SOURCE_KINDS.includes(kind)) return false;
   }
   return true;
 }

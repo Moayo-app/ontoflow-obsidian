@@ -5,12 +5,19 @@ import { ENGINE_MODEL, HubError, assertEngineContract, type Engine, type EngineC
 import type { NormalizationDictionary } from "./store.js";
 
 // 자동 병합 임계 — 보수 기본: 오병합보다 미병합이 싸다 (스펙 AC16). 정책 설정값으로 덮어쓴다.
-export const AUTO_MERGE_THRESHOLD = 0.8;
+// 0.8 → 0.95 (ISSUE-1266 · 2026-12-07 실측): 기대 쌍 다섯은 전부 0.95 이상이고, 0.8 · 0.9 는 다른 사건을 합쳐 맞던
+// 관계를 깨뜨렸다. 그 구간은 정리 제안으로 간다. 수치는 품질 픽스처 README 「쌍 둘 추가」.
+export const AUTO_MERGE_THRESHOLD = 0.95;
 
 export interface NormalizationRequest {
   names: string[]; // 추출 산출의 표면명들 (s·o)
   dictionary: NormalizationDictionary;
   threshold?: number;
+  /**
+   * 추출이 관계로 이은 이름 쌍 (ISSUE-1266) — 노트가 「Logseq 는 PKM 도구의 하나다」라고 이은 둘은 서로 다른
+   * 것이다. 합치면 자기 자신을 가리키는 관계가 된다. 동사를 가리지 않는다(보수 기본 — AC16).
+   */
+  linked?: readonly { s: string; o: string }[];
 }
 
 export interface NameResolution {
@@ -21,6 +28,7 @@ export interface NameResolution {
 }
 
 // 임계 미만 판정은 병합하지 않고 검토 큐(S2) 제안으로만 올라간다 — 수동 병합은 사람 몫.
+// 포함 변형 쌍은 확신도와 상관없이 제안도 서지 않는다 (ISSUE-1313 — 아래 isRootVariant).
 export interface MergeProposal {
   kind: "merge";
   name: string;
@@ -104,7 +112,7 @@ const shapeOf = (s: string): "code" | "title" | "plain" =>
   CODE_SHAPE_RE.test(s) ? "code" : TITLE_SHAPE_RE.test(s) ? "title" : "plain";
 
 const strippedOf = (s: string): string => s.toLowerCase().replace(/\s+/g, "");
-const titleStrippedOf = (s: string): string => strippedOf(s.replace(/^[『「《〈]|[』」》〉]$/g, ""));
+export const titleStrippedOf = (s: string): string => strippedOf(s.replace(/^[『「《〈]|[』」》〉]$/g, ""));
 
 // 교차 스크립트 다리 (ISSUE-606) — #604 첫 재현율 실측에서 「Obsidian↔옵시디언」만 빗나갔다:
 // 어휘 유사(바이그램)가 교차 스크립트에서 정확히 0 이라, 후보 상한 컷(#512)의 유사 0 동률에서
@@ -146,9 +154,12 @@ function shapesCompatible(a: string, b: string): boolean {
 
 // 어근 포함 변형 (ISSUE-597 후보 2 — 실측 재설계) — 「제텔카스텐」⊂「제텔카스텐 방식」꼴은
 // 어느 방향으로 병합해도 본문 어휘와 어긋나는 쪽이 생긴다: 축 실측(#602)에서 방향 규칙은
-// 깨짐을 옮길 뿐이었다(골드가 두 표면을 다 쓴다). 보수 기본(AC16)의 연장 — 자동 병합 0,
-// 판정이 임계를 넘어도 S2 제안으로만: 확정은 사람 몫이다. 괄호 벗긴 꼴이 같은 표기 변형
-// (『딥 워크』↔딥 워크)은 포함이 아니라 동일이라 이 강등을 지나지 않는다.
+// 깨짐을 옮길 뿐이었다(골드가 두 표면을 다 쓴다). 보수 기본(AC16)의 연장 — 자동 병합 0.
+// ⭐ **묻지도 않는다** (ISSUE-1313 · #1312 판정 1 — 옛 「S2 제안으로만, 확정은 사람 몫」 개정): 쌍은 이미
+// 따로 서 있어 카드는 그래프에 하는 일이 0 인 질문이고, 그래프 크기에 비례해 자랐다(Henry 계정 1,114 →
+// 2,383 · 처리 0). 확정은 사용하는 자리에서 한다(대화 병합 #1316 · 콘솔 「비슷한 이름」 #1317). 기계는
+// 묻지 않을 뿐 기록하지 않는다 — 분리 박제 0. 괄호 벗긴 꼴이 같은 표기 변형(『딥 워크』↔딥 워크)은
+// 포함이 아니라 동일이라 이 갈래를 지나지 않는다.
 export function isRootVariant(a: string, b: string): boolean {
   const x = titleStrippedOf(a);
   const y = titleStrippedOf(b);
@@ -318,6 +329,16 @@ export async function normalizeEntities(
     for (const a of node.aliases) aliasOf.set(a, node.name);
   }
   const distinct = new Set(request.dictionary.distinctions.map(([a, b]) => pairKey(a, b)));
+  const partners = new Map<string, Set<string>>(); // 표기 → 관계로 이어진 표기들
+  for (const { s, o } of request.linked ?? []) {
+    const [a, b] = [s.trim(), o.trim()];
+    if (a === b) continue;
+    partners.set(a, (partners.get(a) ?? new Set()).add(b));
+    partners.set(b, (partners.get(b) ?? new Set()).add(a));
+  }
+  // 상대가 이미 그 노드에 귀속됐는가. 아직 판정 전인 상대는 자기 차례에 같은 물음을 받는다 — 순서와 무관하다.
+  const linkedTo = (name: string, node: string): boolean =>
+    [...(partners.get(name) ?? [])].some((p) => (working.has(p) ? p : aliasOf.get(p)) === node);
   const seen = new Set<string>();
   let consecutiveFailures = 0;
 
@@ -409,11 +430,20 @@ export async function normalizeEntities(
     }
 
     // 4) 보수 기본 — null 이거나 박제 쌍이면 별도 노드, 임계 미만이면 제안만 (AC2).
-    if (judgment.match === null || distinct.has(pairKey(name, judgment.match))) {
+    //    포함 변형이면 제안 없이 별도 노드다 (ISSUE-1313). 후보 단계에서 미리 빼지 않는 이유: 엔진이 고를
+    //    것이 사라지면 남은 형제(「제텔카스텐 방식」→「제텔카스텐 기법」)에 높은 확신으로 흡수시킬 수 있다.
+    //    관계로 이어진 상대(ISSUE-1266)도 같은 이유로 여기서 본다 — 후보에서 빼면 「Logseq」가 형제
+    //    「Obsidian」에 붙을 수 있다. 제안도 서지 않는다: 둘이 다르다는 답이 노트에 이미 있다.
+    if (
+      judgment.match === null ||
+      distinct.has(pairKey(name, judgment.match)) ||
+      isRootVariant(name, judgment.match) ||
+      linkedTo(name, judgment.match)
+    ) {
       asNew();
       continue;
     }
-    if (judgment.confidence < threshold || isRootVariant(name, judgment.match)) {
+    if (judgment.confidence < threshold) {
       result.proposals.push({
         kind: "merge",
         name,
@@ -493,4 +523,18 @@ export function applyResolutions<T extends { s: string; o: string }>(
     s: nodeOf.get(item.s.trim()) ?? item.s,
     o: nodeOf.get(item.o.trim()) ?? item.o,
   }));
+}
+
+/**
+ * 새로 쓸 엣지의 귀속 (ISSUE-1266) — 귀속이 s = o 로 만든 엣지는 정보가 0 이라 버린다(`resolveDeixis` 와 같은
+ * 결). 새 병합은 `linked` 가 막으므로, 여기 닿는 것은 사전에 이미 있던 별칭이 만든 고리다. 본래 s = o 이던
+ * 엣지는 그대로다. ⚠️ 철회에는 쓰지 않는다 — 정본에 이미 선 고리를 지우는 길이 막힌다.
+ */
+export function applyResolutionsToWrites<T extends { s: string; o: string }>(
+  items: readonly T[],
+  resolutions: readonly NameResolution[],
+): T[] {
+  return applyResolutions(items, resolutions).filter(
+    (after, i) => after.s.trim() !== after.o.trim() || items[i]!.s.trim() === items[i]!.o.trim(),
+  );
 }

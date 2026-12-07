@@ -15,6 +15,7 @@ import {
 } from "./hub.js";
 import {
   applyResolutions,
+  applyResolutionsToWrites,
   normalizeEntities,
   resolveDeixis,
   type MergeProposal,
@@ -93,16 +94,17 @@ async function normalizeOutputs(
   // 풀린다. 결정 연산(엔진 0)이라 이 단의 비용은 0 이고, 지시어 없는 입력은 그대로 지난다.
   const addResolved = resolveDeixis(add, (e) => e.src.note ?? "");
   const retractResolved = resolveDeixis(retract, (e) => e.note ?? "");
-  const names = [...addResolved, ...retractResolved].flatMap((e) => [e.s, e.o]);
+  const linked = [...addResolved, ...retractResolved];
+  const names = linked.flatMap((e) => [e.s, e.o]);
   if (names.length === 0) {
     return { add: addResolved, retract: retractResolved, aliases: [], merges: [], resolutions: [] };
   }
   // 판정 실패는 normalize.ts 의 보수 기본(미병합 통과·기록)이 삼킨다 (#9 AC4) — 여기서
   // 추출 산출이 유실되는 경로는 없다.
-  const result = await normalizeEntities(engine, { names, dictionary }, onName);
+  const result = await normalizeEntities(engine, { names, dictionary, linked }, onName);
   return {
     add: dedupeBy(
-      applyResolutions(addResolved, result.resolutions),
+      applyResolutionsToWrites(addResolved, result.resolutions),
       (e) => `${e.s}\u0000${e.v}\u0000${e.o}\u0000${e.src.note}`,
     ),
     retract: dedupeBy(

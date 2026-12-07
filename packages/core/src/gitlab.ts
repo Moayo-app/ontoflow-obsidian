@@ -12,6 +12,7 @@
 // ACL 유도 자동 공유가 애초에 없다. `confidential` 은 **메타데이터로 보존**만 한다 — 이
 // 모듈 산출 어디에도 공유 기록 꼴이 없는 것이 구조 증명이다.
 import type { CollectState, VaultFileStat } from "./collect.js";
+import { participationOf, viewerIdOf, type Participation } from "./tracker-participation.js";
 import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
 import { GITLAB_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 
@@ -60,11 +61,15 @@ export interface GitLabIssueEntry {
   /** 작성자·담당자 username (ISSUE-529) — 목록 응답 동승분: 추가 호출 0. 구 클라이언트는 부재. */
   author?: string | null;
   assignees?: string[];
+  /** 작성자·담당자의 사용자 id (ISSUE-1177) — 참여 대조의 재료다. 표시 이름으로 대조하지 않는다. */
+  authorId?: string | null;
+  assigneeIds?: string[];
 }
 
 /** 이슈 노트(코멘트) 한 건 (ISSUE-529) — 시스템 노트(라벨 변경 류) 제외는 클라이언트 몫이다. */
 export interface GitLabIssueNote {
   author: string | null;
+  authorId?: string | null;
   createdAt: string;
   bodyMd: string;
 }
@@ -85,6 +90,8 @@ export interface GitLabIngestClient {
   /** 이슈 노트 (ISSUE-529) — **변경 이슈에만** 불린다(노트 활동도 updated_at 을 올리므로 기존
    * 커서가 변경을 공짜로 잡는다). 선택 구현 — 없으면 코멘트 절 없이 간다(구 가짜·구 조립). */
   listIssueNotes?(projectPath: string, iid: number): Promise<GitLabIssueNote[]>;
+  /** 이 연결의 나 (ISSUE-1177) — 사용자 id. 선택 구현: 없으면 참여 꼴을 싣지 않는다. */
+  viewerId?(): Promise<string | null>;
 }
 
 // ---- 위키 스탬프 — 내용 해시(FNV-1a 32bit)를 mtime 자리에 쓴다: 결정적·무변 재수집 0 ----
@@ -111,6 +118,8 @@ export interface GitLabPulledItem {
   md: string | null;
   /** 메타데이터 보존 (AC2) — 공유 비트가 아니다: 공유는 구성원 직접 표시만이 만든다. */
   confidential: boolean;
+  /** 호출자의 참여 꼴 (ISSUE-1177) — 이슈에만 선다(위키는 문서다). 부재 = 적어 둔 값을 그대로 둔다. */
+  participation?: Participation;
 }
 
 export interface GitLabPull {
@@ -121,11 +130,17 @@ export interface GitLabPull {
   items: GitLabPulledItem[];
   /** markdown 외 위키 건수 — 이름·내용은 나르지 않는다 (zero-retention 지표 규율). */
   skippedNonMarkdown: number;
+  /** 이 연결의 나를 알았는가 (ISSUE-1177) — 무변 묶음에는 없다. */
+  viewerKnown?: boolean;
+  /** 접근권 상실 (ISSUE-1175 AC1) — 항목 0 · 커서 없음과 함께 선다: 대조가 그 프로젝트 유래를 전부 걷는다. */
+  accessLost?: true;
 }
 
 export interface GitLabKnown {
   cursor: string | null;
   files: Record<string, number>;
+  /** 접근권을 잃어 걷힌 적이 있는 연결 (ISSUE-1228) — 가져온 것이 없어도 같은 답을 「여전히 못 들어간다」로 읽는다. */
+  accessLost?: boolean;
 }
 
 function wikiItems(
@@ -164,6 +179,59 @@ export async function pullGitLabChanges(
   projectPath: string,
   known: GitLabKnown,
 ): Promise<GitLabPull> {
+  try {
+    return await pullGitLabChangesOrThrow(client, projectPath, known);
+  } catch (e) {
+    if (await gitlabAccessLost(client, projectPath, known, e)) {
+      return { cursor: null, unchanged: false, items: [], skippedNonMarkdown: 0, viewerKnown: true, accessLost: true };
+    }
+    throw e;
+  }
+}
+
+/** 확인 호출의 커서 — 어떤 이슈도 걸리지 않는 먼 시각: 본문을 나르지 않고 「프로젝트가 보이는가」만 묻는다. */
+const GITLAB_ACCESS_PROBE_CURSOR = "9999-01-01T00:00:00Z";
+
+const isGitLab404 = (e: unknown): boolean => e instanceof GitLabApiError && e.status === 404;
+
+/**
+ * 접근권 상실 판정 (ISSUE-1175 AC1 · 실호출 #1180) — GitLab 은 비공개 프로젝트의 비멤버에게 404 를,
+ * 죽은 토큰에 401 을 준다(실측 2026-12-05). 404 하나로 지우지 않는다 — 셋이 다 서야 한다:
+ *   ① 지울 것이 있다(known 에 항목) — 처음부터 못 읽은 프로젝트는 실패로 드러나야 한다(#1173 AC4)
+ *   ② 토큰이 살아 있다 — 「나」가 읽힌다. 죽었으면 여기서 401 이 나가 재연결 안내로 간다(AC2)
+ *   ③ 위키와 이슈 **둘 다** 404 다 — 위키만 꺼진 프로젝트 · 한 이슈의 노트만 사라진 경합을 가른다
+ * 확인 호출은 404 를 만난 뒤에만 돈다 — 평소의 지름길 비용은 그대로다(AC4).
+ * ⚠️ 프로젝트 삭제 · 경로 변경도 같은 꼴이다. 원본에 없으면 지우는 것이 「부재 = 삭제」(#55)다.
+ */
+async function gitlabAccessLost(
+  client: GitLabIngestClient,
+  projectPath: string,
+  known: GitLabKnown,
+  e: unknown,
+): Promise<boolean> {
+  if (!isGitLab404(e)) return false;
+  if (Object.keys(known.files ?? {}).length === 0 && known.accessLost !== true) return false;
+  if (client.viewerId === undefined) return false;
+  if ((await client.viewerId()) === null) return false;
+  for (const probe of [
+    () => client.listWikiPages(projectPath),
+    () => client.listIssues(projectPath, GITLAB_ACCESS_PROBE_CURSOR),
+  ]) {
+    try {
+      await probe();
+      return false;
+    } catch (again) {
+      if (!isGitLab404(again)) throw again;
+    }
+  }
+  return true;
+}
+
+async function pullGitLabChangesOrThrow(
+  client: GitLabIngestClient,
+  projectPath: string,
+  known: GitLabKnown,
+): Promise<GitLabPull> {
   const wikis = wikiItems(await client.listWikiPages(projectPath), known);
   if (known.cursor !== null) {
     const delta = await client.listIssues(projectPath, known.cursor);
@@ -172,6 +240,7 @@ export async function pullGitLabChanges(
     }
   }
   const issues = await client.listIssues(projectPath, null);
+  const me = await viewerIdOf(client);
   const items: GitLabPulledItem[] = [...wikis.items];
   let cursor = known.cursor;
   for (const issue of issues) {
@@ -181,19 +250,23 @@ export async function pullGitLabChanges(
     // 노트는 변경 이슈에만 (ISSUE-529) — 무변 항목은 본문도 코멘트도 다시 나르지 않는다.
     const changed = known.files[issueId(issue.iid)] !== mtime;
     let md: string | null = null;
+    let commenters: (string | null | undefined)[] | null = null;
     if (changed) {
       const notes = client.listIssueNotes === undefined ? [] : await client.listIssueNotes(projectPath, issue.iid);
       md = sourceIssueMd({ author: issue.author, assignees: issue.assignees, body: issue.descriptionMd }, notes);
+      commenters = notes.map((n) => n.authorId);
     }
+    const participation = participationOf(me, [issue.authorId, ...(issue.assigneeIds ?? [])], commenters);
     items.push({
       id: issueId(issue.iid),
       title: issue.title,
       mtime,
       md,
       confidential: issue.confidential,
+      ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { cursor, unchanged: false, items, skippedNonMarkdown: wikis.skipped };
+  return { cursor, unchanged: false, items, skippedNonMarkdown: wikis.skipped, viewerKnown: me !== null };
 }
 
 /** 플러그인 면 — #55 수집 상태에서 known 을 만든다 (커서는 CollectState.cursor 자리). */

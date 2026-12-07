@@ -71,6 +71,8 @@ export interface PluginStrings {
   sourceIdCollision: string;
   apiSourceCollected: string;
   apiSourceFailed: string;
+  /** 접근권을 잃어 지웠다 (ISSUE-1228) — 허브 당김 화면의 `ACCESS_LOST_NOTICE` 와 같은 말. {source} = 「gitlab」·「github — 저장소」. */
+  apiSourceAccessLost: string;
   // 합성 (#59)
   nothingToSynthesize: string;
   synthesized: string;
@@ -180,6 +182,15 @@ export interface PluginStrings {
   byoModelDesc: string;
   byoKeyName: string;
   byoKeyDesc: string;
+  // AI 연결 — 로컬 MCP 설정 조각 (ISSUE-879)
+  mcpName: string;
+  mcpDesc: string;
+  mcpPgDesc: string;
+  mcpCopyBtn: string;
+  mcpCopied: string;
+  mcpCopyFailed: string;
+  mcpGuideBtn: string;
+  mcpGuideUrl: string;
   externalSourcesName: string;
   externalSourcesDesc: string;
   openConsoleBtn: string;
@@ -261,6 +272,8 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     sourceIdCollision: "소스 id 충돌 — 로컬 소스 \"{id}\" 와 이름이 같아 API 가져오기를 건너뜁니다",
     apiSourceCollected: "{kind} — 변경 {n}건을 가져왔습니다",
     apiSourceFailed: "{kind} 가져오기에 실패했습니다: {msg}",
+    apiSourceAccessLost:
+      "{source} — 가져올 대상에 더는 접근할 수 없어 거기서 가져온 내용을 지웠습니다. 접근 권한을 다시 받으면 다음 가져오기에서 돌아옵니다.",
     nothingToSynthesize: "합성할 소스가 없습니다",
     synthesized: "합성했습니다: {path}",
     synthesizeFailed: "합성에 실패했습니다({id}): {msg}",
@@ -335,7 +348,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     hubKeyDesc:
       "OntoFlow 콘솔 「계정」에서 발급한 API 키(ofk_…) — 만료가 없어 한 번 넣으면 됩니다. 키는 이 플러그인 설정 저장소에만 있고 로그·노트 본문에 실리지 않습니다.",
     graphHomeName: "그래프 홈 지정",
-    graphHomeDesc: "데이터베이스(.ontoflow)를 두는 위치 — vault 안 경로만 가능합니다(모바일은 vault 밖에 닿지 않습니다).",
+    graphHomeDesc: "이 기기에 두는 데이터베이스(.ontoflow)의 위치 — vault 안 경로만 가능합니다(모바일은 vault 밖에 닿지 않습니다).",
     graphHomePlaceholder: "예: 90-시스템/ontoflow",
     moveBtn: "이동",
     homeMoved: "홈 이동이 끝났습니다 — 옮긴 파일 {n}",
@@ -361,6 +374,15 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     byoKeyName: "BYO API 키 (선택)",
     byoKeyDesc:
       "로컬 엔드포인트는 보통 비워 둡니다. 키는 이 설정 저장소에만 있고 BYO 호출 헤더로만 흐릅니다 — OntoFlow 서버에는 실리지 않습니다.",
+    mcpName: "AI 연결 (MCP)",
+    mcpDesc:
+      "쓰시는 AI 의 MCP 설정 파일에 붙여 넣으면 AI 가 이 vault 의 그래프를 읽습니다. 이 vault 의 경로는 이미 채워져 있습니다. 계정과 키가 필요 없는 무료 기능이고, Node.js 가 설치되어 있어야 합니다.",
+    mcpPgDesc: "지금은 PostgreSQL 을 쓰고 계시므로 접속 정보를 더 적어야 합니다. 방법은 가이드에 있습니다.",
+    mcpCopyBtn: "설정 복사",
+    mcpCopied: "복사했습니다. AI 의 MCP 설정 파일에 붙여 넣으세요.",
+    mcpCopyFailed: "복사하지 못했습니다. 설정 내용을 직접 선택해 복사해 주세요.",
+    mcpGuideBtn: "가이드 열기",
+    mcpGuideUrl: "https://ontoflow.app/ko/docs/personal/connect-ai",
     externalSourcesName: "외부 소스 연결",
     externalSourcesDesc:
       "OneNote·Notion·Google Drive·Dropbox 등을 토큰 발급 없이 연결합니다. OntoFlow 콘솔의 「연결」 버튼이 동의 화면으로 안내하고, 접속 정보는 암호화되어 서버에 보관됩니다(이 플러그인은 토큰을 보지 않습니다).",
@@ -441,6 +463,8 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     sourceIdCollision: "Source id collision — a local source is also named \"{id}\", so API import is skipped",
     apiSourceCollected: "{kind} — imported {n} change(s)",
     apiSourceFailed: "{kind} import failed: {msg}",
+    apiSourceAccessLost:
+      "{source} — You no longer have access to what was being imported, so the content imported from it was removed. It comes back on the next import once access is restored.",
     nothingToSynthesize: "Nothing to synthesize",
     synthesized: "Synthesized: {path}",
     synthesizeFailed: "Synthesis failed ({id}): {msg}",
@@ -515,7 +539,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     hubKeyDesc:
       "An API key issued in the OntoFlow console under Account (ofk_…) — it does not expire, so you enter it once. It stays in this plugin's settings store and never appears in logs or note bodies.",
     graphHomeName: "Set graph home",
-    graphHomeDesc: "Where the database (.ontoflow) lives — a path inside the vault only (mobile cannot reach outside the vault).",
+    graphHomeDesc: "Where the on-device database (.ontoflow) lives — a path inside the vault only (mobile cannot reach outside the vault).",
     graphHomePlaceholder: "e.g. 90-system/ontoflow",
     moveBtn: "Move",
     homeMoved: "Home moved — {n} file(s) relocated",
@@ -541,6 +565,15 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     byoKeyName: "BYO API key (optional)",
     byoKeyDesc:
       "Usually empty for local endpoints. The key stays in this settings store and flows only in BYO request headers — it never reaches the OntoFlow server.",
+    mcpName: "Connect AI (MCP)",
+    mcpDesc:
+      "Paste this into your AI client's MCP config file and the AI can read this vault's graph. The path to this vault is already filled in. It is free, needs no account or key, and requires Node.js on this computer.",
+    mcpPgDesc: "You are using PostgreSQL, so you also need to add the connection details. The guide shows how.",
+    mcpCopyBtn: "Copy config",
+    mcpCopied: "Copied. Paste it into your AI client's MCP config file.",
+    mcpCopyFailed: "Could not copy. Select the config text and copy it yourself.",
+    mcpGuideBtn: "Open guide",
+    mcpGuideUrl: "https://ontoflow.app/en/docs/personal/connect-ai",
     externalSourcesName: "Connect external sources",
     externalSourcesDesc:
       "Connect OneNote, Notion, Google Drive, Dropbox and more without issuing tokens. The OntoFlow console's Connect button walks you through consent. Tokens are stored encrypted on the server, and this plugin never sees them.",

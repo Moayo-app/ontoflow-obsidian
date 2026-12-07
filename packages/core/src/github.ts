@@ -15,8 +15,11 @@
 //
 // 소유자 종속 (AC3 — #218 ⚠️): 조직 연결 토큰은 연결한 사람을 탄다 — 그가 떠나면 토큰이 죽는다.
 // 매 수집의 첫 문이 저장소 메타데이터 호출이라, 자격 상실은 **항상 명시 오류**로 선다 — 빈
-// 성공으로 위장될 자리가 구조적으로 없다 (조용한 빈 수집 금지).
+// 성공으로 위장될 자리가 구조적으로 없다 (조용한 빈 수집 금지). 예외 하나(ISSUE-1175): 그 사람만
+// 저장소에서 빠진 것이 앱 설치로 확실히 갈릴 때는 빈 전량으로 답해 그 저장소 유래를 걷는다
+// (`githubAccessLost` — 명시 표지 `accessLost` 를 싣는다: 조용한 빈 수집이 아니라 이름 붙은 삭제다).
 import type { CollectState, VaultFileStat } from "./collect.js";
+import { participationOf, viewerIdOf, type Participation } from "./tracker-participation.js";
 import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
 import { GITHUB_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 
@@ -81,11 +84,15 @@ export interface GitHubIssueEntry {
   /** 작성자·담당자 로그인 (ISSUE-529) — 목록 응답 동승분: 추가 호출 0. 구 클라이언트는 부재. */
   author?: string | null;
   assignees?: string[];
+  /** 작성자·담당자의 사용자 id (ISSUE-1177) — 참여 대조의 재료다. 로그인으로 대조하지 않는다. */
+  authorId?: string | null;
+  assigneeIds?: string[];
 }
 
 /** 이슈 코멘트 한 건 (ISSUE-529) — 결의·판정이 코멘트에 사는 운영 꼴의 수집 재료. */
 export interface GitHubIssueComment {
   author: string | null;
+  authorId?: string | null;
   /** RFC3339 created_at — 코멘트 절의 시각 표기. */
   createdAt: string;
   bodyMd: string;
@@ -99,6 +106,18 @@ export interface GitHubIngestClient {
   /** 이슈 코멘트 (ISSUE-529) — **변경 이슈에만** 불린다(코멘트 활동도 updated_at 을 올리므로
    * 기존 커서가 변경을 공짜로 잡는다). 선택 구현 — 없으면 코멘트 절 없이 간다(구 가짜·구 조립). */
   listComments?(repoFullName: string, issueNumber: number): Promise<GitHubIssueComment[]>;
+  /** 이 연결의 나 (ISSUE-1177) — 사용자 id. 선택 구현: 없으면 참여 꼴을 싣지 않는다. */
+  viewerId?(): Promise<string | null>;
+  /** 이 사용자 토큰에 보이는 앱 설치 (ISSUE-1175) — 주인 계정과 저장소 범위만. 접근권 상실 판정의
+   * 재료다. 선택 구현: 없으면 404 는 종전대로 재연결 안내다. */
+  listInstallations?(): Promise<GitHubInstallation[]>;
+}
+
+/** 앱 설치 한 건 (ISSUE-1175) — `GET /user/installations` 의 `account.login` · `repository_selection`. */
+export interface GitHubInstallation {
+  owner: string;
+  /** `all` 이면 그 계정의 모든 저장소가 앱에 열려 있다 · `selected` 면 고른 저장소만. */
+  selection: string;
 }
 
 const issueId = (number: number): string => `i-${number}`;
@@ -125,6 +144,8 @@ export interface GitHubPulledItem {
   md: string | null;
   /** 메타데이터 보존 (AC2) — 공유 비트가 아니다: 공유는 구성원 직접 표시만이 만든다. */
   visibility: string;
+  /** 호출자의 참여 꼴 (ISSUE-1177) — 부재 = 적어 둔 값을 그대로 둔다. */
+  participation?: Participation;
 }
 
 export interface GitHubPull {
@@ -133,11 +154,17 @@ export interface GitHubPull {
   /** true 면 커서 이후 델타 0 — 전량 목록 없이 끝났다 (AC1 의 싼 문). */
   unchanged: boolean;
   items: GitHubPulledItem[];
+  /** 이 연결의 나를 알았는가 (ISSUE-1177) — 무변 묶음에는 없다. */
+  viewerKnown?: boolean;
+  /** 접근권 상실 (ISSUE-1175) — 그 사람만 저장소에서 빠졌다: 빈 전량이라 그 저장소 유래가 지워진다. */
+  accessLost?: true;
 }
 
 export interface GitHubKnown {
   cursor: string | null;
   files: Record<string, number>;
+  /** 접근권을 잃어 걷힌 적이 있다 (ISSUE-1228) — 가져온 것이 없어도 같은 404 를 빈 전량으로 접는다. */
+  accessLost?: boolean;
 }
 
 /**
@@ -156,6 +183,9 @@ export async function pullGitHubChanges(
   try {
     repo = await client.getRepo(repoFullName);
   } catch (e) {
+    if (await githubAccessLost(client, repoFullName, known, e)) {
+      return { cursor: null, unchanged: false, items: [], viewerKnown: true, accessLost: true };
+    }
     if (e instanceof GitHubApiError && (e.status === 401 || e.status === 404 || (e.status === 403 && e.retryAfterMs === undefined))) {
       // 404 의 가장 흔한 꼴은 「비공개 저장소 + 앱 미설치」다 (ISSUE-501) — 설치 길을 먼저
       // 가리키고, 소유자 퇴장(워크스페이스 토큰은 연결 소유자를 탄다)은 그다음 안내다.
@@ -171,6 +201,7 @@ export async function pullGitHubChanges(
     if (delta.length === 0) return { cursor, unchanged: true, items: [] };
   }
   const issues = await client.listIssues(repoFullName, null);
+  const me = await viewerIdOf(client);
   const items: GitHubPulledItem[] = [];
   let cursor = known.cursor;
   for (const issue of issues) {
@@ -180,20 +211,57 @@ export async function pullGitHubChanges(
     // 코멘트는 변경 이슈에만 (ISSUE-529) — 무변 항목은 본문도 코멘트도 다시 나르지 않는다.
     const changed = known.files[issueId(issue.number)] !== mtime;
     let md: string | null = null;
+    let commenters: (string | null | undefined)[] | null = null;
     if (changed) {
       const comments =
         client.listComments === undefined ? [] : await client.listComments(repoFullName, issue.number);
       md = issueNoteMd(issue, comments);
+      commenters = comments.map((c) => c.authorId);
     }
+    const participation = participationOf(me, [issue.authorId, ...(issue.assigneeIds ?? [])], commenters);
     items.push({
       id: issueId(issue.number),
       title: issue.title,
       mtime,
       md,
       visibility: repo.visibility,
+      ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { cursor, unchanged: false, items };
+  return { cursor, unchanged: false, items, viewerKnown: me !== null };
+}
+
+/**
+ * 접근권 상실 판정 (ISSUE-1175 AC1 · 실호출 2026-12-05 #1175) — GitHub 은 비공개 저장소의 비협업자에게도,
+ * **앱이 그 저장소에 설치되지 않은** 사용자에게도 같은 404 를 준다(#313 · #501). 그래서 404 하나로 지우지
+ * 않고, 사용자 토큰에 보이는 앱 설치를 묻는다 — 셋이 다 서야 한다:
+ *   ① 지울 것이 있다(known 에 항목) — 처음부터 못 읽은 저장소는 실패로 드러나야 한다(#1173 AC4)
+ *   ② 토큰이 살아 있다 — 「나」가 읽힌다. 죽었으면 종전대로 재연결 안내다(AC2)
+ *   ③ 저장소 주인 계정의 설치가 보이고 범위가 **all** 이다 — 앱은 그 계정의 모든 저장소에 열려 있으니
+ *      404 는 앱이 아니라 사람 쪽이다. `selected` 면 「고르지 않은 저장소」와 갈리지 않는다(실측: 협업자인데
+ *      404 · 설치는 selected 로 보임). 설치가 안 보이면(그 계정의 어느 저장소에도 접근이 없다 · 앱 제거)
+ *      역시 갈리지 않는다 — 둘 다 종전대로 재연결 안내다.
+ * 확인 호출은 404 를 만난 뒤에만 돈다 — 평소의 지름길 비용은 그대로다(AC4).
+ * ⚠️ 저장소 삭제 · 이름 변경도 같은 꼴이다. 원본에 없으면 지우는 것이 「부재 = 삭제」(#55)다.
+ */
+async function githubAccessLost(
+  client: GitHubIngestClient,
+  repoFullName: string,
+  known: GitHubKnown,
+  e: unknown,
+): Promise<boolean> {
+  if (!(e instanceof GitHubApiError) || e.status !== 404) return false;
+  if (Object.keys(known.files ?? {}).length === 0 && known.accessLost !== true) return false;
+  if (client.listInstallations === undefined) return false;
+  if ((await viewerIdOf(client)) === null) return false;
+  const owner = repoFullName.split("/")[0]?.toLowerCase() ?? "";
+  let installations: GitHubInstallation[];
+  try {
+    installations = await client.listInstallations();
+  } catch {
+    return false;
+  }
+  return installations.some((i) => i.owner.toLowerCase() === owner && i.selection === "all");
 }
 
 /** 플러그인 면 — #55 수집 상태에서 known 을 만든다 (커서는 CollectState.cursor 자리). */

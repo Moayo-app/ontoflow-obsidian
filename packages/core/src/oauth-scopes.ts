@@ -8,8 +8,27 @@
 
 /** Drive 수집의 허용 스코프 — restricted scope 하나뿐 (CASA 심사 대상 그 자체). */
 export const GDRIVE_ALLOWED_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"] as const;
+/**
+ * Google Calendar 수집(ISSUE-1281)의 허용 스코프 — 일정 읽기 하나(민감 · restricted 아님 → CASA 0). Drive 와 같은
+ * Google 클라이언트지만 **다른 동의 · 다른 금고 레코드**다. 캘린더 전체(`calendar`) · 쓰기(`calendar.events`)는 요청 밖.
+ * ⚠️ 캘린더 목록(`calendarList`)은 이 스코프로 읽히지 않는다 — 고르기는 `primary` + 직접 입력이다.
+ */
+export const GCAL_ALLOWED_SCOPES = ["https://www.googleapis.com/auth/calendar.events.readonly"] as const;
+/**
+ * OneDrive·SharePoint 수집(ISSUE-1127)의 허용 스코프 — 읽기 둘 + refresh 재료. `Files.Read.All` 은 사용자가
+ * 열 수 있는 파일(SharePoint 라이브러리 포함)의 읽기, `Sites.Read.All` 은 고를 사이트 목록의 읽기다.
+ * 둘 다 위임 권한이라 **그 사용자가 이미 볼 수 있는 것**을 넘지 않는다. 쓰기 급(ReadWrite)은 요청 밖이다.
+ */
+export const ONEDRIVE_ALLOWED_SCOPES = ["offline_access", "Files.Read.All", "Sites.Read.All"] as const;
 /** Dropbox 수집의 허용 스코프 — 읽기 둘뿐. */
 export const DROPBOX_ALLOWED_SCOPES = ["files.metadata.read", "files.content.read"] as const;
+/** Linear 수집(ISSUE-1129)의 허용 스코프 — `read` 하나: write·admin·issues:create 류는 요청 밖이라 즉시 거부다. */
+export const LINEAR_ALLOWED_SCOPES = ["read"] as const;
+/**
+ * Asana 수집(ISSUE-1128)의 허용 스코프 — 읽기 넷: 작업 · 프로젝트(목록 고르기) · 댓글 · 사용자(만든 사람 이름).
+ * write·delete 급은 요청 밖이라 즉시 거부다. 앱 등록 때 고른 스코프만 인가된다.
+ */
+export const ASANA_ALLOWED_SCOPES = ["tasks:read", "projects:read", "stories:read", "users:read"] as const;
 /** GitLab 수집(ISSUE-312)의 허용 스코프 — read_api 하나: 쓰기 급(api)은 요청 밖이라 즉시 거부다. */
 export const GITLAB_ALLOWED_SCOPES = ["read_api"] as const;
 
@@ -34,6 +53,11 @@ export const EVERNOTE_SYNTHESIS_ALLOWED_SCOPES = ["create"] as const;
  * 재료). 수집(atlassian — 읽기 전용)과 자격증명·스코프로 분리다: OneNote·Evernote 선례의
  * Atlassian 판(표면 +0 꼴 — moayo-hq#279 재론 기록). read:page 는 요청 밖 — 쓰기 자격으로
  * 읽지 않는다. */
+/** Google Docs 동기화(ISSUE-1282) — `drive.file` 하나: 이 앱이 만든 파일만 보고 고친다(사용자가 직접 만든
+ * 문서는 읽지도 고치지도 못한다 — AC3 의 집행이 스코프다). 수집(gdrive · drive.readonly)과 자격증명·스코프로
+ * 분리다. 비민감 스코프라 보안 심사가 없다. */
+export const GDOCS_SYNTHESIS_ALLOWED_SCOPES = ["https://www.googleapis.com/auth/drive.file"] as const;
+
 export const CONFLUENCE_SYNTHESIS_ALLOWED_SCOPES = [
   "write:page:confluence",
   "read:space:confluence",

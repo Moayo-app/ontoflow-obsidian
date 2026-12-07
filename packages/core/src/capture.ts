@@ -11,6 +11,13 @@ export class CaptureError extends Error {
   }
 }
 
+/**
+ * MCP 캡처 본문 상한 (#1292 판정 Q2) — 캡처는 대화록이 아니라 사용자가 확정한 결정 메모다. 코드 포인트
+ * 기준. 집행은 MCP 처리기 한 자리(로컬·원격 공통)이고, 플러그인 등 다른 유입(captureToInbox)엔 미치지 않는다.
+ * 긴 글(회의록)은 콘솔 올리기·감시 폴더의 길이다.
+ */
+export const CAPTURE_MAX_CHARS = 1500;
+
 /** 수집함 — vault 안 고정 폴더. 기계 자리(합성 ontoflow-notes)·홈(.ontoflow)과 달리 수집 대상이다. */
 export const CAPTURE_DIR = "ontoflow-inbox";
 
@@ -45,7 +52,21 @@ export interface CaptureInput {
   md: string;
 }
 
-/** 캡처 한 장 — 같은 제목은 타임스탬프로 갈라 선다(덮어쓰기 0: 캡처는 소유 이전이 없는 유입이다). */
+/** 같은 캡처인가의 잣대 (ISSUE-1306) — 유니코드 꼴과 공백만 접는다. 뜻이 비슷한 본문은 합치지 않는다. */
+const normalizeCaptureBody = (md: string): string => md.normalize("NFC").replace(/\s+/g, " ").trim();
+
+/** 수신함 캡처의 노트 키 (ISSUE-1306) — 본문이 같으면 같은 노트다. 제목은 AI 가 매번 달리 지어 넣지 않는다. */
+export async function captureNoteKey(md: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalizeCaptureBody(md)));
+  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `capture:/${hex.slice(0, 16)}.md`;
+}
+
+/**
+ * 캡처 한 장 — 같은 제목의 **다른** 본문은 타임스탬프로 갈라 선다(덮어쓰기 0: 캡처는 소유 이전이 없는
+ * 유입이다). 같은 제목 · 같은 본문이면 쓰지 않고 있던 파일을 돌려준다 (ISSUE-1306). FileIo 에 폴더 목록이
+ * 없어 제목이 다른 같은 본문은 여기서 못 알아본다.
+ */
 export async function captureToInbox(
   io: FileIo,
   vaultDir: string,
@@ -61,7 +82,9 @@ export async function captureToInbox(
   const dir = `${vaultDir}/${CAPTURE_DIR}`;
   await io.mkdir(dir);
   let path = `${dir}/${title}.md`;
-  if ((await io.readText(path)) !== null) {
+  const existing = await io.readText(path);
+  if (existing !== null && normalizeCaptureBody(existing) === normalizeCaptureBody(input.md)) return { path };
+  if (existing !== null) {
     const stamp = now.replace(/[:.]/g, "-");
     path = `${dir}/${title} ${stamp}.md`;
   }

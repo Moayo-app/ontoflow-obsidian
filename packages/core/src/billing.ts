@@ -6,7 +6,7 @@
 // 잎 타입 모듈에서 직접 문다 (#326) — 금고·검증 모듈을 타입으로 물면 공개 미러의 전이
 // 폐쇄가 서버 모듈을 끌고 온다.
 import type { Destination } from "./destination.js";
-import type { HubApiKey } from "./api-keys.js";
+import type { HubApiKey, McpKey } from "./api-keys.js";
 import type { Passkey } from "./passkey.js";
 import {
   CREDIT_PACK,
@@ -88,6 +88,8 @@ export interface Account {
    * 옛 레코드에는 이 칸이 없을 수 있다(사용자 0명 시점 추가라 마이그레이션 0).
    */
   apiKeys?: readonly HubApiKey[];
+  /** AI 연결 키 (ISSUE-1311) — 원격 MCP 만 연다. `apiKeys` 와 섞지 않는다(`mcp-keys.ts`). */
+  mcpKeys?: readonly McpKey[];
   createdAt: string;
   /** `§23` 민감정보 별도 동의 — 가입과 분리된 단계(S4)다. null = 미동의 = 처리 0 (AC4).
    * version 없음 = 구 문안(v1 — 외부 소스 수집 미포함, #60 재동의 게이트의 분모). */

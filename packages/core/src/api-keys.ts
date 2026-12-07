@@ -32,12 +32,35 @@ export interface HubApiKey {
   issuedVia?: { provider: string; tenant: string | null };
 }
 
+/** AI 연결 키가 여는 것 (ISSUE-1311) — 판정은 `mcp-keys.ts` 에 산다. */
+export interface McpKeyAccess {
+  /** null = 개인 데이터베이스. */
+  orgId: string | null;
+  /**
+   * 읽을 수 있는 자리. null = 전부. 꼴은 셋이다.
+   * `repo:<owner/name>` GitHub 저장소 · `src:<소스 id>` 소스 하나 · `dir:<폴더>` 노트 폴더(빈 폴더 = 노트 전체).
+   */
+  places: readonly string[] | null;
+  capture: boolean;
+  /** 대화에서 정한 판단을 그래프에 쓰기. */
+  verdict: boolean;
+}
+
+export interface McpKey extends HubApiKey {
+  access: McpKeyAccess;
+}
+
 /** 콘솔이 보는 꼴 — 해시는 내부값이라 응답에 싣지 않는다 (패스키 뷰와 같은 규율). */
 export interface HubApiKeyView {
   id: string;
   label: string;
   createdAt: string;
   lastUsedAt: string | null;
+  /**
+   * 회사 SSO 세션에서 발급했는가 (ISSUE-1119) — 「회사 SSO 로만」 워크스페이스에 들어가는 키는 이것뿐이다(#1114).
+   * 어느 회사인지(테넌트)는 싣지 않는다 — 콘솔이 알릴 것은 「이 키가 SSO 문을 지나는가」 하나다.
+   */
+  ssoIssued: boolean;
 }
 
 export function isApiKeyShaped(bearer: string): boolean {
@@ -50,7 +73,13 @@ export function mintApiKeyPlain(): string {
 }
 
 export function apiKeyView(key: HubApiKey): HubApiKeyView {
-  return { id: key.id, label: key.label, createdAt: key.createdAt, lastUsedAt: key.lastUsedAt };
+  return {
+    id: key.id,
+    label: key.label,
+    createdAt: key.createdAt,
+    lastUsedAt: key.lastUsedAt,
+    ssoIssued: (key.issuedVia?.tenant ?? null) !== null,
+  };
 }
 
 /**

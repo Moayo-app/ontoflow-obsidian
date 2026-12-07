@@ -7,6 +7,7 @@
 // 라 교차 사용이 꼴부터 막힌다. 투영의 되읽기 0 증명(스펙 AC27)과 쌍대로, 수집 쪽에는 쓰기
 // 연산 자체가 없다.
 import type { CollectState, VaultFileStat } from "./collect.js";
+import { participationOf, viewerIdOf, type Participation } from "./tracker-participation.js";
 import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
 
 export class NotionIngestError extends Error {
@@ -57,11 +58,16 @@ export interface NotionPageStat {
   parent: { kind: "database"; databaseId: string } | { kind: "other" };
   /** 작성자 표시 이름 (ISSUE-540) — user id 해석은 어댑터 몫(세션 캐시). 구 클라이언트는 부재. */
   createdBy?: string | null;
+  /** 작성자의 사용자 id (ISSUE-1189) — 참여 대조의 재료다. 표시 이름으로 대조하지 않는다. */
+  createdById?: string | null;
+  /** 사람 속성(people)에 걸린 사용자 id (ISSUE-1189) — 목록 응답 동승분: 추가 호출 0. */
+  peopleIds?: string[];
 }
 
 /** 페이지 코멘트 한 건 (ISSUE-540) — rich_text 는 어댑터가 평문으로 눕혀 싣는다. */
 export interface NotionIngestComment {
   author: string | null;
+  authorId?: string | null;
   createdAt: string;
   bodyMd: string;
 }
@@ -74,6 +80,8 @@ export interface NotionIngestBlock {
   checked?: boolean;
   /** code 블록만. */
   language?: string;
+  /** 이 블록에서 멘션된 사용자 id (ISSUE-1189) — rich_text 의 user 멘션. 본문에는 평문 이름만 간다. */
+  mentionedUserIds?: string[];
 }
 
 // 읽기 연산 셋뿐이다 — 통합에 공유된 페이지 목록(search 는 공유분만 돌려준다 — AC1 의
@@ -84,6 +92,11 @@ export interface NotionIngestClient {
   databaseTitle(databaseId: string): Promise<string>;
   /** 페이지 코멘트 (ISSUE-540) — **변경 페이지에만** 불린다. 선택 구현 — 없으면 코멘트 절 없이 간다. */
   listComments?(pageId: string): Promise<NotionIngestComment[]>;
+  /**
+   * 이 연결의 나 (ISSUE-1189) — 로그인 연결이면 연결한 사람의 사용자 id. 워크스페이스 소유 토큰(붙여 넣은
+   * 내부 연결)은 「사람」이 아니라 null 이다 — 그 연결로는 참여를 가릴 수 없다(닫힌 기본).
+   */
+  viewerId?(): Promise<string | null>;
 }
 
 // ---- 블록 → md 정규화 (AC5 입력 꼴) — 추출 입력으로 충분한 평문 md 를 얻는 보수 변환이다 ----
@@ -137,10 +150,19 @@ export interface NotionPulledPage {
   mtime: number;
   /** 변경분만 md 가 실린다 — 무변 페이지는 본문 호출 0 (AC2). */
   md: string | null;
+  /** 호출자의 참여 꼴 (ISSUE-1189) — 부재 = 적어 둔 값을 그대로 둔다. */
+  participation?: Participation;
 }
 
 export interface NotionPull {
   pages: NotionPulledPage[];
+  /** 이 연결의 나를 알았는가 (ISSUE-1189). */
+  viewerKnown?: boolean;
+  /**
+   * 목록에서 빠진 기지 페이지를 지운다 (ISSUE-1209) — 허브가 **워크스페이스 문맥의 당김**에만 싣는다.
+   * 부재(개인 문맥 · 구 허브)는 종전대로 남긴다. 판정은 허브 한 곳이고 읽는 쪽은 이 표지만 따른다.
+   */
+  dropUnlisted?: boolean;
 }
 
 /**
@@ -154,6 +176,7 @@ export async function pullNotionPages(
   known: Record<string, number>,
 ): Promise<NotionPull> {
   const stats = await client.listPages();
+  const me = await viewerIdOf(client);
   const machineDb = new Map<string, boolean>();
   const pages: NotionPulledPage[] = [];
   for (const stat of stats) {
@@ -167,18 +190,27 @@ export async function pullNotionPages(
     const changed = known[stat.id] !== mtime;
     // 작성·코멘트 합성 (ISSUE-540) — #529 트래커 꼴 승계: 변경 페이지만, 구 클라이언트는 본문 그대로.
     let md: string | null = null;
+    // 참여 꼴 (ISSUE-1189) — 강 = 작성자 · 사람 속성 · 본문 멘션, 약 = 댓글만. 멘션과 댓글은 본문을 읽은
+    // 페이지에서만 안다: 무변 페이지는 작성자 · 사람 속성으로 강이 아니면 적어 둔 값을 그대로 둔다.
+    const strong: (string | null | undefined)[] = [stat.createdById, ...(stat.peopleIds ?? [])];
+    let commenters: (string | null | undefined)[] | null = null;
     if (changed) {
       const comments = client.listComments === undefined ? [] : await client.listComments(stat.id);
-      md = sourceIssueMd({ author: stat.createdBy, body: notionBlocksToMd(await client.getPageBlocks(stat.id)) }, comments);
+      const blocks = await client.getPageBlocks(stat.id);
+      md = sourceIssueMd({ author: stat.createdBy, body: notionBlocksToMd(blocks) }, comments);
+      strong.push(...blocks.flatMap((b) => b.mentionedUserIds ?? []));
+      commenters = comments.map((c) => c.authorId);
     }
+    const participation = participationOf(me, strong, commenters);
     pages.push({
       id: stat.id,
       title: stat.title,
       mtime,
       md,
+      ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { pages };
+  return { pages, viewerKnown: me !== null };
 }
 
 /** 플러그인 면 — #55 수집 상태에서 known 맵을 만든다 (API 소스 공통 꼴 — sources.ts). */
@@ -193,6 +225,13 @@ export function notionKnownStatsOf(state: CollectState, sourceId: string): Recor
  * search 에서 빠진다). 그래서 목록에 없는 기지(旣知) 페이지를 수집 상태의 옛 스탯 **그대로**
  * 유령 항목으로 세운다 — reconcile 에는 무변으로 보여 갱신도 삭제도 없다: 신규 갱신 중단 +
  * 기수집 그래프 잔존. 기계 DB 로 옮겨진 페이지(AC3 제외)도 같은 길로 남는다.
+ *
+ * ⭕ **워크스페이스 문맥은 반대다** (ISSUE-1209 — Henry 판정 2026-12-05 · #240 AC6 을 그 문맥에 한해 개정):
+ * 묶음이 `dropUnlisted` 를 싣고 오면 유령을 세우지 않는다 — 목록 부재 = 삭제로 reconcile 이 그 페이지
+ * 유래를 걷는다. 권한을 잃은 문서가 그래프에 남지 않아야 하는 자리라서다(#1187 AC1). 삭제와 공유 해제를
+ * 가릴 수 없다는 사정은 같고, 그 문맥에서는 둘 다 「지운다」가 답이다. 기계 DB 로 옮겨진 페이지도 함께
+ * 걷힌다(목록에 없다는 점에서 구별되지 않는다 — 우리 투영 산출이라 원본으로 남길 까닭도 없다).
+ * 목록 호출이 실패(401 · 5xx · 429)하면 묶음 자체가 없어 여기 오지 않는다 — 삭제 0.
  */
 export function notionPulledReader(pull: NotionPull, state: CollectState, sourceId: string): SourceReader {
   const byPath = new Map(pull.pages.map((p) => [notionPagePath(p), p]));
@@ -200,6 +239,7 @@ export function notionPulledReader(pull: NotionPull, state: CollectState, source
   const prefix = `${sourceId}:/`;
   const ghosts: VaultFileStat[] = [];
   for (const [path, f] of Object.entries(state.files)) {
+    if (pull.dropUnlisted === true) break; // 워크스페이스 문맥 — 유령 0 (ISSUE-1209)
     if (!path.startsWith(prefix)) continue;
     const rel = path.slice(prefix.length);
     const id = rel.split("/")[0];

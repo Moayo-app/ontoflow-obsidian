@@ -42,6 +42,21 @@ export interface CollectState {
   files: Record<string, { mtime: number; size: number; body: string }>;
   /** API 소스의 증분 커서 자리 (#57 Evernote syncState · #61 Drive pageToken). vault 수집은 쓰지 않는다. */
   cursor?: number | string;
+  /** 커서 지름길로 닫힌 당김의 연속 횟수 (ISSUE-1142) — 수정 시각 커서 소스의 전체 대조 바닥을 센다. */
+  cursorSkips?: number;
+  /** 커서를 준 대상의 표지 (ISSUE-1372) — 허브가 만든 값을 그대로 돌려준다. 이것이 없는 커서는 쓰지 않는다. */
+  cursorTarget?: string;
+  /**
+   * 접근권을 잃어 걷힌 연결 (ISSUE-1228) — 원본이 「토큰은 살아 있는데 가져올 대상이 안 보인다」로 답해
+   * 그 유래를 걷은 뒤다. 다음 당김의 known 에 실려, 같은 답을 「첫 수집 · 경로 오타」(오류)가 아니라
+   * 「여전히 못 들어간다」(빈 전량 · 조용히 넘김)로 가르게 한다. 대상이 다시 보이는 당김이 지운다.
+   */
+  accessLost?: true;
+  /**
+   * 들인 표의 스탯 (ISSUE-1272) — 파일 id → 수정 시각. 표를 노드 + 속성으로 앉히는 호출자(허브 가져오기)만 쓴다.
+   * 없으면 「아직 표를 받아 본 적 없는 장부」다 — 첫 당김이 커서 지름길 없이 전체를 걷는다.
+   */
+  tables?: Record<string, number>;
 }
 
 export interface TypingProposal {
@@ -158,31 +173,40 @@ export function isMachineAuthored(content: string): boolean {
 
 // 본문 위키링크 수집 (설계 결정 ⓓ) — 코드 펜스 안은 서술이 아니고, 임베드(`![[…]]`)는
 // 참조가 아니라 포함이라 후보에서 뺀다. `|별칭`·`#머리글` 은 대상명만 남긴다.
+// 인라인 코드(`` `…[[x]]…` ``)도 펜스와 같다 — 링크 문법을 **설명하는** 자리이지 링크가 아니다(옵시디언도
+// 링크로 치지 않는다). 전에는 펜스만 걸러 이슈 본문의 `` `작성: [[author]]` `` 가 「author」 노드와 다듬기
+// 카드가 됐다(ISSUE-1130).
 export function extractWikilinks(body: string): string[] {
-  const out = new Set<string>();
-  let inFence = false;
-  for (const line of body.split("\n")) {
-    const trimmed = line.trimStart();
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    for (const match of line.matchAll(/(!?)\[\[([^\]]+)\]\]/g)) {
-      if (match[1] === "!") continue;
-      const target = (match[2] ?? "").split("|")[0]?.split("#")[0]?.trim();
-      if (target) out.add(target);
-    }
-  }
-  return [...out];
+  return [...scanWikilinks(body, true).keys()];
 }
 
-// 발췌 상한 — 한 줄이 이보다 길면 접는다: 카드 재료지 본문 사본이 아니다.
-export const TYPING_EXCERPT_CAP = 160;
+/**
+ * 인라인 코드를 걷은 줄 — 백틱 묶음은 같은 길이의 백틱 묶음으로 닫힌다(CommonMark). 닫히지 않은 묶음은 글자다.
+ * 묶음은 통째로 센다: 긴 묶음의 일부가 짧은 묶음을 열거나 닫지 않는다.
+ * ⚠️ 정규식 뒤돌아보기(lookbehind)를 쓰지 않는다 — 이 파일은 옵시디언 미러로 가고 포털 심사가 그것을
+ * iOS 16.4 이전 미지원 Error 로 세운다(ISSUE-1197 · 조립 스크립트 5b 가드).
+ */
+export function stripInlineCode(line: string): string {
+  const runs = [...line.matchAll(/`+/g)].map((m) => ({ at: m.index, len: m[0].length }));
+  let out = "";
+  let pos = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const open = runs[i]!;
+    const j = runs.findIndex((r, k) => k > i && r.len === open.len);
+    if (j < 0) continue;
+    const close = runs[j]!;
+    out += `${line.slice(pos, open.at)} `;
+    pos = close.at + close.len;
+    i = j;
+  }
+  return out + line.slice(pos);
+}
 
-// 링크 주변 문장 발췌 (ISSUE-853) — 그 링크가 처음 선 줄을 담는다. 펜스·임베드 규칙은
-// extractWikilinks 와 같다(펜스 안은 서술이 아니고, 임베드는 참조가 아니다).
-export function wikilinkExcerpts(body: string): Map<string, string> {
+/**
+ * 대상명 → 처음 선 줄. `skipInlineCode` 가 false 면 옛 꼴(펜스만 거른다)이다 — 그 차이가 옛 수집이 잘못
+ * 세운 링크다(`inlineCodeOnlyLinks`).
+ */
+function scanWikilinks(body: string, skipInlineCode: boolean): Map<string, string> {
   const out = new Map<string, string>();
   let inFence = false;
   for (const line of body.split("\n")) {
@@ -192,13 +216,53 @@ export function wikilinkExcerpts(body: string): Map<string, string> {
       continue;
     }
     if (inFence) continue;
-    for (const match of line.matchAll(/(!?)\[\[([^\]]+)\]\]/g)) {
+    const scanned = skipInlineCode ? stripInlineCode(line) : line;
+    for (const match of scanned.matchAll(/(!?)\[\[([^\]]+)\]\]/g)) {
       if (match[1] === "!") continue;
       const target = (match[2] ?? "").split("|")[0]?.split("#")[0]?.trim();
-      if (!target || out.has(target)) continue;
-      const text = line.trim();
-      out.set(target, text.length > TYPING_EXCERPT_CAP ? `${text.slice(0, TYPING_EXCERPT_CAP)}…` : text);
+      if (target && !out.has(target)) out.set(target, line);
     }
+  }
+  return out;
+}
+
+/**
+ * 인라인 코드 안에만 선 링크 대상 (ISSUE-1130) — 옛 수집이 링크로 잘못 세운 것이다. 같은 대상이 코드 밖에도
+ * 있으면 진짜 링크라 들지 않는다. 당김 끝 다듬기가 이 대상의 폴백 엣지를 걷는다.
+ */
+export function inlineCodeOnlyLinks(body: string): string[] {
+  const now = scanWikilinks(body, true);
+  return [...scanWikilinks(body, false).keys()].filter((t) => !now.has(t));
+}
+
+/**
+ * 옛 수집이 세운 인라인 코드 링크의 철회 목록 (ISSUE-1130) — 수집 상태 본문은 지금도 그 줄을 들고 있어서
+ * 대조(linkDelta)로는 걷히지 않는다(본문이 안 바뀌면 diff 가 없다). 폴백 위키링크 엣지만 걷는다 — 철회는
+ * `by:auto` 에만 닿으므로 사람이 정한 관계는 지나간다(applyPatch).
+ */
+export function inlineCodeLinkRetracts(states: Readonly<Record<string, CollectState>>): EdgeRetract[] {
+  const out: EdgeRetract[] = [];
+  for (const state of Object.values(states)) {
+    for (const [path, f] of Object.entries(state.files)) {
+      const name = noteName(path);
+      for (const o of inlineCodeOnlyLinks(f.body)) {
+        if (o !== name) out.push({ s: name, v: FALLBACK_VERB_ID, o, note: path });
+      }
+    }
+  }
+  return out;
+}
+
+// 발췌 상한 — 한 줄이 이보다 길면 접는다: 카드 재료지 본문 사본이 아니다.
+export const TYPING_EXCERPT_CAP = 160;
+
+// 링크 주변 문장 발췌 (ISSUE-853) — 그 링크가 처음 선 줄을 담는다. 펜스·임베드 규칙은
+// extractWikilinks 와 같다(펜스 안은 서술이 아니고, 임베드는 참조가 아니다).
+export function wikilinkExcerpts(body: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [target, line] of scanWikilinks(body, true)) {
+    const text = line.trim();
+    out.set(target, text.length > TYPING_EXCERPT_CAP ? `${text.slice(0, TYPING_EXCERPT_CAP)}…` : text);
   }
   return out;
 }
@@ -244,6 +308,24 @@ function typingProposal(s: string, o: string, note: string, excerpts?: ReadonlyM
 }
 
 /**
+ * 보류 표지 (ISSUE-1139) — 일시 보류 노트의 수집 상태 항목은 지우지 않고 스탯만 이 값으로 바꾼다.
+ * 본문이 남아야 그 본문을 읽는 기능(system 동사 재적용 · 분해 진단 · 인라인 코드 철회)이 보류 노트를
+ * 놓치지 않고, 원본에서 사라진 보류 노트도 삭제 대조에 잡힌다. 실제 스탯(mtime·size ≥ 0)과 절대
+ * 같지 않으니 다음 대조가 반드시 다시 읽고, `collectWrite` 는 표지 항목을 **없던 것**으로 보아
+ * 지금처럼 `created`(전량 디프)로 재추출한다 — 재시도 의미론은 항목을 지우던 때와 같다.
+ */
+export const HELD_STAT = -1;
+
+/** 보류 표지를 단다 — 항목이 없으면 무연산(보류 노트가 장부 밖 — 수신함 캡처 등). */
+export function markHeld(state: CollectState, path: string): void {
+  const f = state.files[path];
+  if (f === undefined) return;
+  state.files[path] = { mtime: HELD_STAT, size: HELD_STAT, body: f.body };
+}
+
+export const isHeldStat = (f: { mtime: number; size: number }): boolean => f.mtime === HELD_STAT && f.size === HELD_STAT;
+
+/**
  * 생성·수정 수집. 수집 입력이 그대로면(투영만 바뀐 저장 포함) null — 디프 0 · 허브 호출 0
  * (AC2·AC3). 스탯은 null 이어도 갱신해 둔다 — 따라잡기의 선별이 다시 읽지 않게.
  */
@@ -259,7 +341,9 @@ export function collectWrite(
   // 얻은 드문 경우 — 마커째 복제 등) 추적과 엣지를 끊는다: 산출은 삭제 한 건뿐, 본문은 0.
   if (isMachineAuthored(content)) return collectDelete(state, path);
   const body = stripProjection(content);
-  const prev = state.files[path];
+  // 보류 표지(ISSUE-1139)가 선 항목은 없던 것으로 본다 — 본문이 같아도 created 로 다시 추출한다.
+  const kept = state.files[path];
+  const prev = kept !== undefined && isHeldStat(kept) ? undefined : kept;
   state.files[path] = { mtime: stat.mtime, size: stat.size, body };
   if (prev && prev.body === body) return null;
   const name = noteName(path);

@@ -288,13 +288,43 @@ function recommend(observations: Observation[]): Superclass {
   return best;
 }
 
+/**
+ * 동사 원문의 원형 키 (ISSUE-1146 · 넓힘 ISSUE-1164) — 같은 동사의 활용형을 한 키로 묶는다. 결정론 규칙 넷:
+ *   ① `…는다` → `…다`(막는다/막다) ② 끝 앞 글자의 받침 ㄴ 을 뗀 `…다`(가리킨다/가리키다)
+ *   ③ 관형형 `…는` → `…다`(가리키는/가리키다) ④ `…하다` 의 「하다」를 뗀다(기각하다/기각 · 포함한다/포함).
+ * 키는 **비교에만** 쓴다 — 저장·표시되는 것은 관측된 원문 그대로다(moayo-hq#271 원문 보존).
+ * ⛔ ㄹ 탈락(문다↔물다 · 만든다↔만들다)은 묶지 않는다: 받침 ㄹ 을 떼는 규칙은 다른 동사를 합친다
+ * (가다/갈다 · 사다/살다 · 파다/팔다). 피동(막는다/막힌다)도 다른 동사다.
+ */
+export function verbLemma(verbRaw: string): string {
+  const t = conjugationLemma(verbRaw.trim());
+  return t.length > 2 && t.endsWith("하다") ? t.slice(0, -2) : t;
+}
+
+function conjugationLemma(t: string): string {
+  if (t.length >= 3 && t.endsWith("는다")) return t.slice(0, -2) + "다";
+  if (t.length >= 2 && t.endsWith("다")) {
+    const code = t.charCodeAt(t.length - 2) - 0xac00;
+    if (code >= 0 && code < 11172 && code % 28 === 4) {
+      return t.slice(0, -2) + String.fromCharCode(0xac00 + code - 4) + "다";
+    }
+    return t;
+  }
+  if (t.length >= 2 && t.endsWith("는")) return t.slice(0, -1) + "다";
+  return t;
+}
+
+/** 두 원문이 같은 동사인가 (ISSUE-1146). */
+export const sameVerbRaw = (a: string, b: string): boolean => verbLemma(a) === verbLemma(b);
+
 // 미등록 관계의 관측 하나를 접수한다. 같은 원문이 PROPOSAL_THRESHOLD 회 이상 쌓이면
 // 제안으로 승격된다 — 등록부는 건드리지 않는다 (스펙 AC21·AC22).
 export function observe(proposals: readonly Proposal[], observation: Observation): Proposal[] {
   const verbRaw = observation.verbRaw.trim();
   if (verbRaw.length === 0) throw new RegistryError(["관측의 동사 원문이 비어 있다"]);
   const next = proposals.map((p) => ({ ...p, observations: [...p.observations] }));
-  const existing = next.find((p) => p.verbRaw === verbRaw);
+  // 활용형은 한 제안에 쌓인다 (ISSUE-1146) — 제안의 원문은 처음 본 꼴 그대로다.
+  const existing = next.find((p) => sameVerbRaw(p.verbRaw, verbRaw));
   if (!existing) {
     next.push({
       verbRaw,
@@ -362,7 +392,8 @@ export function confirmProposal(
 export function verbForRaw(registry: Registry, verbRaw: string): Verb | null {
   const raw = verbRaw.trim();
   if (raw.length === 0) return null;
-  return registry.verbs.find((v) => v.id !== FALLBACK_VERB_ID && (v.raws ?? []).includes(raw)) ?? null;
+  // 활용형까지 덮는다 (ISSUE-1146) — 「가리키다」 확정은 「가리킨다」에도 같은 판단이다.
+  return registry.verbs.find((v) => v.id !== FALLBACK_VERB_ID && (v.raws ?? []).some((r) => sameVerbRaw(r, raw))) ?? null;
 }
 
 /**
@@ -377,8 +408,8 @@ export function withdrawRaw(registry: Registry, verbRaw: string): Registry {
     ...registry,
     version: registry.version + 1,
     verbs: registry.verbs.map((v) => {
-      if (!(v.raws ?? []).includes(raw)) return v;
-      const rest = (v.raws ?? []).filter((r) => r !== raw);
+      if (!(v.raws ?? []).some((r) => sameVerbRaw(r, raw))) return v;
+      const rest = (v.raws ?? []).filter((r) => !sameVerbRaw(r, raw));
       const bare: Verb = { id: v.id, superclass: v.superclass, label: v.label };
       return rest.length === 0 ? bare : { ...bare, raws: rest };
     }),
