@@ -57,9 +57,11 @@ const normalizeCaptureBody = (md: string): string => md.normalize("NFC").replace
 
 /** 수신함 캡처의 노트 키 (ISSUE-1306) — 본문이 같으면 같은 노트다. 제목은 AI 가 매번 달리 지어 넣지 않는다. */
 export async function captureNoteKey(md: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalizeCaptureBody(md)));
+  // Slack 스레드는 주소가 열쇠다 — 답글이 늘어 다시 남기면 새 노트가 아니라 같은 노트가 갱신된다.
+  const thread = /^---\nsource: (https:\/\/[a-z0-9-]+\.slack\.com\/archives\/[A-Z0-9]+\/p\d+)\nclipped-at: /.exec(md)?.[1];
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(thread ?? normalizeCaptureBody(md)));
   const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return `capture:/${hex.slice(0, 16)}.md`;
+  return `${thread === undefined ? "capture" : "slack"}:/${hex.slice(0, 16)}.md`;
 }
 
 /**

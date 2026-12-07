@@ -32,6 +32,16 @@ export interface HubApiKey {
   issuedVia?: { provider: string; tenant: string | null };
 }
 
+/**
+ * Slack 연결 — `hash` 는 Slack 워크스페이스 id 와 사용자 id 의 해시다(원래 id 는 남기지 않는다). 키와 같은 색인 ·
+ * 같은 워크스페이스 문(「회사 SSO 로만」 · 전원 로그아웃)을 탄다. Bearer 로는 쓸 수 없다(`ofk_` 꼴이 아니다).
+ */
+export interface SlackLink extends HubApiKey {
+  /** null = 개인 데이터베이스. */
+  orgId: string | null;
+  locale: "ko" | "en";
+}
+
 /** AI 연결 키가 여는 것 (ISSUE-1311) — 판정은 `mcp-keys.ts` 에 산다. */
 export interface McpKeyAccess {
   /** null = 개인 데이터베이스. */

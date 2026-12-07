@@ -11,7 +11,7 @@
 
 // Google Calendar (ISSUE-1281) 도 여기 선다 — 캘린더는 사람마다의 것이라 조직 금고 길이 없고, 공유 표시도 거부한다
 // (캘린더 권한을 우리가 다시 구현하지 않는다).
-const TRACKER_SOURCE_IDS: readonly string[] = ["gitlab", "github", "linear", "asana", "jira", "confluence", "gcal"];
+const TRACKER_SOURCE_IDS: readonly string[] = ["gitlab", "github", "linear", "asana", "jira", "confluence", "gcal", "trello", "dooray", "clickup", "teams"];
 
 /**
  * 수집 상태의 소스 id 가 워크스페이스 문맥에서 본인 금고로 당기는 소스의 것인가 (ISSUE-1174).
@@ -46,7 +46,8 @@ export const isDriveNotePath = (note: string): boolean => sourceIdOfNote(note) =
 
 /** 공유로 나가지 않는 노트 경로 — 트래커 유래와 문서류 유래 (ISSUE-1176 · ISSUE-1188). */
 export function isUnshareableNotePath(note: string): boolean {
-  return isTrackerNotePath(note) || isDocumentNotePath(note);
+  // 남긴 Slack 스레드도 나가지 않는다 — 그 채널을 볼 수 없는 멤버에게 닿는다.
+  return isTrackerNotePath(note) || isDocumentNotePath(note) || sourceIdOfNote(note) === "slack";
 }
 
 /**

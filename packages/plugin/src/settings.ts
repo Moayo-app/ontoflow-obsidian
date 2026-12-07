@@ -23,6 +23,8 @@ export interface PluginSettings {
   /** BYO 모델명 — 품질 비보증이라 선택은 사용자 몫. 주소와 모델이 둘 다 서야 BYO 가 선다. */
   byoModel: string;
   byoApiKey: string | null;
+  /** 옛 판이 남긴 공유 표시의 정리가 끝났다 — 거둘 것이 없던 시작에서 선다. */
+  staleSharesCleared: boolean;
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -34,6 +36,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   byoUrl: "",
   byoModel: "",
   byoApiKey: null,
+  staleSharesCleared: false,
 };
 
 export function parseSettings(raw: unknown): PluginSettings {
@@ -48,6 +51,7 @@ export function parseSettings(raw: unknown): PluginSettings {
     byoUrl: typeof doc.byoUrl === "string" ? doc.byoUrl.trim() : DEFAULT_SETTINGS.byoUrl,
     byoModel: typeof doc.byoModel === "string" ? doc.byoModel.trim() : DEFAULT_SETTINGS.byoModel,
     byoApiKey: typeof doc.byoApiKey === "string" && doc.byoApiKey.length > 0 ? doc.byoApiKey : null,
+    staleSharesCleared: doc.staleSharesCleared === true,
   };
 }
 

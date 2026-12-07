@@ -23,5 +23,10 @@ export type Destination =
   | "gitlab"
   | "linear"
   | "asana"
+  | "trello"
+  | "dooray"
+  | "clickup"
+  | "teams"
+  | "slack"
   | "github"
   | "atlassian";

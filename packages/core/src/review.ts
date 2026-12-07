@@ -6,7 +6,7 @@
 import type { TypingProposal } from "./collect.js";
 import type { MergeProposal } from "./normalize.js";
 import { FALLBACK_VERB_ID, observe, type Observation, type Proposal } from "./registry.js";
-import { resolveHome, type FileIo, type Patch } from "./store.js";
+import { resolveHome, type FileIo, type NoteDeparture, type Patch } from "./store.js";
 
 export const REVIEW_FILE = "review-queue.json";
 export const REVIEW_SCHEMA_VERSION = 1;
@@ -152,6 +152,26 @@ const suggestionOf = (p: TypingInput): Pick<TypingItem, "suggestedVerb" | "verbR
   ...(p.suggestedVerb !== undefined ? { suggestedVerb: p.suggestedVerb } : {}),
   ...(p.verbRaw !== undefined ? { verbRaw: p.verbRaw } : {}),
 });
+
+/**
+ * 노트가 떠난 경로를 큐에서도 비운다 (ISSUE-1409) — 카드를 나중에 수락하면 그 `note` 에 관계가 선다. 이름 변경은
+ * 새 경로로 잇고, 삭제는 아직 답하지 않은 타이핑 카드를 걷는다(평결은 재노출을 막는 기록이라 남긴다).
+ */
+export function departReview(queue: ReviewQueue, departures: readonly NoteDeparture[]): ReviewQueue {
+  let { typings, verbs, inferences } = queue;
+  for (const { from, to } of departures) {
+    if (to === null) {
+      typings = typings.filter((t) => t.note !== from || t.status !== "pending");
+      continue;
+    }
+    const move = <T extends { note: string | null }>(x: T): T => (x.note === from ? { ...x, note: to } : x);
+    const taken = new Set(typings.filter((t) => t.note === to).map(typingKey));
+    typings = typings.map(move).filter((t, i) => typings[i]?.note !== from || !taken.has(typingKey(t)));
+    verbs = verbs.map((v) => ({ ...v, observations: v.observations.map(move) }));
+    inferences = inferences.map((f) => ({ ...f, edges: f.edges.map(move) }));
+  }
+  return { ...queue, typings, verbs, inferences };
+}
 
 // 동사 제안 관측 — registry.observe 의 임계·기각 기록 규율을 그대로 쓴다.
 export function observeVerbs(queue: ReviewQueue, observations: readonly Observation[]): ReviewQueue {

@@ -21,7 +21,8 @@ import {
   grantConsent,
   loadSynthesisState,
   saveSynthesisState,
-  loadDictionary,
+  loadCollectState,
+  loadHoldQueue,
   loadOnboarding,
   loadReviewQueue,
   saveReviewQueue,
@@ -88,10 +89,14 @@ import {
   drainPgInbox,
   runResurface,
   applyLocal,
+  clearMissingNotes,
   catchUp,
   collectEvents,
   extractorFor,
   flushPgCanonicalWithRewind,
+  IndexAllHeldError,
+  backfillVaultLinks,
+  holdBareNotes,
   holdForLater,
   loadPgCanonical,
   nextFlushDelay,
@@ -99,11 +104,13 @@ import {
   projectWorkspace,
   promoteProjectionEdits,
   reholdFromDispatch,
+  resetInterruptedIndex,
   rewindAndCatchUp,
   runInitialIndex,
   runSynthesis,
   sendToHub,
-  takeHeld,
+  sendHeld,
+  settleHeld,
   touchedPaths,
   withoutHeld,
   workspaceOwnership,
@@ -154,6 +161,7 @@ export default class OntoFlowPlugin extends Plugin {
   // 보류 자동 재시도 (ISSUE-850) — 한 번에 하나만 걸고, 성공 드레인에서 횟수가 리셋된다.
   private heldRetryTimer: number | null = null;
   private heldRetryCount = 0;
+  private retryingHeld = false;
 
   override async onload(): Promise<void> {
     this.settings = parseSettings(await this.loadData());
@@ -196,6 +204,11 @@ export default class OntoFlowPlugin extends Plugin {
       id: "retry-held",
       name: P.cmdRetryHeld,
       callback: () => void this.retryHeld(),
+    });
+    this.addCommand({
+      id: "reextract-bare-notes",
+      name: P.cmdReextractBare,
+      callback: () => void this.reextractBareNotes(),
     });
     this.addCommand({
       id: "collect-sources",
@@ -297,6 +310,7 @@ export default class OntoFlowPlugin extends Plugin {
 
   private async startUp(): Promise<void> {
     try {
+      if (await resetInterruptedIndex(this.io, PLUGIN_VAULT_DIR)) new Notice(P.indexInterrupted, 10000);
       this.store = await openVault(this.io, PLUGIN_VAULT_DIR);
       // PG 정본 (#63) — 정본은 사용자 PG: 시작 시 적재가 로컬 사본(graph.sqlite·registry.yml)을
       // 덮는다 (정본 승). 적재 실패는 안전 정지 — 로컬 사본으로 쓰기 작업을 잇지 않는다 (AC5).
@@ -313,17 +327,21 @@ export default class OntoFlowPlugin extends Plugin {
           new Notice(fmt(P.inboxDrainFailed, { msg: (e as Error).message }));
         }
       }
+      // 처음 여는 기기는 vault 가 덜 내려왔을 수 있다 — 묵은 공유 표시의 정리는 다음 시작이 한다.
+      const hadHistory = Object.keys((await loadCollectState(this.io, PLUGIN_VAULT_DIR)).files).length > 0;
       // 따라잡기 (ISSUE-451) — observed(재독 원문)가 꺼진 동안의 블록 편집을 승격에 싣는다:
       // changes 만 넘기던 때는 블록만 고친 노트가 산출 0 으로 끝나 다음 재투영에 되덮였다.
       // PG 모드는 되감기가 먼저다 (ISSUE-939) — 지난 세션이 반영 못 하고 끝났으면(409·전송 실패·
       // 중단) PG 가 방금 작업본을 덮었으니, 장부의 경로를 되감아 따라잡기가 다시 줍게 한다.
       if (this.settings.canonical === "pg") {
         const batch = await rewindAndCatchUp(this.io, PLUGIN_VAULT_DIR, this.reader());
-        await this.processChanges(batch.changes, batch.observed, { alreadyHeld: batch.alreadyHeld });
+        await this.processChanges(batch.changes, batch.observed, { alreadyHeld: batch.alreadyHeld, vacated: batch.vacated });
       } else {
         const { changes, observed } = await catchUp(this.io, PLUGIN_VAULT_DIR, this.reader());
         await this.processChanges(changes, observed);
       }
+      if (hadHistory) await this.clearStaleShares();
+      await this.backfillLinks();
     } catch (e) {
       this.store = this.settings.canonical === "pg" ? null : this.store; // 반쪽 연결 0
       new Notice(fmt(P.startFailed, { msg: (e as Error).message }));
@@ -331,6 +349,20 @@ export default class OntoFlowPlugin extends Plugin {
     // 시작 중 적체된 이벤트 (#439 ①) — store 가 섰으면 지금 비우고, 못 섰으면 대기 안내가 선다.
     await this.flushEvents();
     await this.collectSources(false);
+  }
+
+  // 옛 판이 떠난 경로에 남긴 공유 표시 · 관계의 정리 (ISSUE-1409) — 거둘 것이 없는 시작에서 끝난다: 반영이 실패하면 PG 가 표시를 되살리므로
+  // 거둔 그 시작에 「끝」을 적지 않는다.
+  private async clearStaleShares(): Promise<void> {
+    if (this.settings.staleSharesCleared || this.store === null) return;
+    const { unshared, lost } = await clearMissingNotes(this.store, this.reader());
+    if (unshared.length === 0 && lost === 0) {
+      this.settings.staleSharesCleared = true;
+      await this.saveSettings();
+      return;
+    }
+    await this.persistCanonical({ redo: async (store) => void (await clearMissingNotes(store, this.reader())) });
+    if (unshared.length > 0) new Notice(fmt(P.sharesDropped, { n: unshared.length }), 10000);
   }
 
   // PG 정본 반영 (#63) — 변경을 일으킨 호출자가 끝에서 부른다. 409(rev 가드)는 다른 자리(허브의
@@ -356,7 +388,11 @@ export default class OntoFlowPlugin extends Plugin {
         this.canonicalRev,
         async (store, batch) => {
           this.store = store; // 재적재본 — 재처리는 이 작업본 위에서 돈다
-          await this.processChanges(batch.changes, batch.observed, { alreadyHeld: batch.alreadyHeld, persist: false });
+          await this.processChanges(batch.changes, batch.observed, {
+            alreadyHeld: batch.alreadyHeld,
+            vacated: batch.vacated,
+            persist: false,
+          });
           // 이 반영을 부른 행동(공유·검토)도 재적재에 덮였다 — 원래 순서대로 수집분 뒤에 다시 세운다.
           if (opts.redo !== undefined) await opts.redo(store);
         },
@@ -672,10 +708,11 @@ export default class OntoFlowPlugin extends Plugin {
   private async processChanges(
     changes: CollectedChange[],
     observed?: readonly ObservedNote[],
-    opts: { alreadyHeld?: ReadonlySet<string>; persist?: boolean } = {},
+    opts: { alreadyHeld?: ReadonlySet<string>; vacated?: readonly string[]; persist?: boolean } = {},
   ): Promise<void> {
     if (this.store === null) return;
-    const touched = touchedPaths(changes, observed ?? []);
+    const vacated = opts.vacated ?? [];
+    const touched = [...touchedPaths(changes, observed ?? []), ...vacated];
     // 작업본에 아무것도 서지 않는 길 — 되감을 것이 없으니 장부를 걷는다 (ISSUE-939, PG 모드만).
     const settleUntouched = async (): Promise<void> => {
       if (this.settings.canonical === "pg") await settleRewind(this.io, PLUGIN_VAULT_DIR, touched);
@@ -691,9 +728,13 @@ export default class OntoFlowPlugin extends Plugin {
     for (const o of observed ?? []) {
       if ((await promoteProjectionEdits(this.store, registry, o.path, o.content)) !== null) promoted = true;
     }
-    if (changes.length === 0 && !promoted) return settleUntouched();
-    if (changes.length > 0) {
-      const local = await applyLocal(this.io, PLUGIN_VAULT_DIR, this.store, registry, changes);
+    if (changes.length === 0 && vacated.length === 0 && !promoted) return settleUntouched();
+    if (changes.length > 0 || vacated.length > 0) {
+      const local = await applyLocal(this.io, PLUGIN_VAULT_DIR, this.store, registry, changes, vacated);
+      // 409 회복의 재처리(persist: false)는 같은 표시를 다시 거두는 것이라 알림을 되풀이하지 않는다.
+      if (local.unshared.length > 0 && opts.persist !== false) {
+        new Notice(fmt(P.sharesDropped, { n: local.unshared.length }), 10000);
+      }
       // 내가 지운 노트 — 소스 노트라도 워크스페이스 투영에서 내 몫으로 걷는다 (ISSUE-939).
       if (this.settings.workspaceId !== null) for (const note of local.retractedNotes) this.workspaceRetracted.add(note);
       // 되감아 다시 주운 디프가 이미 보류 큐에 있으면(영구 보류 #852 포함) 다시 보내지 않는다 —
@@ -768,7 +809,7 @@ export default class OntoFlowPlugin extends Plugin {
   }
 
   // 자동 재시도 예약 (ISSUE-850) — 한 번에 하나만, 자동분이 소진되면 걸지 않는다(수동 커맨드 몫).
-  private scheduleHeldAutoRetry(): void {
+  scheduleHeldAutoRetry(): void {
     if (this.heldRetryTimer !== null) return;
     const delay = HELD_AUTO_RETRY_DELAYS_MS[this.heldRetryCount];
     if (delay === undefined) return;
@@ -780,28 +821,31 @@ export default class OntoFlowPlugin extends Plugin {
   }
 
   private async retryHeld(auto = false): Promise<void> {
-    if (this.store === null) return;
-    const items = await takeHeld(this.io, PLUGIN_VAULT_DIR);
-    if (items.length === 0) {
-      this.heldRetryCount = 0;
-      if (!auto) new Notice(P.noHeld); // 자동 재시도의 빈 큐는 무음이다 — 알림 소음 0 (ISSUE-850)
-      return;
-    }
-    const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
+    if (this.store === null || this.retryingHeld) return; // 큐는 끝난 뒤에 걷힌다 — 겹치면 같은 몫을 두 번 보낸다
+    this.retryingHeld = true;
+    let count = 0;
     try {
-      const r = await sendToHub(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), items);
+      const { items } = await loadHoldQueue(this.io, PLUGIN_VAULT_DIR);
+      count = items.length;
+      if (count === 0) {
+        this.heldRetryCount = 0;
+        if (!auto) new Notice(P.noHeld); // 자동 재시도의 빈 큐는 무음이다 — 알림 소음 0 (ISSUE-850)
+        return;
+      }
+      const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
+      const { sent, dispatch: r } = await sendHeld(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), items);
       const persisted = await this.persistCanonical();
       this.surfaceBillingNotices(r.notices);
       if (persisted.reloaded) {
         // 반영 전에 409 재적재가 작업본을 갈았다 (ISSUE-939) — 이 재시도의 추출분도 함께 사라졌다.
-        // 되감기는 수집 상태의 몫만 다시 줍고 보류 큐는 모르니, 전부 보류 큐로 되돌린다(같은 달 무소비).
-        await holdForLater(this.io, PLUGIN_VAULT_DIR, items);
+        // 큐를 걷지 않았으니 그대로 다시 보낸다(같은 달 무소비).
         this.scheduleHeldAutoRetry();
         return;
       }
-      // 재시도 응답의 held 도 같은 유실 경로다 (ISSUE-850) — 되돌리고, 자동분이 남았으면 다시 건다.
-      const reheld = await reholdFromDispatch(this.io, PLUGIN_VAULT_DIR, items, r.held);
-      if (items.length - reheld > 0) new Notice(fmt(P.heldProcessed, { n: items.length - reheld, added: r.patch.added }));
+      // 재시도 응답의 held 도 같은 유실 경로다 (ISSUE-850) — 큐에 남기고, 자동분이 남았으면 다시 건다.
+      const reheld = await settleHeld(this.io, PLUGIN_VAULT_DIR, sent, r.held);
+      if (sent.length - reheld > 0) new Notice(fmt(P.heldProcessed, { n: sent.length - reheld, added: r.patch.added }));
+      if (sent.length < count) new Notice(fmt(P.heldWalletRest, { n: count - sent.length }), 10000); // 지갑이 다 받지 못했다
       if (reheld > 0) {
         new Notice(fmt(P.extractionHeld, { n: reheld }));
         this.scheduleHeldAutoRetry();
@@ -809,9 +853,40 @@ export default class OntoFlowPlugin extends Plugin {
         this.heldRetryCount = 0;
       }
     } catch (e) {
-      await holdForLater(this.io, PLUGIN_VAULT_DIR, items); // 실패분은 되돌린다
-      this.surfaceHold(e, items.length); // 재시도 실패도 같은 표면 — 402 는 사유가 선다 (ISSUE-362)
+      this.surfaceHold(e, count); // 큐는 그대로다. 재시도 실패도 같은 표면 — 402 는 사유가 선다 (ISSUE-362)
       if (!(e instanceof HubClientError && e.status === 402)) this.scheduleHeldAutoRetry();
+    } finally {
+      this.retryingHeld = false;
+    }
+  }
+
+  // 관계 없는 노트 다시 추출 — 사용자가 부를 때만 선다(크레딧이 든다).
+  private async reextractBareNotes(): Promise<void> {
+    if (this.store === null) {
+      new Notice(P.dbNotOpen);
+      return;
+    }
+    try {
+      const queued = await holdBareNotes(this.io, PLUGIN_VAULT_DIR, this.store);
+      if (queued === null) new Notice(P.indexFirst);
+      else if (queued === 0) new Notice(P.noBareNotes);
+      else await this.retryHeld();
+    } catch (e) {
+      new Notice(fmt(P.collectFailed, { msg: (e as Error).message }));
+    }
+  }
+
+  // 옛 첫 색인이 세우지 않은 위키링크 보충 — 정본마다 한 번, 엔진 0 · 크레딧 0.
+  private async backfillLinks(): Promise<void> {
+    if (this.store === null) return;
+    try {
+      const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
+      const filled = await backfillVaultLinks(this.io, PLUGIN_VAULT_DIR, this.store, registry);
+      if (filled === null) return;
+      await this.persistCanonical(); // 표식이 그래프와 함께 간다 — 반영이 꺾이면 다음 시작이 다시 채운다
+      if (filled.bare > 0) new Notice(fmt(P.bareNotesFound, { n: filled.bare }), 15000);
+    } catch (e) {
+      new Notice(fmt(P.collectFailed, { msg: (e as Error).message })); // 보충 실패가 시작을 막지 않는다
     }
   }
 
@@ -950,16 +1025,18 @@ class OnboardingModal extends Modal {
                 registry,
                 this.plugin.extractor(),
                 new Date().toISOString(),
-                // 기존 별칭·분리 판정을 재색인 정규화에 싣는다 (#47) — 정본이 아직 없으면 생략
-                this.plugin.store === null ? undefined : loadDictionary(this.plugin.store),
+                () => this.plugin.store,
               );
               this.plugin.store = result.store; // 재색인은 정본 원자 교체 — 열린 핸들을 바꾼다
+              // PG 정본이면 지금 민다 — 재시작은 PG 로 로컬 사본을 덮으므로, 밀지 않으면 색인이 통째로 사라진다.
+              await this.plugin.persistCanonical({ redo: result.apply });
+              if (result.held.some((h) => h.permanent !== true)) this.plugin.scheduleHeldAutoRetry();
               new Notice(
                 fmt(P.initialIndexDone, { n: result.total }) +
                   (result.held.length > 0 ? fmt(P.initialIndexHeldSuffix, { n: result.held.length }) : ""),
               );
             } catch (e) {
-              new Notice(fmt(P.indexFailed, { msg: (e as Error).message }));
+              new Notice(e instanceof IndexAllHeldError ? P.indexAllHeld : fmt(P.indexFailed, { msg: (e as Error).message }));
             }
             await this.render();
           }),

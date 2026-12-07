@@ -29,6 +29,13 @@ export const LINEAR_ALLOWED_SCOPES = ["read"] as const;
  * write·delete 급은 요청 밖이라 즉시 거부다. 앱 등록 때 고른 스코프만 인가된다.
  */
 export const ASANA_ALLOWED_SCOPES = ["tasks:read", "projects:read", "stories:read", "users:read"] as const;
+/** Trello 수집(ISSUE-1385)의 허용 스코프 — 보드 읽기 하나 + refresh 재료. 쓰기 급은 요청 밖이라 즉시 거부다. */
+export const TRELLO_ALLOWED_SCOPES = ["read:board:trello", "offline_access"] as const;
+/**
+ * Microsoft Teams 채널 수집(ISSUE-1404)의 허용 스코프 — 채널 글 · 팀과 채널의 이름 · 나(참여 판정) + refresh 재료.
+ * 전부 위임 권한이라 그 사용자가 볼 수 있는 채널을 넘지 않는다. `ChannelMessage.Read.All` 은 고객사 관리자 승인이 필요하다.
+ */
+export const TEAMS_ALLOWED_SCOPES = ["offline_access", "ChannelMessage.Read.All", "Team.ReadBasic.All", "Channel.ReadBasic.All", "User.Read"] as const;
 /** GitLab 수집(ISSUE-312)의 허용 스코프 — read_api 하나: 쓰기 급(api)은 요청 밖이라 즉시 거부다. */
 export const GITLAB_ALLOWED_SCOPES = ["read_api"] as const;
 

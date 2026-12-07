@@ -408,6 +408,8 @@ export async function applyPatch(
       const excerpt = edgeExcerpt(db, e, s, o);
       if (existing) {
         if (existing.by === "user" && e.by === "auto") {
+          // 사람이 정한 값은 그대로 두되, 노트가 이 관계를 다시 말하니 출처는 돌아왔다 (ISSUE-1409).
+          db.run("UPDATE edges SET src_lost = 0 WHERE id = ?", [existing.id as string]);
           result.skipped++;
           continue;
         }
@@ -488,19 +490,65 @@ export function autoFallbackEdge(
   return row ? { confidence: Number(row.confidence), origin: row.origin as EdgeWrite["src"]["origin"] } : null;
 }
 
-// 노트 삭제 — 그 노트 출처의 by:auto 는 철회, by:user 는 출처 소실 표시로 보존한다 (이슈 AC3).
-export async function retractNote(store: GraphStore, notePath: string): Promise<void> {
+/** 노트가 경로를 떠났다 — `to` 는 이름을 바꿔 간 새 경로, null 은 삭제다. */
+export interface NoteDeparture {
+  from: string;
+  to: string | null;
+}
+
+/**
+ * 노트가 떠난 경로를 순서대로 비운다 (ISSUE-1409) — 관계와 공유 표시가 경로에 붙어 있어, 남으면 그 경로의
+ * 새 노트가 옛 노트의 것을 물려받는다.
+ * 삭제: by:auto 는 철회, by:user 는 출처 소실 표시로 보존한다 (이슈 AC3). 공유 표시는 지운다.
+ * 이름 변경: 관계는 새 경로로 옮긴다. 위키링크의 자동 관계는 주어가 노트 이름이라 걷고, 수집이 새 이름으로
+ * 다시 올린다. 이미 출처를 잃은 관계는 떠난 노트의 것이 아니라 그대로 둔다.
+ */
+export async function departNotes(store: GraphStore, departures: readonly NoteDeparture[]): Promise<void> {
+  if (departures.length === 0) return;
   const db = store.db;
   db.exec("BEGIN");
   try {
-    db.run("DELETE FROM edges WHERE src_note = ? AND by = 'auto'", [notePath]);
-    db.run("UPDATE edges SET src_lost = 1 WHERE src_note = ? AND by = 'user'", [notePath]);
+    for (const { from, to } of departures) {
+      db.run("DELETE FROM shares WHERE kind = 'note' AND ref = ?", [from]);
+      if (to === null) {
+        db.run("DELETE FROM edges WHERE src_note = ? AND by = 'auto'", [from]);
+        db.run("UPDATE edges SET src_lost = 1 WHERE src_note = ? AND by = 'user'", [from]);
+        continue;
+      }
+      db.run("DELETE FROM edges WHERE src_note = ? AND by = 'auto' AND origin = 'wikilink'", [from]);
+      // 새 경로에 같은 관계가 이미 있으면 사람이 정한 쪽이 남는다.
+      db.run(
+        `DELETE FROM edges WHERE src_note = ? AND by = 'auto' AND EXISTS (
+           SELECT 1 FROM edges m WHERE m.src_note = ? AND m.by = 'user' AND m.src_lost = 0
+             AND m.s = edges.s AND m.v = edges.v AND m.o = edges.o)`,
+        [to, from],
+      );
+      db.run("UPDATE OR IGNORE edges SET src_note = ? WHERE src_note = ? AND src_lost = 0", [to, from]);
+      db.run("DELETE FROM edges WHERE src_note = ? AND src_lost = 0", [from]);
+    }
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
     throw e;
   }
   await persist(store);
+}
+
+/** 노트 삭제 하나. */
+export const retractNote = (store: GraphStore, notePath: string): Promise<void> =>
+  departNotes(store, [{ from: notePath, to: null }]);
+
+/** `gone` 이 참인 출처 노트의 관계에 출처 소실을 표시한다 — 지우지 않고 공유에서만 뺀다. 새로 표시한 수를 돌려준다. */
+export async function markSourceLost(store: GraphStore, gone: (note: string) => boolean): Promise<number> {
+  const rows = store.db.exec("SELECT DISTINCT src_note FROM edges WHERE src_note IS NOT NULL AND src_lost = 0");
+  const notes = (rows[0]?.values ?? []).map((r) => String(r[0])).filter(gone);
+  let marked = 0;
+  for (const note of notes) {
+    store.db.run("UPDATE edges SET src_lost = 1 WHERE src_note = ? AND src_lost = 0", [note]);
+    marked += store.db.getRowsModified();
+  }
+  if (marked > 0) await persist(store);
+  return marked;
 }
 
 /**
@@ -612,16 +660,47 @@ export async function upsertFileNode(store: GraphStore, path: string, name: stri
   await persist(store);
 }
 
-// 재색인 — 빈 작업본을 채운 뒤 정본을 원자 교체하고 버전을 meta 에 박는다 (이슈 AC7).
+/**
+ * 아직 없는 관계만 — 같은 논리 키의 엣지가 이미 있거나, 사람이 그 쌍의 관계를 정해 둔(`by:user`) 것은 뺀다.
+ * 위키링크를 전문에서 다시 세울 때 사람이 고른 동사 옆에 「연관」이 되살아나지 않게 한다. 읽기뿐이다.
+ */
+export function missingEdges(store: GraphStore, edges: readonly EdgeWrite[]): EdgeWrite[] {
+  return edges.filter((e) => {
+    const s = resolveNodeId(store.db, e.s.trim());
+    const o = resolveNodeId(store.db, e.o.trim());
+    if (s === null || o === null) return true;
+    return (
+      one(store.db, "SELECT id FROM edges WHERE s = ? AND o = ? AND (by = 'user' OR (v = ? AND src_note IS ?)) LIMIT 1", [
+        s,
+        o,
+        e.v,
+        e.src.note,
+      ]) === null
+    );
+  });
+}
+
+/** 추출이나 사람이 세운 관계가 하나라도 있는 출처 노트 — 위키링크만 있는 노트는 들지 않는다. */
+export function notesWithRelations(store: GraphStore): Set<string> {
+  const rows = store.db.exec(
+    "SELECT DISTINCT src_note FROM edges WHERE src_note IS NOT NULL AND (origin <> 'wikilink' OR by = 'user')",
+  );
+  return new Set((rows[0]?.values ?? []).map((r) => String(r[0])));
+}
+
+// 재색인 — 작업본을 채운 뒤 정본을 원자 교체하고 버전을 meta 에 박는다 (이슈 AC7). 작업본은 빈
+// 것이 기본이고, `from` 을 주면 그 정본의 사본이다 — 사람의 판단을 지고 가는 재색인이 쓴다.
 export async function rebuild(
   io: FileIo,
   vaultDir: string,
   versions: { registry: number; prompt: string },
   fill: (work: GraphStore) => Promise<void> | void,
+  from: GraphStore | null = null,
 ): Promise<GraphStore> {
   const SQL = await loadSqlJs();
   const home = await resolveHome(io, vaultDir); // 지정 홈 소실이면 여기서 선다 — 재색인도 홈을 되살리지 않는다
-  const work: GraphStore = { db: newDb(SQL), io, path: null };
+  const db = from === null ? newDb(SQL) : addAdditive(new SQL.Database(from.db.export()));
+  const work: GraphStore = { db, io, path: null };
   await fill(work);
   work.db.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('registry_version', ?)", [
     String(versions.registry),
@@ -797,6 +876,19 @@ export async function retractShare(store: GraphStore, kind: ShareKind, ref: stri
   }
   store.db.run("DELETE FROM shares WHERE kind = ? AND ref = ?", [kind, ref]);
   await persist(store);
+}
+
+/**
+ * 노트가 떠난 경로의 공유 표시를 지운다 — 표시가 없는 경로는 무연산이고, 실제로 지운 경로를 돌려준다.
+ * 사용자의 철회(`retractShare`)와 달리 수집이 부르는 정리라 부재가 오류가 아니다.
+ */
+export async function dropNoteShares(store: GraphStore, paths: Iterable<string>): Promise<string[]> {
+  const gone = new Set(paths);
+  const dropped = listShares(store).flatMap((s) => (s.kind === "note" && gone.has(s.ref) ? [s.ref] : []));
+  if (dropped.length === 0) return [];
+  for (const ref of dropped) store.db.run("DELETE FROM shares WHERE kind = 'note' AND ref = ?", [ref]);
+  await persist(store);
+  return dropped;
 }
 
 export function listShares(store: GraphStore): ShareRecord[] {

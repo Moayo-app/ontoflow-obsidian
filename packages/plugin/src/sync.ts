@@ -12,6 +12,7 @@ import {
   isReportDue,
   isSourceNotePath,
   journalRewind,
+  loadRewindJournal,
   rewindCollectState,
   settleRewind,
   findGaps,
@@ -25,7 +26,6 @@ import {
   collectDelete,
   collectRename,
   collectWrite,
-  drainHold,
   enqueueHold,
   enqueueMerges,
   enqueueTypings,
@@ -45,6 +45,11 @@ import {
   saveSynthesisState,
   synthesisInputFor,
   writeSynthesisNote,
+  missingEdges,
+  notesWithRelations,
+  retractExtracted,
+  wholeNoteChange,
+  wikilinkAddsOf,
   collectProjectionEdits,
   parseProjection,
   projectionDataFor,
@@ -53,7 +58,15 @@ import {
   recordAliases,
   recordIndexProgress,
   resolveHome,
-  retractNote,
+  dropNoteShares,
+  listShares,
+  departNotes,
+  departReview,
+  departuresOf,
+  markSourceLost,
+  settleChanges,
+  type NoteDeparture,
+  vacatedPaths,
   saveCollectState,
   saveHoldQueue,
   saveOnboarding,
@@ -68,7 +81,6 @@ import {
   type GraphStore,
   type HeldNote,
   type MergeProposal,
-  type NormalizationDictionary,
   type PromotionCandidate,
   type PatchResult,
   type Registry,
@@ -120,9 +132,9 @@ export async function collectEvents(
           : collectDelete(state, event.path);
     if (change !== null) changes.push(change);
   }
-  if (prior !== null) await journalRewind(io, vaultDir, prior, state); // 장부가 상태보다 먼저 (ISSUE-939)
+  if (prior !== null) await journalRewind(io, vaultDir, prior, state, changes); // 장부가 상태보다 먼저 (ISSUE-939)
   await saveCollectState(io, vaultDir, state);
-  return changes;
+  return settleChanges(changes);
 }
 
 // 이벤트 하나 — 묶음의 특수형. 산출이 없으면(무변·비대상) null 이다.
@@ -200,7 +212,7 @@ export async function catchUp(
     observed.push({ path, content: await reader.read(path) });
   }
   // 저장은 재독 뒤에 — 재독이 중간에 던지면 상태도 안 선다: 다음 시작이 같은 변경을 다시 줍는다.
-  if (prior !== null) await journalRewind(io, vaultDir, prior, state); // 장부가 상태보다 먼저 (ISSUE-939)
+  if (prior !== null) await journalRewind(io, vaultDir, prior, state, changes); // 장부가 상태보다 먼저 (ISSUE-939)
   await saveCollectState(io, vaultDir, state);
   return { changes, observed };
 }
@@ -275,6 +287,8 @@ export interface RewoundBatch {
    * 결정론이라 다시 보내면 같은 보류를 또 낸다.
    */
   alreadyHeld: Set<string>;
+  /** 이 창에서 노트가 떠난 경로 — 순변경이 「수정」이나 무변으로 보여도 공유 표시를 거둔다. */
+  vacated: string[];
 }
 
 /** 보낼 몫 — 보류 큐가 이미 쥔 디프는 뺀다 (재전송 0 · ISSUE-939). */
@@ -295,7 +309,7 @@ export async function rewindAndCatchUp(io: FileIo, vaultDir: string, reader: Vau
   const alreadyHeld = new Set(
     changes.filter((c) => c.diff !== null && queued.has(`${c.note}\u0000${c.diff}`)).map((c) => c.note),
   );
-  return { changes, observed, alreadyHeld };
+  return { changes, observed, alreadyHeld, vacated: (await loadRewindJournal(io, vaultDir)).vacated ?? [] };
 }
 
 export interface CanonicalFlushResult {
@@ -339,7 +353,7 @@ export async function flushPgCanonicalWithRewind(
       store = handle.store;
       rev = handle.rev;
       const batch = await rewindAndCatchUp(io, vaultDir, reader);
-      for (const p of touchedPaths(batch.changes, batch.observed)) toSettle.add(p);
+      for (const p of [...touchedPaths(batch.changes, batch.observed), ...batch.vacated]) toSettle.add(p);
       await reprocess(store, batch);
     } catch (e) {
       return { store, rev, reloads, error: e };
@@ -557,6 +571,8 @@ const zeroPatch = (): PatchResult => ({ added: 0, updated: 0, skipped: 0, retrac
 export interface LocalEffects {
   patch: PatchResult;
   retractedNotes: string[];
+  /** 노트가 지워지거나 이름이 바뀌어 공유 표시를 거둔 경로 — 호출자가 알린다. */
+  unshared: string[];
   typingsQueued: number;
 }
 
@@ -583,6 +599,36 @@ export async function promoteProjectionEdits(
   return applyPatch(store, registry, edits);
 }
 
+/**
+ * 이미 남은 것의 정리 (ISSUE-1409) — vault 에 없는 노트의 공유 표시를 거두고, 그 노트의 관계는 출처 소실로 표시해
+ * 공유에서만 뺀다(소스 노트는 vault 파일이 아니라 빼고 본다). 이 판 이전에는 노트를 지우거나 이름을 바꿔도 표시가
+ * 남았고, 이름을 바꾼 노트의 관계는 옛 경로에 남았다. ⚠️ 이미 같은 경로에 새 노트가 선 것은 구별할 수 없어 남는다.
+ * 아직 안 내려온 노트를 잘못 보았어도, 그 노트가 오면 수집이 같은 관계를 다시 말해 출처가 돌아온다.
+ */
+export async function clearMissingNotes(store: GraphStore, reader: VaultReader): Promise<{ unshared: string[]; lost: number }> {
+  const present = new Set((await reader.list()).map((f) => f.path));
+  if (present.size === 0) return { unshared: [], lost: 0 }; // 빈 목록은 vault 가 아직 안 선 것일 수 있다
+  const gone = (note: string): boolean => !isSourceNotePath(note) && !present.has(note);
+  const unshared = await dropNoteShares(
+    store,
+    listShares(store).flatMap((s) => (s.kind === "note" && gone(s.ref) ? [s.ref] : [])),
+  );
+  return { unshared, lost: await markSourceLost(store, gone) };
+}
+
+/** 보류 큐도 떠난 경로를 비운다 — 재시도의 추출 결과가 옛 경로에 쓰이지 않게. 지운 노트의 몫은 보내지 않는다. */
+async function departQueues(io: FileIo, vaultDir: string, departures: readonly NoteDeparture[]): Promise<void> {
+  const hold = await loadHoldQueue(io, vaultDir);
+  if (hold.items.length > 0) {
+    let items = hold.items;
+    for (const { from, to } of departures) {
+      items = items.flatMap((c) => (c.note !== from ? [c] : to === null ? [] : [{ ...c, note: to }]));
+    }
+    await saveHoldQueue(io, vaultDir, { ...hold, items });
+  }
+  await saveReviewQueue(io, vaultDir, departReview(await loadReviewQueue(io, vaultDir), departures));
+}
+
 // 허브 없이 끝나는 효과 — 철회·위키링크 폴백 엣지·타이핑 제안. 수집 직후 항상 돈다.
 export async function applyLocal(
   io: FileIo,
@@ -590,19 +636,20 @@ export async function applyLocal(
   store: GraphStore,
   registry: Registry,
   collected: readonly CollectedChange[],
+  vacated: readonly string[] = [],
 ): Promise<LocalEffects> {
+  const unshared = await dropNoteShares(store, [...vacatedPaths(collected), ...vacated]);
   // 소스 메타 줄 해석 (ISSUE-856) — 확정 원문은 그 동사로 직발행(타이핑 제안 0), 미확정은 현행
   // 폴백 + 원문 관측. 허브 당김(pull.ts)과 같은 함수다 — 결정론 · 엔진 0 · 크레딧 0.
   const { changes, observations } = resolveSourceMeta(collected, registry);
-  const retractedNotes: string[] = [];
-  for (const c of changes) {
-    if (c.kind === "deleted") {
-      await retractNote(store, c.note);
-      retractedNotes.push(c.note);
-    }
-  }
+  // 떠난 경로를 먼저 비우고 새 관계를 올린다 — 올릴 것은 전부 지금 서 있는 노트의 것이다(settleChanges).
+  const departures = departuresOf(changes);
+  await departNotes(store, departures);
+  if (departures.length > 0) await departQueues(io, vaultDir, departures);
+  const retractedNotes = departures.flatMap((d) => (d.to === null ? [d.from] : []));
   const add = changes.flatMap((c) => c.wikilinkAdds);
-  const retract = changes.flatMap((c) => c.wikilinkRetracts);
+  // 이름 변경의 옛 링크는 departNotes 가 이미 걷었다 — 여기서 또 걷으면 옛 경로에 새로 선 노트의 링크가 지워진다.
+  const retract = changes.flatMap((c) => (c.renamedFrom === undefined ? c.wikilinkRetracts : []));
   const patch =
     add.length + retract.length > 0 ? await applyPatch(store, registry, { add, retract }) : zeroPatch();
   const typings = changes.flatMap((c) => c.typingProposals);
@@ -610,7 +657,7 @@ export async function applyLocal(
     const queue = await loadReviewQueue(io, vaultDir);
     await saveReviewQueue(io, vaultDir, observeVerbs(enqueueTypings(queue, typings), observations));
   }
-  return { patch, retractedNotes, typingsQueued: typings.length };
+  return { patch, retractedNotes, unshared, typingsQueued: typings.length };
 }
 
 export interface HubDispatch {
@@ -768,19 +815,97 @@ export async function reholdFromDispatch(
   return toHold.length;
 }
 
-// 보류분을 비워 돌려준다 — 재시도 실패 시 되돌리는 것(다시 holdForLater)은 호출자 몫이다.
-export async function takeHeld(io: FileIo, vaultDir: string): Promise<CollectedChange[]> {
-  const { queue, items } = drainHold(await loadHoldQueue(io, vaultDir));
-  await saveHoldQueue(io, vaultDir, queue);
-  return items;
+/**
+ * 보류분 재시도. 큐는 결과가 정본에 선 뒤에 `settleHeld` 가 걷는다 — 먼저 비우면 보내는 중에 앱이
+ * 닫힌 몫이 사라진다. 지갑은 묶음 단위로 거절하므로(402) 앞쪽 절반씩 줄여 들어가는 만큼 보낸다:
+ * 그러지 않으면 첫 색인 보류가 지갑보다 많은 무료 계정의 큐는 한 건도 나가지 못한다.
+ */
+export async function sendHeld(
+  io: FileIo,
+  vaultDir: string,
+  store: GraphStore,
+  registry: Registry,
+  hub: Extractor,
+  items: readonly CollectedChange[],
+): Promise<{ sent: CollectedChange[]; dispatch: HubDispatch }> {
+  for (let n = items.length; ; n = Math.floor(n / 2)) {
+    const sent = items.slice(0, n);
+    try {
+      return { sent, dispatch: await sendToHub(io, vaultDir, store, registry, hub, sent) };
+    } catch (e) {
+      if (n <= 1 || !(e instanceof HubClientError && e.status === 402)) throw e;
+    }
+  }
+}
+
+/** 보낸 몫을 큐에서 걷는다. 다시 보류된 노트는 뒤로 남는다. 돌려주는 수는 다시 보류된 건수다. */
+export async function settleHeld(
+  io: FileIo,
+  vaultDir: string,
+  sent: readonly CollectedChange[],
+  held: readonly HeldNote[],
+): Promise<number> {
+  const key = (c: CollectedChange) => `${c.note}\u0000${c.diff ?? ""}`;
+  const done = new Set(sent.map(key)); // 자리가 아니라 내용으로 — 보내는 동안 큐가 자랄 수 있다
+  const queue = await loadHoldQueue(io, vaultDir);
+  await saveHoldQueue(io, vaultDir, { ...queue, items: queue.items.filter((c) => !done.has(key(c))) });
+  return reholdFromDispatch(io, vaultDir, sent, held);
 }
 
 // ---- 최초 색인 (S1 의 끝) — vault 전량 → 재색인 API2 → 정본 원자 교체 (AC10 경로) ----
+
+/** 정본 meta 의 표식 — vault 위키링크가 전량 관계로 섰다. 그래프와 같은 저장에 실려 PG 정본에도 따라간다. */
+const VAULT_LINKS_META = "vault_links";
+
+const markVaultLinks = (store: GraphStore): void => {
+  store.db.run("INSERT OR REPLACE INTO meta(key, value) VALUES (?, '1')", [VAULT_LINKS_META]);
+};
+
+type CollectedFiles = Awaited<ReturnType<typeof loadCollectState>>["files"];
+
+/**
+ * 노트 전문의 위키링크 가운데 아직 없는 것을 관계로 세운다. 사람이 정한 관계는 지나간다(missingEdges).
+ * 타이핑 카드가 있는 링크는 증분이 이미 다룬 것이라, 지금 없으면 사람이 지운 것이다 — 되살리지 않는다.
+ * 카드는 새로 세우지 않는다: vault 의 링크 수만큼 검토함이 한꺼번에 찬다(#90 의 첫 색인 부하 그대로).
+ */
+async function addMissingLinks(
+  io: FileIo,
+  vaultDir: string,
+  store: GraphStore,
+  registry: Registry,
+  files: CollectedFiles,
+): Promise<number> {
+  const key = (s: string, o: string, note: string | null) => [s, o, note].join("\u0000");
+  const handled = new Set((await loadReviewQueue(io, vaultDir)).typings.map((t) => key(t.s, t.o, t.note)));
+  const links = Object.entries(files)
+    .flatMap(([note, f]) => wikilinkAddsOf(note, f.body))
+    .filter((e) => !handled.has(key(e.s, e.o, e.src.note)));
+  markVaultLinks(store); // 아래 저장 한 번에 관계와 표식이 함께 선다
+  return (await applyPatch(store, registry, { add: missingEdges(store, links), retract: [] })).added;
+}
+
+/** 전 노트가 보류다 — 색인이 서지 않았다. 완료로 찍으면 무료 「최초 색인 1회」 대신 크레딧으로 다시 보내게 된다. */
+export class IndexAllHeldError extends Error {
+  constructor(readonly held: number) {
+    super(`노트 ${held}건이 전부 보류됐다`);
+    this.name = "IndexAllHeldError";
+  }
+}
+
+/** 지난 세션이 첫 색인 도중에 끝났으면 시작 전으로 돌린다 — 표식이 남으면 「색인 시작」이 영영 안 열린다. */
+export async function resetInterruptedIndex(io: FileIo, vaultDir: string): Promise<boolean> {
+  const state = await loadOnboarding(io, vaultDir);
+  if (state.indexing === null || state.completedAt !== null) return false;
+  await saveOnboarding(io, vaultDir, abortInitialIndex(state));
+  return true;
+}
 
 export interface InitialIndexResult {
   store: GraphStore;
   total: number;
   held: HeldNote[];
+  /** 같은 결과를 다른 작업본에 세운다 — PG 반영이 409 로 재적재됐을 때의 다시 하기. */
+  apply: (work: GraphStore) => Promise<void>;
 }
 
 export async function runInitialIndex(
@@ -790,8 +915,11 @@ export async function runInitialIndex(
   registry: Registry,
   hub: Extractor,
   now: string,
-  /** 기존 정본의 별칭 사전 — 재색인 정규화의 입력. 새 vault 면 생략한다 (#47). */
-  dictionary?: NormalizationDictionary,
+  /**
+   * 지금 열린 정본 — 별칭 사전(#47)의 출처이자 교체본의 바탕이다: 사람이 정한 관계·별칭과 다른 소스의
+   * 관계는 그대로 가고, 새로 추출한 노트의 자동 관계만 바뀐다. 추출이 길어 교체 시점에 다시 읽는다.
+   */
+  current: () => GraphStore | null = () => null,
 ): Promise<InitialIndexResult> {
   // AC2 — 동의(와 선행 단계) 전이면 수집 적재조차 시작하지 않는다: 관문을 먼저 지난다.
   // (전이 자체는 노트 수가 확정된 뒤 실제 수로 다시 한다 — 여기서는 관문 판정만 빌린다.)
@@ -813,29 +941,94 @@ export async function runInitialIndex(
   await saveOnboarding(io, vaultDir, onboarding);
 
   try {
+    const before = current();
     const res = await hub.extractReindex({
       registry,
       notes,
-      ...(dictionary === undefined ? {} : { dictionary }),
+      ...(before === null ? {} : { dictionary: loadDictionary(before) }),
     });
-    const store = await rebuild(io, vaultDir, res.versions, async (work) => {
-      await applyPatch(work, registry, { add: res.edges, retract: [] });
-    });
+    const heldNotes = new Set(res.held.map((h) => h.note));
+    if (notes.length > 0 && notes.every((n) => heldNotes.has(n.note)) && res.held.some((h) => h.permanent !== true)) {
+      throw new IndexAllHeldError(notes.length);
+    }
+    // 추출이 도는 동안의 편집은 증분이 이미 처리했다 — 지금의 수집 상태로 본다.
+    const { files } = await loadCollectState(io, vaultDir);
+
+    // 보류 큐가 교체보다 먼저다. 사이에 죽으면 정본은 옛것이고 완료 표식이 없어 색인을 다시 돌리며,
+    // 그때 같은 노트의 항목을 갈아 끼워 겹치지 않는다. 거꾸로면 완료된 그래프에서 보류 노트만 사라진다.
+    if (heldNotes.size > 0) {
+      const queue = await loadHoldQueue(io, vaultDir);
+      const requeued = Object.entries(files).flatMap(([note, f]) => (heldNotes.has(note) ? [wholeNoteChange(note, f.body)] : []));
+      await saveHoldQueue(io, vaultDir, { ...queue, items: [...queue.items.filter((c) => !heldNotes.has(c.note)), ...requeued] });
+    }
+
+    const apply = async (work: GraphStore): Promise<void> => {
+      // 보류 노트는 새 결과가 없고, 도는 동안 고친 노트는 증분의 결과가 더 새것이다 — 둘은 걷지 않는다.
+      await retractExtracted(
+        work,
+        (note) => note in seeded.files && !heldNotes.has(note) && files[note]?.body === seeded.files[note]?.body,
+      );
+      const add = res.edges.filter((e) => e.src.note === null || e.src.note in files); // 도는 동안 지운 노트는 뺀다
+      await applyPatch(work, registry, { add, retract: [] });
+      // 별칭이 링크보다 먼저다 — 링크가 별칭 이름으로 노드를 만들면 그 별칭은 충돌로 버려진다.
+      await applyNormalization(io, vaultDir, work, res.aliases, res.merges);
+      await addMissingLinks(io, vaultDir, work, registry, files);
+    };
+    const store = await rebuild(io, vaultDir, res.versions, apply, current());
     if (res.proposals.length > 0) {
       const queue = await loadReviewQueue(io, vaultDir);
       await saveReviewQueue(io, vaultDir, observeVerbs(queue, res.proposals));
     }
-    await applyNormalization(io, vaultDir, store, res.aliases, res.merges); // 별칭은 새 정본에 박는다
     await queuePromotions(io, vaultDir, res.promotions); // 승격 후보 (ISSUE-857) — 최초 색인 길에도 선다
     // 진행률은 한 호출이라 한 번에 닿는다 — 호출 단위 세분화는 허브 조립(#43) 뒤 몫: 재색인
     // 분할은 「최초 색인 1회」 과금 표식·원자 교체 의미론과 함께 움직여야 해 여기서 하지 않는다.
     onboarding = recordIndexProgress(onboarding, notes.length, now);
     await saveOnboarding(io, vaultDir, onboarding);
-    return { store, total: notes.length, held: res.held };
+    return { store, total: notes.length, held: res.held, apply };
   } catch (e) {
     // 실패 원복 (ISSUE-431) — 시작 표식이 남으면 「색인 시작」 버튼이 영구 비활성(막다른 길):
     // 시작 전으로 되돌리고 던진다 — 사유 Notice 와 재시도는 호출자(온보딩 모달) 몫이다.
     await saveOnboarding(io, vaultDir, abortInitialIndex(await loadOnboarding(io, vaultDir)));
     throw e;
   }
+}
+
+// ---- 이미 첫 색인을 마친 사용자 (ISSUE-1411) — 링크는 자동으로 채우고(엔진 0 · 크레딧 0), 노트는 사용자가 부를 때만 다시 보낸다 ----
+
+/**
+ * 추출한 관계가 없는 노트 — 옛 첫 색인이 흘린 보류 노트가 여기 든다. 보류 기록이 남아 있지 않아 원래
+ * 관계가 없는 노트와 가를 수 없고, 다시 보내면 크레딧이 든다: 그래서 자동으로 보내지 않는다.
+ */
+async function bareNotes(io: FileIo, vaultDir: string, store: GraphStore): Promise<CollectedChange[]> {
+  const { files } = await loadCollectState(io, vaultDir);
+  const skip = notesWithRelations(store);
+  for (const c of (await loadHoldQueue(io, vaultDir)).items) skip.add(c.note);
+  return Object.entries(files).flatMap(([note, f]) =>
+    skip.has(note) || f.body.trim() === "" ? [] : [wholeNoteChange(note, f.body)],
+  );
+}
+
+/**
+ * 관계 없는 노트를 보류 큐에 세운다 — 보내는 것은 재시도 길 하나다. 돌려주는 수는 세운 노트 수다.
+ * null = 첫 색인 전이라 세우지 않았다: 동의 전 전송(AC2)과, 무료인 첫 색인 대신 크레딧을 쓰는 일을 막는다.
+ */
+export async function holdBareNotes(io: FileIo, vaultDir: string, store: GraphStore): Promise<number | null> {
+  if ((await loadOnboarding(io, vaultDir)).completedAt === null) return null;
+  const changes = await bareNotes(io, vaultDir, store);
+  if (changes.length > 0) await holdForLater(io, vaultDir, changes);
+  return changes.length;
+}
+
+/** 빠진 위키링크 보충 — 정본마다 한 번. null = 할 일이 없다(첫 색인 전이거나 이미 섰다). */
+export async function backfillVaultLinks(
+  io: FileIo,
+  vaultDir: string,
+  store: GraphStore,
+  registry: Registry,
+): Promise<{ added: number; bare: number } | null> {
+  if ((await loadOnboarding(io, vaultDir)).completedAt === null) return null;
+  if (store.db.exec(`SELECT 1 FROM meta WHERE key = '${VAULT_LINKS_META}'`).length > 0) return null;
+  const { files } = await loadCollectState(io, vaultDir);
+  const added = await addMissingLinks(io, vaultDir, store, registry, files);
+  return { added, bare: (await bareNotes(io, vaultDir, store)).length };
 }

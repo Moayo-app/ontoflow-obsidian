@@ -910,7 +910,7 @@ export async function memosByNotePg(
   notes: readonly string[],
 ): Promise<Map<string, MemoRow>> {
   assertCanonicalSchema(schema);
-  const keys = [...new Set(notes)].filter((n) => n.startsWith("capture:/"));
+  const keys = [...new Set(notes)].filter((n) => n.startsWith("capture:/") || n.startsWith("slack:/"));
   if (keys.length === 0) return new Map();
   await session.transact(ddl(schema));
   const rows = (await session.query(
@@ -934,6 +934,7 @@ export async function deleteMemoPg(session: PgCanonicalSession, schema: string, 
     { sql: `UPDATE ${schema}.canonical_edges SET src_lost = 1, excerpt = NULL WHERE src_note = $1`, params },
     { sql: `DELETE FROM ${schema}.canonical_typing_proposals WHERE note = $1 AND resolved = 0`, params },
     { sql: `DELETE FROM ${schema}.canonical_verb_proposal_pairs WHERE note = $1`, params },
+    { sql: `DELETE FROM ${schema}.canonical_shares WHERE kind = 'note' AND ref = $1`, params },
     { sql: `DELETE FROM ${schema}.canonical_memos WHERE note = $1`, params },
     bumpRev(schema),
   ]);

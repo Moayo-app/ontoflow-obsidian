@@ -144,16 +144,17 @@ async function processBatch(
   hub: HubClient,
   changes: readonly CollectedChange[],
   alreadyHeld: ReadonlySet<string> = new Set(),
+  vacated: readonly string[] = [],
 ): Promise<void> {
   const registry = await loadRegistryFile(io, DIR);
-  await applyLocal(io, DIR, store, registry, changes);
+  await applyLocal(io, DIR, store, registry, changes, vacated);
   const send = withoutHeld(changes, alreadyHeld);
   const dispatch = await sendToHub(io, DIR, store, registry, hub, send);
   await reholdFromDispatch(io, DIR, send, dispatch.held);
 }
 
 const reprocessWith = (io: FileIo, hub: HubClient) => (store: GraphStore, batch: RewoundBatch) =>
-  processBatch(io, store, hub, batch.changes, batch.alreadyHeld);
+  processBatch(io, store, hub, batch.changes, batch.alreadyHeld, batch.vacated);
 
 describe("PG 정본 409 되감기 (ISSUE-939 — D3b)", () => {
   async function conflictedSession(opts: Parameters<typeof fakeHub>[0] = {}) {
@@ -181,6 +182,35 @@ describe("PG 정본 409 되감기 (ISSUE-939 — D3b)", () => {
       "회의 -causes-> 결정 @notion:/회의록.md", // AC2 — 허브 쓰기 보존
     ]);
     expect((await loadRewindJournal(s.vault, DIR)).entries).toEqual({}); // 반영이 섰다 — 장부가 걷혔다
+  });
+
+  it.each(["409 회복", "재시작"])("ISSUE-1409 — 공유한 노트를 지우고 같은 경로에 새로 만든 묶음이 반영되지 못해도, %s 뒤 새 노트는 공유되지 않는다 (negative)", async (path) => {
+    const s = await conflictedSession();
+    const first = await flushPgCanonicalWithRewind(
+      s.vault, DIR, s.hub, s.files.reader, s.handle.store, s.handle.rev, reprocessWith(s.vault, s.hub), touchedPaths(s.changes, []),
+    );
+    await markShared(first.store, "note", "A.md", "2026-12-07T00:00:00Z");
+    const shared = await flushPgCanonicalWithRewind(s.vault, DIR, s.hub, s.files.reader, first.store, first.rev, reprocessWith(s.vault, s.hub));
+    expect(s.pg.personal.shares).toHaveLength(1);
+
+    const changes = await collectEvents(
+      s.vault, DIR, [{ kind: "delete", path: "A.md" }, s.files.write("A.md", "비공개 새 노트.", 2)], { rewind: true },
+    );
+    await processBatch(s.vault, shared.store, s.hub, changes);
+    await s.hubWrites("personal", [edge("회의", "후속", "notion:/회의록.md")]);
+    let { store, rev } = shared;
+    let settle = touchedPaths(changes, []);
+    if (path === "재시작") {
+      ({ store, rev } = await loadPgCanonical(s.vault, DIR, s.hub));
+      await rewindAndCatchUp(s.vault, DIR, s.files.reader); // 되감은 직후에 또 꺼져도 떠난 경로는 남는다
+      const batch = await rewindAndCatchUp(s.vault, DIR, s.files.reader);
+      await processBatch(s.vault, store, s.hub, batch.changes, batch.alreadyHeld, batch.vacated);
+      settle = [...touchedPaths(batch.changes, batch.observed), ...batch.vacated];
+    }
+    const r = await flushPgCanonicalWithRewind(s.vault, DIR, s.hub, s.files.reader, store, rev, reprocessWith(s.vault, s.hub), settle);
+    expect(r.error).toBeNull();
+    expect(s.pg.personal.shares).toEqual([]);
+    expect((await loadRewindJournal(s.vault, DIR)).vacated ?? []).toEqual([]); // 남으면 다음 공유까지 거둔다
   });
 
   it("AC4 — 409 를 한 번 맞은 세션의 다음 반영은 409 가 아니다 (negative)", async () => {

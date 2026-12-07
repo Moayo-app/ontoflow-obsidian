@@ -12,7 +12,7 @@
 //   수정 디프가 선다(디프에는 옛 본문이 필요하다).
 import { createPatch } from "diff";
 import { FALLBACK_VERB_ID } from "./registry.js";
-import { ONTOFLOW_DIR, resolveHome, type EdgeRetract, type EdgeWrite, type FileIo } from "./store.js";
+import { ONTOFLOW_DIR, resolveHome, type EdgeRetract, type EdgeWrite, type FileIo, type NoteDeparture } from "./store.js";
 
 export const COLLECT_STATE_FILE = "collect.json";
 export const COLLECT_SCHEMA_VERSION = 1;
@@ -364,6 +364,16 @@ export function collectWrite(
   };
 }
 
+/** 노트 본문의 위키링크 전부를 관계로 — 디프 없이 전문에서 세우는 길(첫 색인 · 빠진 링크 보충)의 재료다. */
+export function wikilinkAddsOf(path: string, body: string): EdgeWrite[] {
+  return linkDelta(noteName(path), path, [], extractWikilinks(body), wikilinkExcerpts(body)).wikilinkAdds;
+}
+
+/** 노트 전문을 새로 본 것으로 — 보류 큐에 전문째 다시 세울 때 쓴다. 보류 큐는 추출 몫만 들므로 링크는 싣지 않는다. */
+export function wholeNoteChange(path: string, body: string): CollectedChange {
+  return { note: path, kind: "created", diff: createPatch(path, "", body), wikilinkAdds: [], wikilinkRetracts: [], typingProposals: [] };
+}
+
 /** 삭제 수집 — 엣지 철회는 디프가 아니라 정본의 retractNote(AC12 규칙) 몫이라 디프 없이 알린다. */
 export function collectDelete(state: CollectState, path: string): CollectedChange | null {
   if (!state.files[path]) return null;
@@ -412,6 +422,61 @@ export function collectRename(
       .filter((e) => genuinelyNew.has(e.o))
       .map((e) => typingProposal(e.s, e.o, to, excerpts)),
   };
+}
+
+/**
+ * 노트가 떠난 경로 — 공유 표시를 거둘 자리다. 이름 변경은 새 경로로 옮기지 않고 거둔다: 옮긴 자리까지
+ * 공유하려는 뜻인지 알 수 없어 안전한 쪽이 기본이다. 도착 경로에 묵은 표시가 있어도 이어받지 않는다.
+ */
+export function vacatedPaths(changes: readonly CollectedChange[]): string[] {
+  return changes.flatMap((c) =>
+    c.kind === "deleted" ? [c.note] : c.renamedFrom !== undefined ? [c.renamedFrom, c.note] : [],
+  );
+}
+
+/** 관계를 옮기거나 걷을 몫 — 정본의 `departNotes` 입력이다. */
+export function departuresOf(changes: readonly CollectedChange[]): NoteDeparture[] {
+  return changes.flatMap((c): NoteDeparture[] =>
+    c.kind === "deleted" ? [{ from: c.note, to: null }] : c.renamedFrom !== undefined ? [{ from: c.renamedFrom, to: c.note }] : [],
+  );
+}
+
+/**
+ * 한 묶음의 변경을 노트가 마지막에 선 경로로 맞춘다 (ISSUE-1409) — 새 노트를 만들자마자 이름을 바꾸면 앞 변경이
+ * 옛 경로를 들고 있어, 추출 결과가 노트가 떠난 자리에 쓰인다. 뒤에서 지운 노트의 앞 변경은 뺀다. 이름 변경은
+ * 링크 전부를 새 이름으로 다시 올리므로 앞 변경의 링크는 걷고, 타이핑 제안만 새 이름으로 잇는다.
+ * 이름 변경·삭제 자체는 순서대로 남는다(정본이 그 순서로 옮긴다) — 손댄 경로는 줄지 않는다.
+ */
+export function settleChanges(changes: readonly CollectedChange[]): CollectedChange[] {
+  const ends = new Map<string, string | null>(); // 이 시점에 그 경로에 있던 노트가 묶음 끝에 서는 자리 — null 은 지워졌다
+  const out: CollectedChange[][] = [];
+  for (const change of [...changes].reverse()) {
+    const left = ends.has(change.note);
+    const end = ends.get(change.note) ?? null;
+    if (change.kind === "deleted") ends.set(change.note, null);
+    else if (change.renamedFrom !== undefined) ends.set(change.renamedFrom, left ? end : change.note);
+    if (!left || change.kind === "deleted") {
+      out.push([change]);
+      continue;
+    }
+    const bare = { ...change, diff: null, wikilinkAdds: [], wikilinkRetracts: [], typingProposals: [] };
+    out.push([
+      ...(change.renamedFrom !== undefined ? [bare] : []), // 옮길 짝만 남긴다
+      ...(end === null
+        ? []
+        : [
+            {
+              ...bare,
+              note: end,
+              kind: change.kind === "renamed" ? ("modified" as const) : change.kind,
+              renamedFrom: undefined,
+              diff: change.diff,
+              typingProposals: change.typingProposals.map((t) => ({ ...t, s: noteName(end), note: end })),
+            },
+          ]),
+    ]);
+  }
+  return out.reverse().flat();
 }
 
 /**
@@ -489,11 +554,6 @@ export function enqueueHold(queue: HoldQueue, change: CollectedChange): HoldQueu
   return { ...queue, items: [...queue.items, change] };
 }
 
-// 허브 복귀 — 보류분을 꺼내고 큐를 비운다. 호출 측이 증분 호출(API1)로 잇는다.
-export function drainHold(queue: HoldQueue): { queue: HoldQueue; items: CollectedChange[] } {
-  return { queue: { ...queue, items: [] }, items: queue.items };
-}
-
 // ---- 반영 전 되감기 장부 (ISSUE-939) — PG 정본 모드에서 「아직 PG 에 서지 않은 수집」 ----
 // 수집 상태는 전송 전에 저장된다(#439 ① — 처리 전 기록이 계약이다). PG 정본 모드에서 반영
 // (flush)이 rev 가드 409(허브가 먼저 썼다 — 자동 당김·콘솔 평결)로 꺾이면 재적재가 작업본을
@@ -512,6 +572,11 @@ export interface RewindJournal {
   schema: typeof COLLECT_SCHEMA_VERSION;
   /** 경로 → 반영 이후 처음 손대기 전 항목. null = 그때는 없던 경로(이 창에서 생겼다). */
   entries: Record<string, CollectEntry | null>;
+  /**
+   * 이 창에서 노트가 떠난 경로(삭제 · 이름 변경 — ISSUE-1409). 되감기는 순변경만 다시 줍기 때문에, 지운 뒤 같은 경로에
+   * 새로 만든 노트는 「수정」으로 보인다 — 그대로면 재적재본에 남은 공유 표시가 새 노트에 붙는다.
+   */
+  vacated?: string[];
 }
 
 const emptyRewindJournal = (): RewindJournal => ({ schema: COLLECT_SCHEMA_VERSION, entries: {} });
@@ -538,7 +603,7 @@ async function saveRewindJournal(io: FileIo, vaultDir: string, journal: RewindJo
   const { dir } = await resolveHome(io, vaultDir);
   const path = `${dir}/${REWIND_FILE}`;
   // 빈 장부는 파일째 걷는다 — 반영이 서 있는 평시엔 자리가 0 이다.
-  if (Object.keys(journal.entries).length === 0) {
+  if (Object.keys(journal.entries).length === 0 && (journal.vacated ?? []).length === 0) {
     await io.remove(path);
     return;
   }
@@ -560,16 +625,22 @@ export async function journalRewind(
   vaultDir: string,
   prior: Readonly<Record<string, CollectEntry>>,
   state: CollectState,
+  changes: readonly CollectedChange[] = [],
 ): Promise<void> {
   const touched = new Set(
     [...Object.keys(prior), ...Object.keys(state.files)].filter((p) => prior[p] !== state.files[p]),
   );
-  if (touched.size === 0) return;
+  const vacated = vacatedPaths(changes);
+  if (touched.size === 0 && vacated.length === 0) return;
   const journal = await loadRewindJournal(io, vaultDir);
   let added = false;
   for (const path of touched) {
     if (hasEntry(journal, path)) continue;
     journal.entries[path] = prior[path] ?? null;
+    added = true;
+  }
+  if (vacated.length > 0) {
+    journal.vacated = [...new Set([...(journal.vacated ?? []), ...vacated])];
     added = true;
   }
   if (added) await saveRewindJournal(io, vaultDir, journal);
@@ -591,19 +662,22 @@ export async function rewindCollectState(io: FileIo, vaultDir: string): Promise<
     else state.files[path] = prev;
   }
   await saveCollectState(io, vaultDir, state);
-  await saveRewindJournal(io, vaultDir, emptyRewindJournal());
+  // 떠난 경로는 남긴다 — 다시 반영이 설 때까지 공유 표시를 거둘 근거다(settleRewind 가 걷는다).
+  await saveRewindJournal(io, vaultDir, { ...emptyRewindJournal(), vacated: journal.vacated ?? [] });
   return { rewound };
 }
 
 /** 반영이 섰다 — 그 경로들의 장부를 걷는다. 장부가 없으면 읽기 한 번으로 끝난다. */
 export async function settleRewind(io: FileIo, vaultDir: string, paths: Iterable<string>): Promise<void> {
   const journal = await loadRewindJournal(io, vaultDir);
-  if (Object.keys(journal.entries).length === 0) return;
+  const vacated = new Set(journal.vacated ?? []);
+  if (Object.keys(journal.entries).length === 0 && vacated.size === 0) return;
   let removed = false;
   for (const path of paths) {
+    if (vacated.delete(path)) removed = true;
     if (!hasEntry(journal, path)) continue;
     delete journal.entries[path];
     removed = true;
   }
-  if (removed) await saveRewindJournal(io, vaultDir, journal);
+  if (removed) await saveRewindJournal(io, vaultDir, { ...journal, vacated: [...vacated] });
 }

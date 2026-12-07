@@ -50,7 +50,7 @@ export async function viewerIdOf(client: { viewerId?(): Promise<string | null> }
   }
 }
 
-const TICKET_SOURCE_IDS: readonly string[] = ["github", "linear", "asana", "jira"];
+const TICKET_SOURCE_IDS: readonly string[] = ["github", "linear", "asana", "jira", "trello", "dooray", "clickup", "teams"];
 
 /**
  * 노트 경로(`<소스id>:/<항목id>/….md`)가 트래커 **티켓**의 것이면 참여 장부의 열쇠

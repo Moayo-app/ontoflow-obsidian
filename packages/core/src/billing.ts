@@ -6,7 +6,7 @@
 // 잎 타입 모듈에서 직접 문다 (#326) — 금고·검증 모듈을 타입으로 물면 공개 미러의 전이
 // 폐쇄가 서버 모듈을 끌고 온다.
 import type { Destination } from "./destination.js";
-import type { HubApiKey, McpKey } from "./api-keys.js";
+import type { HubApiKey, McpKey, SlackLink } from "./api-keys.js";
 import type { Passkey } from "./passkey.js";
 import {
   CREDIT_PACK,
@@ -90,6 +90,8 @@ export interface Account {
   apiKeys?: readonly HubApiKey[];
   /** AI 연결 키 (ISSUE-1311) — 원격 MCP 만 연다. `apiKeys` 와 섞지 않는다(`mcp-keys.ts`). */
   mcpKeys?: readonly McpKey[];
+  /** Slack 연결 — 계정당 하나. 토큰은 금고(`slack`)에 산다. */
+  slackLink?: SlackLink;
   createdAt: string;
   /** `§23` 민감정보 별도 동의 — 가입과 분리된 단계(S4)다. null = 미동의 = 처리 0 (AC4).
    * version 없음 = 구 문안(v1 — 외부 소스 수집 미포함, #60 재동의 게이트의 분모). */
@@ -152,6 +154,11 @@ export interface Account {
    * 것」은 id 가 ulid 라 그 시각 자체가 경계가 된다(`weeklyDelta` 와 같은 수법).
    */
   insightsSeenAt?: Readonly<Record<string, string>>;
+  /**
+   * ClickUp 연결을 해제해도 그래프를 남긴다는 동의의 시각 (ISSUE-1387 — ClickUp 개발자 약관 §6). 해제해도 지우지
+   * 않는다: 보관의 근거가 이 기록이다.
+   */
+  clickupKeepConsentAt?: string;
   /**
    * 로컬 정본 표식 (ISSUE-940 — #936 D3a) — 옵시디언 플러그인이 「정본 = vault 안 SQLite」를
    * 신고한 계정. 이 계정의 개인 문맥은 허브가 당기지 않는다: 당기면 제공 자리가 생겨 같은 소스로
@@ -1161,6 +1168,11 @@ export interface UsageRecord {
   /** 워크스페이스 지갑 전용 — 멤버별 최초 색인 (사람×워크스페이스 영구 1회, #193). */
   initialIndexBy?: Record<string, string>;
   /**
+   * 첫 색인에서 일시 보류된 노트의 키 (ISSUE-1411, Henry 2026-12-07 「무료로 하자」) — 다음 처리 1회가 소비 0 이다.
+   * 첫 색인의 몫이라 달이 바뀌어도 남고, 처리되면 걷힌다. 키는 `chargedNotes` 와 같은 해시다.
+   */
+  initialHeld?: string[];
+  /**
    * 사용량 고지 장부 (AC12 — 80% 알림 · 100% 거래 고지) — 보낸 시각. ⭐ **주기 귀속**이다:
    * 달이 바뀌면 지갑과 함께 비워져 「같은 주기에 중복 발송되지 않는다」가 이 한 자리로 선다.
    */
@@ -1338,6 +1350,20 @@ function chargedFor(charged: Record<string, number>, note: BilledNote): number {
   return (note.legacyId === undefined ? undefined : charged[note.legacyId]) ?? 0;
 }
 
+/** 첫 색인 보류분을 적는다 — 영구 보류는 부르는 쪽이 뺀다(고쳐 쓴 새 글이 무료가 되지 않게). */
+export function grantInitialHeld(usage: UsageRecord, keys: readonly string[]): UsageRecord {
+  return { ...usage, initialHeld: [...new Set([...(usage.initialHeld ?? []), ...keys])] };
+}
+
+/** 처리된 노트의 무료 1회를 걷는다. */
+export function settleInitialHeld(usage: UsageRecord, notes: readonly BilledNote[]): UsageRecord {
+  if (usage.initialHeld === undefined) return usage;
+  const done = new Set(notes.map((n) => n.id));
+  const { initialHeld, ...rest } = usage;
+  const left = initialHeld.filter((k) => !done.has(k));
+  return left.length === 0 ? rest : { ...rest, initialHeld: left };
+}
+
 /**
  * 유지권 장부의 키 (보안 리뷰 P2 ①) — 지갑 솔트로 HMAC 한다.
  *
@@ -1457,7 +1483,12 @@ export function decideCreditSpend(
       }
       return {
         allowed: true,
-        usage: { ...current, initialIndexAt: current.initialIndexAt ?? now, chargedNotes: nextCharged, lastAt: now },
+        usage: {
+          ...settleInitialHeld(current, request.notes),
+          initialIndexAt: current.initialIndexAt ?? now,
+          chargedNotes: nextCharged,
+          lastAt: now,
+        },
         packs: [...packs],
         creditsSpent: 0,
         notices: [], // 소비 0 — 임계가 움직이지 않는다
@@ -1468,10 +1499,11 @@ export function decideCreditSpend(
 
   const charged = current.chargedNotes ?? {};
   let cost = 0;
+  const heldFree = new Set(current.initialHeld ?? []); // 첫 색인에서 보류된 노트 — 첫 색인의 몫이다 (ISSUE-1411)
   const seen = new Set<string>(); // 한 요청 안 같은 id 도 한 번만 — 장부(nextCharged)와 같은 규칙 (#441)
   for (const note of request.notes) {
     // 같은 달 같은 노트는 무소비 — 「그 달 그 노트의 최신 유지권」 (#193).
-    if (seen.has(note.id) || chargedFor(charged, note) > 0) continue;
+    if (seen.has(note.id) || heldFree.has(note.id) || chargedFor(charged, note) > 0) continue;
     seen.add(note.id);
     cost += creditsForChars(note.chars);
   }
@@ -1501,7 +1533,7 @@ export function decideCreditSpend(
     nextCharged[note.id] = creditsForChars(note.chars);
   }
   const spent: UsageRecord = {
-    ...current,
+    ...settleInitialHeld(current, request.notes),
     credits: current.credits + fromMonthly,
     chargedNotes: nextCharged,
     lastAt: now,

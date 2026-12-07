@@ -24,6 +24,7 @@ import { githubKnownOf, githubPulledReader } from "./github.js";
 import { gitlabKnownOf, gitlabPulledReader } from "./gitlab.js";
 import { linearKnownOf, linearPulledReader } from "./linear.js";
 import { asanaKnownOf, asanaPulledReader } from "./asana.js";
+import { boardKnownOf, boardPulledReader } from "./board-sources.js";
 import { notionKnownStatsOf, notionPulledReader } from "./notion-ingest.js";
 import { oneNotePulledReader } from "./onenote.js";
 import {
@@ -52,6 +53,11 @@ export const API_SOURCE_KINDS = [
   "jira",
   "confluence",
   "gcal",
+  // 업무 보드 셋 (#1385 · #1386 · #1387) — 커서가 없다: 목록 전체의 수정 시각을 견준다 (board-sources.ts).
+  "trello",
+  "dooray",
+  "clickup",
+  "teams", // ISSUE-1404 — 같은 수집기. 커서는 마지막으로 확인한 날이다(하루 한 번).
 ] as const;
 export type ApiSourceKind = (typeof API_SOURCE_KINDS)[number];
 
@@ -76,6 +82,10 @@ export const INGEST_DESTINATION_KINDS: Readonly<Record<string, readonly ApiSourc
   asana: ["asana"],
   github: ["github"],
   atlassian: ["jira", "confluence"],
+  trello: ["trello"],
+  dooray: ["dooray"],
+  clickup: ["clickup"],
+  teams: ["teams"],
 };
 
 /** 주입되는 전송 — 허브 `POST /v1/ingest/<kind>` 한 번: known 을 싣고 pull 결과(JSON)를 받는다.
@@ -86,6 +96,11 @@ interface Adapter {
   known(state: CollectState, sourceId: string): unknown;
   reader(doc: unknown, state: CollectState, sourceId: string): SourceReader;
 }
+
+const BOARD_ADAPTER: Adapter = {
+  known: (state, id) => boardKnownOf(state, id),
+  reader: (doc) => boardPulledReader(doc as Parameters<typeof boardPulledReader>[0]),
+};
 
 // 응답은 각 어댑터의 *Pull 꼴(JSON 왕복 안전)이다 — 여기서의 cast 는 그 계약의 표면화일 뿐,
 // 꼴이 어긋난 응답은 reader 적재 단계가 명시 오류로 세운다 (조용한 0 수집 없음).
@@ -142,6 +157,10 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
     known: (state, id) => confluenceKnownOf(state, id),
     reader: (doc) => confluencePulledReader(doc as Parameters<typeof confluencePulledReader>[0]),
   },
+  trello: BOARD_ADAPTER,
+  dooray: BOARD_ADAPTER,
+  clickup: BOARD_ADAPTER,
+  teams: BOARD_ADAPTER,
 };
 
 /**
@@ -200,7 +219,7 @@ export interface ApiSourceCollectOptions {
  * Evernote(`syncState` 는 참고값 — 목록 1호출이 바닥)와 Confluence(`resumeCursor` 는 429 중단 뒤의
  * 이어받기 자리)는 커서 지름길이 없어 여기 없다. OneNote·Notion·OneDrive 는 커서 꼴이 없다.
  */
-const CURSOR_KINDS: ReadonlySet<ApiSourceKind> = new Set(["github", "gitlab", "jira", "linear", "asana", "gdrive", "dropbox", "gcal"]);
+const CURSOR_KINDS: ReadonlySet<ApiSourceKind> = new Set(["github", "gitlab", "jira", "linear", "asana", "gdrive", "dropbox", "gcal", "teams"]);
 /**
  * 그중 커서가 **수정 시각**인 소스 — 원본에서 지워진 항목은 「이 시각 뒤에 바뀐 것」 질의에 잡히지 않는다.
  * 그래서 지름길이 연속으로 이만큼 서면 한 번은 커서 없이 전체 목록을 대조한다(목록 부재 = 삭제 · 같은 시각

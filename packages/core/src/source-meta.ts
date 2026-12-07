@@ -24,7 +24,7 @@ import { FALLBACK_VERB_ID, sameVerbRaw, systemVerbForRaw, verbForRaw, type Obser
 import { autoFallbackEdge, type GraphStore, type Patch } from "./store.js";
 
 /** 메타 줄을 합성하는 API 소스 (`sourceIssueMd` 소비처). Dropbox·OneNote·Confluence 는 합성하지 않는다. */
-export const SOURCE_META_KINDS = ["github", "gitlab", "linear", "asana", "jira", "gdrive", "onedrive", "evernote", "notion", "gcal"] as const;
+export const SOURCE_META_KINDS = ["github", "gitlab", "linear", "asana", "jira", "gdrive", "onedrive", "evernote", "notion", "gcal", "dooray", "clickup", "teams"] as const;
 
 /** 메타 원문 — 합성기가 쓰는 낱말 그대로다(동사 원문 보존 · moayo-hq#271). */
 export const SOURCE_META_RAWS = ["작성", "담당", "코멘트"] as const;

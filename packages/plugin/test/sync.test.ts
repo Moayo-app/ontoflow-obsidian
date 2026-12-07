@@ -4,6 +4,7 @@ import {
   connectHub,
   grantConsent,
   loadDictionary,
+  loadHoldQueue,
   loadOnboarding,
   loadReviewQueue,
   openVault,
@@ -30,7 +31,6 @@ import {
   reholdFromDispatch,
   runInitialIndex,
   sendToHub,
-  takeHeld,
   type VaultEvent,
 } from "../src/sync.js";
 import { fakeReader, fakeVault } from "./fakes.js";
@@ -229,9 +229,8 @@ describe("수집 배선 — vault 왕복 (이슈 #42 AC1·AC2)", () => {
     });
     await expect(sendToHub(io, PLUGIN_VAULT_DIR, store, registry, deadHub, [change!])).rejects.toThrow();
     await holdForLater(io, PLUGIN_VAULT_DIR, [change!]);
-    const held = await takeHeld(io, PLUGIN_VAULT_DIR);
+    const held = (await loadHoldQueue(io, PLUGIN_VAULT_DIR)).items;
     expect(held.map((c) => c.note)).toEqual(["운동.md"]);
-    expect(await takeHeld(io, PLUGIN_VAULT_DIR)).toHaveLength(0); // 비웠다
     const okHub: HubClient = {
       ...noSynthesis,
       extractIncremental: async () => ({
@@ -278,7 +277,7 @@ describe("수집 배선 — vault 왕복 (이슈 #42 AC1·AC2)", () => {
     // 허브가 200 에 실어 보낸 held — 전에는 호출자가 버려 전체 재색인 전까지 영구 유실이었다.
     const n = await reholdFromDispatch(io, PLUGIN_VAULT_DIR, changes, [{ note: "운동.md", reason: "엔진 보류" }]);
     expect(n).toBe(1);
-    const held = await takeHeld(io, PLUGIN_VAULT_DIR);
+    const held = (await loadHoldQueue(io, PLUGIN_VAULT_DIR)).items;
     expect(held.map((c) => c.note)).toEqual(["운동.md"]); // 보낸 디프 그대로 — 사슬 보존
     expect(held[0]!.diff).toBe(a!.diff);
   });
@@ -293,10 +292,10 @@ describe("수집 배선 — vault 왕복 (이슈 #42 AC1·AC2)", () => {
     });
     // 보낸 적 없는 노트 — 큐는 디프 사슬이라 응답만으로 항목을 지어낼 수 없다
     expect(await reholdFromDispatch(io, PLUGIN_VAULT_DIR, [a!], [{ note: "없는노트.md", reason: "?" }])).toBe(0);
-    expect(await takeHeld(io, PLUGIN_VAULT_DIR)).toHaveLength(0);
+    expect((await loadHoldQueue(io, PLUGIN_VAULT_DIR)).items).toHaveLength(0);
     // 빈 held — 아무것도 쓰지 않는다
     expect(await reholdFromDispatch(io, PLUGIN_VAULT_DIR, [a!], [])).toBe(0);
-    expect(await takeHeld(io, PLUGIN_VAULT_DIR)).toHaveLength(0);
+    expect((await loadHoldQueue(io, PLUGIN_VAULT_DIR)).items).toHaveLength(0);
   });
 
   it("#47 — 정규화 산출 반영: 별칭은 사전에 박히고, 임계 미만 제안은 S2 pending 으로만 선다", async () => {

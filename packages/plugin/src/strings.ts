@@ -29,6 +29,7 @@ export interface PluginStrings {
   cmdExportJsonld: string;
   cmdExportGraphml: string;
   cmdRetryHeld: string;
+  cmdReextractBare: string;
   cmdImportSources: string;
   cmdSynthesize: string;
   /** 동기화 집행 커맨드 둘 (ISSUE-372 — 출고 표면): 라우트만 있던 Notion·PostgreSQL 투영의 입구. */
@@ -58,6 +59,12 @@ export interface PluginStrings {
   usage80: string;
   usage100: string;
   noHeld: string;
+  heldWalletRest: string;
+  noBareNotes: string;
+  indexFirst: string;
+  bareNotesFound: string;
+  indexInterrupted: string;
+  indexAllHeld: string;
   heldProcessed: string;
   extractionHeld: string;
   // 가져오기 소스 (#55 · ISSUE-364)
@@ -97,6 +104,7 @@ export interface PluginStrings {
   shared: string;
   unshared: string;
   shareFailed: string;
+  sharesDropped: string;
   // 검토 (S2)
   reviewTitle: string;
   reviewFailed: string;
@@ -234,6 +242,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     cmdExportJsonld: "JSON-LD 내보내기",
     cmdExportGraphml: "GraphML 내보내기",
     cmdRetryHeld: "보류된 추출 재시도",
+    cmdReextractBare: "관계 없는 노트 다시 추출",
     // 커맨드 팔레트 검색성 (ISSUE-577) — 「따라잡기」는 은유라 검색에 안 걸린다: 행동 그대로.
     cmdImportSources: "연결한 소스 지금 가져오기",
     cmdSynthesize: "소스 정리 노트 합성",
@@ -260,6 +269,12 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     usage80: "크레딧 지갑의 80% 를 썼습니다 — 잔량·소진 예측은 OntoFlow 콘솔 「사용량」에서 보실 수 있습니다",
     usage100: "크레딧 지갑이 소진됐습니다 — 이후 추출·합성은 보류로 쌓입니다(유실 없음). 팩 충전·업그레이드는 OntoFlow 콘솔에서 하실 수 있습니다",
     noHeld: "보류된 추출이 없습니다",
+    heldWalletRest: "크레딧이 모자라 보류 {n}건은 남겨 두었습니다. 충전한 뒤 「보류된 추출 재시도」로 다시 보내 주세요.",
+    noBareNotes: "모든 노트에 관계가 있거나 재시도를 기다리고 있습니다",
+    indexFirst: "먼저 「온보딩」에서 최초 색인을 끝내 주세요.",
+    bareNotesFound: "추출한 관계가 없는 노트가 {n}개 있습니다. 「관계 없는 노트 다시 추출」로 다시 보낼 수 있고 크레딧이 듭니다.",
+    indexInterrupted: "지난번 최초 색인이 끝나지 않았습니다. 「온보딩」에서 다시 시작해 주세요.",
+    indexAllHeld: "지금은 노트를 처리하지 못했습니다. 10분쯤 뒤에 색인을 다시 시작해 주세요.",
     heldProcessed: "보류 {n}건을 처리했습니다 — 엣지 +{added}",
     extractionHeld: "추출 {n}건이 지금은 보류됐습니다(유실 없음) — 잠시 뒤 자동으로 다시 보냅니다",
     noSources: "등록된 가져오기 소스가 없습니다",
@@ -294,6 +309,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     shared: "워크스페이스에 공유로 표시했습니다 — {path}",
     unshared: "공유 표시를 거뒀습니다 — {path}",
     shareFailed: "공유 표시에 실패했습니다: {msg}",
+    sharesDropped: "지워지거나 이름이 바뀐 노트 {n}개의 워크스페이스 공유를 거뒀습니다. 계속 공유하려면 노트를 열고 다시 공유해 주세요.",
     reviewTitle: "OntoFlow 검토함",
     reviewFailed: "검토 처리에 실패했습니다: {msg}",
     mergeHeading: "병합 제안 ({n})",
@@ -425,6 +441,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     cmdExportJsonld: "Export JSON-LD",
     cmdExportGraphml: "Export GraphML",
     cmdRetryHeld: "Retry held extractions",
+    cmdReextractBare: "Re-extract notes without relations",
     cmdImportSources: "Import connected sources now",
     cmdSynthesize: "Synthesize source digest notes",
     cmdSyncNotion: "Sync to Notion",
@@ -451,6 +468,12 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     usage100:
       "Your credit wallet is used up — further extraction and synthesis are held (nothing lost). Buy a pack or upgrade in the OntoFlow console",
     noHeld: "No held extractions",
+    heldWalletRest: "{n} held note(s) are waiting because your credits ran short. They stay held until you run “Retry held extractions” again.",
+    noBareNotes: "Every note already has relations or is waiting to be retried",
+    indexFirst: "Please finish the initial index from Onboarding first.",
+    bareNotesFound: "{n} note(s) have no extracted relations. “Re-extract notes without relations” sends them again and uses credits.",
+    indexInterrupted: "The initial index did not finish last time. Please start it again from Onboarding.",
+    indexAllHeld: "No notes could be processed right now. Please start the index again in about 10 minutes.",
     heldProcessed: "Processed {n} held note(s) — edges +{added}",
     extractionHeld: "Extraction for {n} note(s) is held for now (nothing lost) — they will be sent again automatically shortly",
     noSources: "No import sources registered",
@@ -485,6 +508,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     shared: "Marked as shared with your workspace — {path}",
     unshared: "Removed the shared mark — {path}",
     shareFailed: "Sharing failed: {msg}",
+    sharesDropped: "Stopped sharing {n} deleted or renamed note(s) with your workspace. To keep sharing, open the note and share it again.",
     reviewTitle: "OntoFlow review inbox",
     reviewFailed: "Review action failed: {msg}",
     mergeHeading: "Merge proposals ({n})",
