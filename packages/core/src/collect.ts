@@ -334,6 +334,27 @@ export const CLEARED_STAT = -2;
 export const isClearedStat = (f: { mtime: number; size: number }): boolean => f.mtime === CLEARED_STAT && f.size === CLEARED_STAT;
 
 /**
+ * 대기 표지 (ISSUE-1512) — 모았지만 이번 주행이 아직 처리하지 못한 노트다. 보류와 다르다: 실패가 아니라 순서가
+ * 오지 않은 것이라 보류 수 · 문제 줄에 들지 않는다. 항목은 **모으기 전의 것**으로 되돌리고(본문 = 옛 본문) 스탯만
+ * 이 값으로 바꾼다 — 실제 스탯과 같을 수 없으니 다음 대조가 반드시 다시 읽고, 옛 본문과의 차이로 같은 변경을 다시 낸다.
+ */
+export const PENDING_STAT = -3;
+
+export const isPendingStat = (f: { mtime: number; size: number }): boolean => f.mtime === PENDING_STAT && f.size === PENDING_STAT;
+
+/**
+ * 대기로 되돌린다 — `before` 는 모으기 전의 항목이다. 없던 노트(새로 본 것)는 항목을 지운다: 다음 대조가 다시 「새 노트」로 본다.
+ * 이미 표지가 선 항목(보류 · 비움 · 대기)은 그대로 되돌린다 — 그 표지의 뜻이 남아야 한다.
+ */
+export function markPending(state: CollectState, path: string, before: CollectState["files"][string] | undefined): void {
+  if (before === undefined) {
+    delete state.files[path];
+    return;
+  }
+  state.files[path] = before.mtime < 0 ? { ...before } : { mtime: PENDING_STAT, size: PENDING_STAT, body: before.body };
+}
+
+/**
  * 생성·수정 수집. 수집 입력이 그대로면(투영만 바뀐 저장 포함) null — 디프 0 · 허브 호출 0
  * (AC2·AC3). 스탯은 null 이어도 갱신해 둔다 — 따라잡기의 선별이 다시 읽지 않게.
  */

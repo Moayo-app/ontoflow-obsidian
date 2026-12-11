@@ -19,6 +19,7 @@ export {
   notesWithRelations,
   openVault,
   rebuild,
+  scratchStore,
   recordAliases,
   recordDistinction,
   resolveHome,

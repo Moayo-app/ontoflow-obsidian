@@ -6,6 +6,7 @@
 // 그대로 불러 버킷으로 나눠 센다 — 화면과 진단이 같은 수를 말하는 한 자리다.
 import { noteName } from "./collect.js";
 import type { Registry } from "./registry.js";
+import { sourceKindOfNote } from "./tracker-paths.js";
 import { idFloorAt, resolveHome, type FileIo, type GraphStore } from "./store.js";
 
 export class ResurfaceError extends Error {
@@ -168,18 +169,8 @@ export const GAP_HUB_DEGREE_REPO = 20;
 export const GAP_MAIN_SIZE = 5;
 export const GAP_ISLAND_SIZE = 2;
 
-/**
- * 출처 노트의 소스 kind — `<sourceId>:/<경로>` 접두(source-links sourceLinkOf 와 같은 꼴)에서
- * 결정론으로 유도한다. 복수 닻 소스 id(`github--<slug>`)는 `--` 앞이 kind 다. 접두가 없으면
- * null — 플러그인 vault 노트(노트류)다.
- */
-export function sourceKindOfNote(note: string): string | null {
-  const sep = note.indexOf(":/");
-  if (sep <= 0) return null;
-  const sourceId = note.slice(0, sep);
-  const dash = sourceId.indexOf("--");
-  return dash < 0 ? sourceId : sourceId.slice(0, dash);
-}
+// 정의는 `tracker-paths.ts` 에 산다 (ISSUE-1496) — 지도(graph-query)가 이 모듈의 수집 의존을 물지 않게.
+export { sourceKindOfNote } from "./tracker-paths.js";
 
 /**
  * 저장소류 출처뿐인가 — 노트류 출처가 하나라도 있으면 노트류 문턱이다(「노트가 받친다」는

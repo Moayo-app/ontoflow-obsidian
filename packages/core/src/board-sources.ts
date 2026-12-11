@@ -58,7 +58,7 @@ export interface BoardItem {
 }
 
 export interface BoardItemBody {
-  /** 표시 이름 — Trello 는 언제나 비운다(이름을 14일 넘게 저장하면 주기 조회 · 삭제 의무가 생긴다). */
+  /** 표시 이름 — Trello 는 언제나 비운다(이름을 14일 넘게 저장하면 주기 조회 · 삭제 의무가 생긴다). Teams 도 비운다(#1404 — 채널 참여자의 이름을 개념으로 뽑지 않는다). */
   author: string | null;
   assignees: string[];
   body: string;
@@ -66,11 +66,13 @@ export interface BoardItemBody {
 }
 
 export interface BoardClient<T extends BoardItem = BoardItem> {
-  /** 닻 하나의 항목 전부 — 쪽 소비는 어댑터 몫. */
-  list(anchor: string): Promise<T[]>;
+  /** 닻 하나의 항목 전부 — 쪽 소비는 어댑터 몫. `known` 은 지난 수집에 들인 항목이다(Teams 가 퇴사자의 글을 지키는 데 쓴다). */
+  list(anchor: string, known?: Readonly<Record<string, number>>): Promise<T[]>;
   /** 본문과 댓글 — 새 항목과 바뀐 항목에만 불린다. */
   read(anchor: string, item: T): Promise<BoardItemBody>;
   viewerId?(): Promise<string | null>;
+  /** 닻이 이 계정의 목록에서 사라졌는가 — 토큰이 살아 있을 때만 답하고, 아니면 던진다 (Teams). */
+  closed?(anchor: string): Promise<boolean>;
 }
 
 export interface BoardPulledItem {
@@ -87,17 +89,21 @@ export interface BoardPull {
   unchanged: false;
   items: BoardPulledItem[];
   viewerKnown: boolean;
+  /** 접근권 상실 (ISSUE-1175) — 항목 0 과 함께 선다: 대조가 그 채널 유래를 전부 걷는다. Teams 만. */
+  accessLost?: true;
 }
 
 export interface BoardKnown {
   files: Record<string, number>;
   /** Teams 만 — 마지막으로 확인한 날(UTC `YYYY-MM-DD`). */
   cursor?: string | null;
+  /** 접근권을 잃어 걷힌 적이 있는 연결 (ISSUE-1228). */
+  accessLost?: boolean;
 }
 
-/** 작성자 이름이 하나도 없는 댓글(Trello)은 시각만 머리글로 둔다 — 「알 수 없음」이 개념으로 뽑히지 않게. */
+/** 작성자 이름이 하나도 없는 댓글(Trello · Teams)은 시각만 머리글로 둔다 — 「알 수 없음」이 개념으로 뽑히지 않게. */
 function bodyMd(kind: BoardKind, b: BoardItemBody): string {
-  if (kind !== "trello") return sourceIssueMd(b, b.comments);
+  if (kind !== "trello" && kind !== "teams") return sourceIssueMd(b, b.comments);
   if (b.comments.length === 0) return b.body;
   return [b.body, "", "## 코멘트", ...b.comments.flatMap((c) => ["", `### ${c.createdAt}`, "", c.bodyMd])].join("\n");
 }
@@ -106,7 +112,7 @@ export async function pullBoardChanges(kind: BoardKind, client: BoardClient, raw
   const anchor = parseBoardAnchor(kind, rawAnchor);
   if (anchor === null) throw new BoardError(["가져올 대상의 꼴이 어긋난다 — 다시 연결해 주세요"]);
   const before = known.files ?? {};
-  const listed = await client.list(anchor);
+  const listed = await client.list(anchor, before);
   const me = await viewerIdOf(client);
   const items: BoardPulledItem[] = [];
   for (const item of listed) {
@@ -124,13 +130,22 @@ export async function pullBoardChanges(kind: BoardKind, client: BoardClient, raw
   return { unchanged: false, items, viewerKnown: me !== null };
 }
 
-export type TeamsPull = (BoardPull | { unchanged: true; items: BoardPulledItem[] }) & { cursor: string };
+export type TeamsPull = (BoardPull | { unchanged: true; items: BoardPulledItem[] }) & { cursor: string | null };
 
 /** Teams — Microsoft 는 변경 확인을 자원당 하루 한 번만 허용한다. 오늘 이미 확인한 채널은 부르지 않는다. */
 export async function pullTeamsChanges(client: BoardClient, anchor: string, known: BoardKnown, now: string): Promise<TeamsPull> {
   const cursor = now.slice(0, 10);
   if (known.cursor === cursor) return { unchanged: true, items: [], cursor };
-  return { ...(await pullBoardChanges("teams", client, anchor, known)), cursor };
+  try {
+    return { ...(await pullBoardChanges("teams", client, anchor, known)), cursor };
+  } catch (e) {
+    // 403 · 404 하나로 지우지 않는다 — 이 계정의 팀과 채널 목록에서 사라졌을 때만 접근권 상실이다.
+    if (!(e instanceof BoardApiError) || (e.status !== 403 && e.status !== 404)) throw e;
+    if (client.closed === undefined || !(await client.closed(anchor))) throw e;
+    // 처음부터 못 읽은 채널은 실패로 드러나야 한다 (#1173 AC4).
+    if (Object.keys(known.files ?? {}).length === 0 && known.accessLost !== true) throw e;
+    return { unchanged: false, items: [], viewerKnown: true, accessLost: true, cursor: null };
+  }
 }
 
 export function boardKnownOf(state: CollectState, sourceId: string): BoardKnown {

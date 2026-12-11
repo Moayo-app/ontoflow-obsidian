@@ -162,14 +162,29 @@ export async function promoteFallbacks(
   resolutions: readonly NameResolution[] = [],
   concurrency?: number,
 ): Promise<PromotionResult> {
-  const result: PromotionResult = { candidates: [], failures: [], judged: 0 };
-  const verbs = registry.verbs.filter((v) => v.id !== FALLBACK_VERB_ID);
-  if (verbs.length === 0) return result; // 고를 닫힌 동사가 없다 — 판정 0
-  const verbIds = new Set(verbs.map((v) => v.id));
-  const evidence = evidenceIndex(observations, resolutions);
+  return judgePromotions(engine, registry, promotionTargets(edges, observations, resolutions), concurrency);
+}
 
+/** 판정 대상 한 건 — 근거(동사 원문)가 귀속된 폴백 엣지. */
+export interface PromotionTarget {
+  s: string;
+  o: string;
+  note: string;
+  verbRaw: string;
+}
+
+/**
+ * 판정 대상을 고른다 (ISSUE-1512) — 엔진 호출 0. 묶음 처리는 묶음마다 대상만 모으고, 판정은 주행 끝에 한 번 한다
+ * (`judgePromotions`). 한 번에 하는 길(`promoteFallbacks`)은 이 둘을 이어 부른다 — 결과가 같다.
+ */
+export function promotionTargets(
+  edges: readonly EdgeWrite[],
+  observations: readonly Observation[],
+  resolutions: readonly NameResolution[] = [],
+): PromotionTarget[] {
+  const evidence = evidenceIndex(observations, resolutions);
   // 판정 대상 — 추출이 낸 폴백 엣지 가운데 근거(동사 원문)가 귀속된 것, (note, s, o) 당 한 번.
-  const targets: { s: string; o: string; note: string; verbRaw: string }[] = [];
+  const targets: PromotionTarget[] = [];
   const seen = new Set<string>();
   for (const e of edges) {
     if (!e.fallback || e.v !== FALLBACK_VERB_ID || e.src.origin !== "extract" || e.src.note === null) continue;
@@ -182,13 +197,27 @@ export async function promoteFallbacks(
     if (verbRaw === undefined) continue; // 근거 없음 — 이름만으로 고르면 억지 후보다
     targets.push({ s, o, note: e.src.note, verbRaw });
   }
+  return targets;
+}
+
+/** 대상마다 1회 판정한다. 던지지 않는다 — 실패 · 연속 실패 퓨즈는 후보 없음으로 통과한다. */
+export async function judgePromotions(
+  engine: Engine,
+  registry: Registry,
+  targets: readonly PromotionTarget[],
+  concurrency?: number,
+): Promise<PromotionResult> {
+  const result: PromotionResult = { candidates: [], failures: [], judged: 0 };
+  const verbs = registry.verbs.filter((v) => v.id !== FALLBACK_VERB_ID);
+  if (verbs.length === 0) return result; // 고를 닫힌 동사가 없다 — 판정 0
+  const verbIds = new Set(verbs.map((v) => v.id));
   result.judged = targets.length;
   if (targets.length === 0) return result;
 
   // 연속 실패 차단기 (normalize.ts 와 같은 문턱) — 서빙이 죽었으면 남은 판정을 몇 초에 접는다.
   // 성공(「해당 없음」 포함) 하나가 카운터를 끊으므로 일시 장애는 스스로 복귀한다.
   let consecutiveFailures = 0;
-  type Target = (typeof targets)[number];
+  type Target = PromotionTarget;
   type Outcome = { failure: PromotionFailure } | { verb: string | null; target: Target };
   const outcomes = await mapNotePool(targets, clampExtractConcurrency(concurrency, 1), async (t): Promise<Outcome> => {
     if (consecutiveFailures >= ENGINE_FAILURE_FUSE) {

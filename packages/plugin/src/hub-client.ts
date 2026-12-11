@@ -58,6 +58,8 @@ export interface ReindexCall {
   registry: Registry;
   notes: ReindexNote[];
   dictionary?: NormalizationDictionary;
+  /** 주행의 전체 노트 경로 (ISSUE-1514) — 나눠 보내는 첫 묶음에만 싣는다. 허브가 무료 첫 색인의 분모로 쓴다(ISSUE-1511). */
+  runNotes?: string[];
 }
 
 /** 추출기 계약 (#88) — 허브(API1·API2)든 BYO 로컬이든, 수집 배선이 보는 꼴은 이 둘뿐이다. */
@@ -71,6 +73,8 @@ export interface IngestSourcesInfo {
   kinds: string[];
   githubAnchors: string[];
   githubPrimary: string;
+  /** 첫 색인을 묶음으로 나눠 보내도 되는 판인가 (ISSUE-1514) — 칸이 없는 옛 허브는 false 다. */
+  indexRuns: boolean;
 }
 
 /** 내 워크스페이스 한 줄 (GET /v1/orgs 꼴의 부분) — 설정 탭 전환기의 재료다. */
@@ -206,7 +210,7 @@ export function hubClient(
     },
     projectTo: (dest, input) => post<ProjectionWire>(`/v1/project/${dest}`, input),
     ingestSources: async (canonical) => {
-      const doc = await post<{ kinds?: unknown; github?: { anchors?: unknown; primary?: unknown } }>(
+      const doc = await post<{ kinds?: unknown; github?: { anchors?: unknown; primary?: unknown }; indexRuns?: unknown }>(
         "/v1/ingest/sources",
         billed({ canonical }),
       );
@@ -215,6 +219,7 @@ export function hubClient(
         kinds: Array.isArray(doc.kinds) ? doc.kinds.filter((k): k is string => typeof k === "string") : [],
         githubAnchors: anchors.filter((a): a is string => typeof a === "string"),
         githubPrimary: typeof doc.github?.primary === "string" ? doc.github.primary : "",
+        indexRuns: doc.indexRuns === true,
       };
     },
     ingestPull: (kind, known, anchor) =>

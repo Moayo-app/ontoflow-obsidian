@@ -688,6 +688,15 @@ export function notesWithRelations(store: GraphStore): Set<string> {
   return new Set((rows[0]?.values ?? []).map((r) => String(r[0])));
 }
 
+/**
+ * 메모리 사본 (ISSUE-1514) — 저장 자리가 없는 작업본. 묶음으로 나눈 색인이 다음 묶음의 별칭 사전을 여기서 읽는다:
+ * 열린 정본은 주행이 끝날 때까지 그대로다. `from` 이 없으면 빈 것이다.
+ */
+export async function scratchStore(io: FileIo, from: GraphStore | null): Promise<GraphStore> {
+  const SQL = await loadSqlJs();
+  return { db: from === null ? newDb(SQL) : addAdditive(new SQL.Database(from.db.export())), io, path: null };
+}
+
 // 재색인 — 작업본을 채운 뒤 정본을 원자 교체하고 버전을 meta 에 박는다 (이슈 AC7). 작업본은 빈
 // 것이 기본이고, `from` 을 주면 그 정본의 사본이다 — 사람의 판단을 지고 가는 재색인이 쓴다.
 export async function rebuild(

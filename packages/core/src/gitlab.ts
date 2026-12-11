@@ -90,6 +90,8 @@ export interface GitLabIngestClient {
   /** 이슈 노트 (ISSUE-529) — **변경 이슈에만** 불린다(노트 활동도 updated_at 을 올리므로 기존
    * 커서가 변경을 공짜로 잡는다). 선택 구현 — 없으면 코멘트 절 없이 간다(구 가짜·구 조립). */
   listIssueNotes?(projectPath: string, iid: number): Promise<GitLabIssueNote[]>;
+  /** 프로젝트의 공개 범위 public | internal | private (ISSUE-1443). */
+  projectVisibility?(projectPath: string): Promise<string | null>;
   /** 이 연결의 나 (ISSUE-1177) — 사용자 id. 선택 구현: 없으면 참여 꼴을 싣지 않는다. */
   viewerId?(): Promise<string | null>;
 }

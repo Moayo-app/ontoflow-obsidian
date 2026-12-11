@@ -83,7 +83,7 @@ import {
   reviewView,
   updateOnboarding,
 } from "./screens.js";
-import { DEFAULT_SETTINGS, byoEndpointOf, parseSettings, type PluginSettings } from "./settings.js";
+import { BATCH_NOTES_DEFAULT, DEFAULT_SETTINGS, byoEndpointOf, clampBatchNotes, parseSettings, type PluginSettings } from "./settings.js";
 import {
   EVENT_QUIET_MS,
   drainPgInbox,
@@ -95,6 +95,11 @@ import {
   extractorFor,
   flushPgCanonicalWithRewind,
   IndexAllHeldError,
+  IndexRunElsewhere,
+  IndexRunStopped,
+  inspectInterruptedIndex,
+  loadIndexRun,
+  sendToHubInBatches,
   backfillVaultLinks,
   holdBareNotes,
   holdForLater,
@@ -104,11 +109,9 @@ import {
   projectWorkspace,
   promoteProjectionEdits,
   reholdFromDispatch,
-  resetInterruptedIndex,
   rewindAndCatchUp,
   runInitialIndex,
   runSynthesis,
-  sendToHub,
   sendHeld,
   settleHeld,
   touchedPaths,
@@ -162,6 +165,11 @@ export default class OntoFlowPlugin extends Plugin {
   private heldRetryTimer: number | null = null;
   private heldRetryCount = 0;
   private retryingHeld = false;
+  // 묶음으로 나눈 동기화 (ISSUE-1514) — 상태 줄 · 멈추기 표지 · 도는 중인 일의 수.
+  private statusEl: HTMLElement | null = null;
+  private stopSync = false;
+  private syncing = 0;
+  private indexing = false;
 
   override async onload(): Promise<void> {
     this.settings = parseSettings(await this.loadData());
@@ -205,6 +213,17 @@ export default class OntoFlowPlugin extends Plugin {
       name: P.cmdRetryHeld,
       callback: () => void this.retryHeld(),
     });
+    this.addCommand({
+      id: "resume-sync",
+      name: P.cmdResumeSync,
+      callback: () => void this.resumeSync(),
+    });
+    this.addCommand({
+      id: "stop-sync",
+      name: P.cmdStopSync,
+      callback: () => this.requestStop(),
+    });
+    this.statusEl = this.addStatusBarItem(); // 모바일에는 상태 줄이 없다 — 거기서는 알림이 진행을 말한다
     this.addCommand({
       id: "reextract-bare-notes",
       name: P.cmdReextractBare,
@@ -309,9 +328,23 @@ export default class OntoFlowPlugin extends Plugin {
   }
 
   private async startUp(): Promise<void> {
+    let resumeIndex = false;
     try {
-      if (await resetInterruptedIndex(this.io, PLUGIN_VAULT_DIR)) new Notice(P.indexInterrupted, 10000);
       this.store = await openVault(this.io, PLUGIN_VAULT_DIR);
+      // 끝나지 않은 첫 색인 (ISSUE-1514) — 진행 기록이 이 기기의 것이고 판이 같으면 잇는다. 판이 바뀌었거나
+      // 기록 없이 표식만 남았으면 시작 전으로 돌린다.
+      const seen = await inspectInterruptedIndex(
+        this.io,
+        PLUGIN_VAULT_DIR,
+        (await loadRegistryFile(this.io, PLUGIN_VAULT_DIR)).version,
+        this.deviceId(),
+      );
+      if (seen.state === "reset") new Notice(P.indexInterrupted, 10000);
+      else if (seen.state === "elsewhere") new Notice(P.indexElsewhere, 10000);
+      else if (seen.state === "resumable") {
+        resumeIndex = this.settings.autoResumeIndex;
+        new Notice(fmt(resumeIndex ? P.indexResuming : P.indexResumable, { done: seen.done, total: seen.total }), 10000);
+      }
       // PG 정본 (#63) — 정본은 사용자 PG: 시작 시 적재가 로컬 사본(graph.sqlite·registry.yml)을
       // 덮는다 (정본 승). 적재 실패는 안전 정지 — 로컬 사본으로 쓰기 작업을 잇지 않는다 (AC5).
       if (this.settings.canonical === "pg") {
@@ -349,6 +382,99 @@ export default class OntoFlowPlugin extends Plugin {
     // 시작 중 적체된 이벤트 (#439 ①) — store 가 섰으면 지금 비우고, 못 섰으면 대기 안내가 선다.
     await this.flushEvents();
     await this.collectSources(false);
+    if (resumeIndex && this.store !== null) void this.runIndex(); // 남은 노트부터 — 시작을 막지 않는다
+  }
+
+  // ---- 묶음으로 나눈 동기화 (ISSUE-1514) ----
+
+  /** 이 기기의 표지 — vault 와 함께 동기화되지 않는 자리(기기 로컬 저장)에 둔다. 진행 기록의 주인을 가른다. */
+  deviceId(): string {
+    const key = "ontoflow-device";
+    const app = this.app as unknown as { loadLocalStorage?: (k: string) => unknown; saveLocalStorage?: (k: string, v: string) => void };
+    const got = app.loadLocalStorage?.(key);
+    if (typeof got === "string" && got !== "") return got;
+    const made = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    app.saveLocalStorage?.(key, made);
+    return made;
+  }
+
+  private showProgress(done: number, total: number): void {
+    this.statusEl?.setText(fmt(P.statusSync, { done, total }));
+  }
+
+  private clearProgress(): void {
+    if (this.syncing === 0 && !this.indexing) this.statusEl?.setText("");
+  }
+
+  /** 「동기화 멈추기」 — 표지만 세운다. 멈추는 것은 지금 묶음이 끝난 뒤다. */
+  private requestStop(): void {
+    if (this.syncing === 0 && !this.indexing) {
+      new Notice(P.nothingToStop);
+      return;
+    }
+    this.stopSync = true;
+    new Notice(P.stopRequested);
+  }
+
+  /** 「동기화 이어서 하기」 — 끝나지 않은 색인이 있으면 그것을, 없으면 보류된 추출을 잇는다. */
+  private async resumeSync(): Promise<void> {
+    if ((await loadIndexRun(this.io, PLUGIN_VAULT_DIR)) !== null) return this.runIndex();
+    if ((await loadHoldQueue(this.io, PLUGIN_VAULT_DIR)).items.length > 0) return this.retryHeld();
+    new Notice(P.nothingToResume);
+  }
+
+  /** 첫 색인을 나눠 보내도 되는가 — 내 추출 엔드포인트(지갑 없음)이거나 허브가 주행 단위 장부를 아는 판일 때. */
+  private async indexRunsSupported(): Promise<boolean> {
+    if (byoEndpointOf(this.settings) !== null) return true;
+    try {
+      return (await this.hub().ingestSources(this.settings.canonical)).indexRuns;
+    } catch {
+      return false; // 못 물었으면 옛 꼴로 — 둘째 묶음이 과금되는 쪽으로 틀리지 않는다
+    }
+  }
+
+  /** 첫 색인 — 온보딩의 단추 · 「동기화 이어서 하기」 · 시작 시 자동 이어하기가 같이 쓴다. */
+  async runIndex(): Promise<void> {
+    if (this.indexing) return;
+    this.indexing = true;
+    this.stopSync = false;
+    try {
+      const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
+      const batched = await this.indexRunsSupported();
+      const result = await runInitialIndex(
+        this.io,
+        PLUGIN_VAULT_DIR,
+        this.reader(),
+        registry,
+        this.extractor(),
+        new Date().toISOString(),
+        () => this.store,
+        batched
+          ? {
+              device: this.deviceId(),
+              batchNotes: this.settings.batchNotes,
+              stop: () => this.stopSync,
+              onProgress: (done, total) => this.showProgress(done, total),
+            }
+          : null,
+      );
+      this.store = result.store; // 색인은 정본을 한 번에 바꿔 끼운다 — 열린 핸들을 바꾼다
+      // PG 정본이면 지금 민다 — 재시작은 PG 로 로컬 사본을 덮으므로, 밀지 않으면 색인이 통째로 사라진다.
+      await this.persistCanonical({ redo: result.apply });
+      if (result.held.some((h) => h.permanent !== true)) this.scheduleHeldAutoRetry();
+      new Notice(
+        fmt(P.initialIndexDone, { n: result.total }) +
+          (result.held.length > 0 ? fmt(P.initialIndexHeldSuffix, { n: result.held.length }) : ""),
+      );
+    } catch (e) {
+      if (e instanceof IndexRunStopped) new Notice(fmt(P.indexStopped, { done: e.done, left: e.total - e.done }), 10000);
+      else if (e instanceof IndexRunElsewhere) new Notice(P.indexElsewhere, 10000);
+      else new Notice(e instanceof IndexAllHeldError ? P.indexAllHeld : fmt(P.indexFailed, { msg: (e as Error).message }));
+    } finally {
+      this.indexing = false;
+      this.stopSync = false;
+      this.clearProgress();
+    }
   }
 
   // 옛 판이 떠난 경로에 남긴 공유 표시 · 관계의 정리 (ISSUE-1409) — 거둘 것이 없는 시작에서 끝난다: 반영이 실패하면 PG 가 표시를 되살리므로
@@ -741,22 +867,48 @@ export default class OntoFlowPlugin extends Plugin {
       // 추출은 보류 큐가 쥐고, 여기서는 재적재가 지운 로컬 효과만 다시 세운다 (ISSUE-939).
       const send = withoutHeld(changes, opts.alreadyHeld ?? new Set());
       if (send.length > 0) {
+        // 묶음으로 나눠 보낸다 (ISSUE-1514) — 묶음마다 로컬 정본에 반영되고, 멈추거나 끊기면 끝난 묶음은 남는다.
+        this.syncing += 1;
+        this.stopSync = false;
+        let reloadedMidway = false;
+        let reheld = 0;
         try {
-          const dispatch = await sendToHub(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), send);
-          this.surfaceBillingNotices(dispatch.notices); // 80/100% 거래 고지 — 「API 응답」 채널 (ISSUE-362)
-          // 200 보류 재큐 (ISSUE-850) — 전에는 dispatch.held 가 버려져, 수집 커서가 이미 전진한
-          // 그 디프가 전체 재색인 전까지 재추출되지 않았다(무언·영구 유실).
-          const reheld = await reholdFromDispatch(this.io, PLUGIN_VAULT_DIR, send, dispatch.held);
+          const sent = await sendToHubInBatches(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), send, {
+            batchNotes: this.settings.batchNotes,
+            stop: () => this.stopSync || reloadedMidway,
+            afterBatch: async (batch, dispatch, done, total) => {
+              this.surfaceBillingNotices(dispatch.notices); // 80/100% 거래 고지 — 「API 응답」 채널 (ISSUE-362)
+              // 200 보류 재큐 (ISSUE-850) — 응답의 보류분을 버리면 그 디프는 전체 재색인 전까지 재추출되지 않는다.
+              reheld += await reholdFromDispatch(this.io, PLUGIN_VAULT_DIR, batch, dispatch.held);
+              if (total > batch.length) this.showProgress(done, total);
+              // PG 정본은 묶음마다 민다 — 마지막 묶음은 아래의 반영이 민다. 409 재적재가 돌았으면 작업본이
+              // 갈렸으니 여기서 멈춘다(남은 것은 보류 큐로 가고, 되감기가 이 묶음의 경로를 다시 주웠다).
+              if (this.settings.canonical === "pg" && opts.persist !== false && done < total) {
+                reloadedMidway = (await this.persistCanonical({ settle: touchedPaths(batch, []) })).reloaded;
+              }
+            },
+          });
           if (reheld > 0) {
             new Notice(fmt(P.extractionHeld, { n: reheld }));
             this.scheduleHeldAutoRetry();
           }
-        } catch (e) {
-          // 허브가 안 닿거나 지갑이 닫혔다 — 추출 몫만 쌓인다 (#12 AC5). 로컬 효과는 이미 섰다.
-          await holdForLater(this.io, PLUGIN_VAULT_DIR, send);
-          this.surfaceHold(e, send.length); // 무언 보류 금지 (ISSUE-362) — 사유가 함께 선다
-          // 402(지갑)는 사람 몫이라 자동 재시도를 걸지 않는다 (ISSUE-850).
-          if (!(e instanceof HubClientError && e.status === 402)) this.scheduleHeldAutoRetry();
+          if (sent.rest.length > 0) {
+            // 보내지 못한 몫은 보류 큐가 쥔다 — 수집 상태는 이미 전진했다.
+            await holdForLater(this.io, PLUGIN_VAULT_DIR, sent.rest);
+            if (sent.error !== null) {
+              this.surfaceHold(sent.error, sent.rest.length); // 무언 보류 금지 (ISSUE-362) — 사유가 함께 선다
+              // 402(지갑)는 사람 몫이라 자동 재시도를 걸지 않는다 (ISSUE-850).
+              if (!(sent.error instanceof HubClientError && sent.error.status === 402)) this.scheduleHeldAutoRetry();
+            } else if (reloadedMidway) {
+              this.scheduleHeldAutoRetry();
+            } else {
+              new Notice(fmt(P.syncStopped, { done: sent.sent.length, left: sent.rest.length }), 10000);
+            }
+          }
+        } finally {
+          this.syncing -= 1;
+          this.stopSync = false;
+          this.clearProgress();
         }
       }
     }
@@ -833,21 +985,50 @@ export default class OntoFlowPlugin extends Plugin {
         return;
       }
       const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
-      const { sent, dispatch: r } = await sendHeld(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), items);
-      const persisted = await this.persistCanonical();
-      this.surfaceBillingNotices(r.notices);
-      if (persisted.reloaded) {
-        // 반영 전에 409 재적재가 작업본을 갈았다 (ISSUE-939) — 이 재시도의 추출분도 함께 사라졌다.
-        // 큐를 걷지 않았으니 그대로 다시 보낸다(같은 달 무소비).
-        this.scheduleHeldAutoRetry();
-        return;
+      // 묶음으로 나눠 보낸다 (ISSUE-1514) — 묶음마다 반영하고 큐에서 걷는다. 지갑이 닫히면 절반씩 줄이는 길은 묶음 안에서 그대로다.
+      const size = this.settings.batchNotes;
+      this.syncing += 1;
+      this.stopSync = false;
+      let processed = 0;
+      let added = 0;
+      let reheldAll = 0;
+      let done = 0;
+      try {
+        for (let from = 0; from < count; from += size) {
+          if (from > 0 && this.stopSync) {
+            new Notice(fmt(P.syncStopped, { done, left: count - done }), 10000);
+            break;
+          }
+          const chunk = items.slice(from, from + size);
+          const { sent, dispatch: r } = await sendHeld(this.io, PLUGIN_VAULT_DIR, this.store, registry, this.extractor(), chunk);
+          const persisted = await this.persistCanonical();
+          this.surfaceBillingNotices(r.notices);
+          if (persisted.reloaded) {
+            // 반영 전에 409 재적재가 작업본을 갈았다 (ISSUE-939) — 이 묶음의 추출분도 함께 사라졌다.
+            // 큐를 걷지 않았으니 그대로 다시 보낸다(같은 달 무소비).
+            this.scheduleHeldAutoRetry();
+            return;
+          }
+          // 재시도 응답의 held 도 같은 유실 경로다 (ISSUE-850) — 큐에 남기고, 자동분이 남았으면 다시 건다.
+          const reheld = await settleHeld(this.io, PLUGIN_VAULT_DIR, sent, r.held);
+          processed += sent.length - reheld;
+          added += r.patch.added;
+          reheldAll += reheld;
+          done += sent.length;
+          if (count > size) this.showProgress(done, count);
+          if (sent.length < chunk.length) {
+            new Notice(fmt(P.heldWalletRest, { n: count - done }), 10000); // 지갑이 다 받지 못했다
+            break;
+          }
+        }
+      } finally {
+        this.syncing -= 1;
+        this.stopSync = false;
+        this.clearProgress();
       }
-      // 재시도 응답의 held 도 같은 유실 경로다 (ISSUE-850) — 큐에 남기고, 자동분이 남았으면 다시 건다.
-      const reheld = await settleHeld(this.io, PLUGIN_VAULT_DIR, sent, r.held);
-      if (sent.length - reheld > 0) new Notice(fmt(P.heldProcessed, { n: sent.length - reheld, added: r.patch.added }));
-      if (sent.length < count) new Notice(fmt(P.heldWalletRest, { n: count - sent.length }), 10000); // 지갑이 다 받지 못했다
-      if (reheld > 0) {
-        new Notice(fmt(P.extractionHeld, { n: reheld }));
+      if (processed > 0) new Notice(fmt(P.heldProcessed, { n: processed, added }));
+      if (reheldAll > 0) {
+        new Notice(fmt(P.extractionHeld, { n: reheldAll }));
         this.scheduleHeldAutoRetry();
       } else {
         this.heldRetryCount = 0;
@@ -1009,35 +1190,15 @@ class OnboardingModal extends Modal {
         }),
     );
 
+    const resumable = (await loadIndexRun(this.plugin.io, PLUGIN_VAULT_DIR)) !== null; // 끝나지 않은 색인 (ISSUE-1514)
     new Setting(contentEl)
       .setName(fmt(P.stepInitialIndex, { progress: view.progress, done: view.completed ? P.doneSuffix : "" }))
       .addButton((b) =>
         b
-          .setButtonText(P.startIndexBtn)
+          .setButtonText(resumable ? P.resumeIndexBtn : P.startIndexBtn)
           .setDisabled(!view.canStartIndex) // AC2 — 동의 전 비활성
           .onClick(async () => {
-            try {
-              const registry = await loadRegistryFile(this.plugin.io, PLUGIN_VAULT_DIR);
-              const result = await runInitialIndex(
-                this.plugin.io,
-                PLUGIN_VAULT_DIR,
-                this.plugin.reader(),
-                registry,
-                this.plugin.extractor(),
-                new Date().toISOString(),
-                () => this.plugin.store,
-              );
-              this.plugin.store = result.store; // 재색인은 정본 원자 교체 — 열린 핸들을 바꾼다
-              // PG 정본이면 지금 민다 — 재시작은 PG 로 로컬 사본을 덮으므로, 밀지 않으면 색인이 통째로 사라진다.
-              await this.plugin.persistCanonical({ redo: result.apply });
-              if (result.held.some((h) => h.permanent !== true)) this.plugin.scheduleHeldAutoRetry();
-              new Notice(
-                fmt(P.initialIndexDone, { n: result.total }) +
-                  (result.held.length > 0 ? fmt(P.initialIndexHeldSuffix, { n: result.held.length }) : ""),
-              );
-            } catch (e) {
-              new Notice(e instanceof IndexAllHeldError ? P.indexAllHeld : fmt(P.indexFailed, { msg: (e as Error).message }));
-            }
+            await this.plugin.runIndex(); // 묶음으로 나눠 돌고, 끊긴 것이 있으면 남은 노트부터 잇는다 (ISSUE-1514)
             await this.render();
           }),
       );
@@ -1409,6 +1570,28 @@ class OntoFlowSettingTab extends PluginSettingTab {
           }),
       );
 
+    // 묶음 크기와 자동 이어하기 (ISSUE-1514).
+    new Setting(containerEl)
+      .setName(P.batchNotesName)
+      .setDesc(P.batchNotesDesc)
+      .addText((t) =>
+        t
+          .setPlaceholder(String(BATCH_NOTES_DEFAULT))
+          .setValue(String(this.plugin.settings.batchNotes))
+          .onChange(async (v) => {
+            this.plugin.settings.batchNotes = clampBatchNotes(v);
+            await this.plugin.saveSettings();
+          }),
+      );
+    new Setting(containerEl)
+      .setName(P.autoResumeName)
+      .setDesc(P.autoResumeDesc)
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.autoResumeIndex).onChange(async (v) => {
+          this.plugin.settings.autoResumeIndex = v;
+          await this.plugin.saveSettings();
+        }),
+      );
     new Setting(containerEl)
       .setName(P.byoModelName)
       .setDesc(P.byoModelDesc)

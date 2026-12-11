@@ -29,6 +29,22 @@ export interface PluginStrings {
   cmdExportJsonld: string;
   cmdExportGraphml: string;
   cmdRetryHeld: string;
+  cmdResumeSync: string;
+  cmdStopSync: string;
+  statusSync: string;
+  indexStopped: string;
+  syncStopped: string;
+  indexElsewhere: string;
+  indexResuming: string;
+  indexResumable: string;
+  stopRequested: string;
+  nothingToStop: string;
+  nothingToResume: string;
+  resumeIndexBtn: string;
+  batchNotesName: string;
+  batchNotesDesc: string;
+  autoResumeName: string;
+  autoResumeDesc: string;
   cmdReextractBare: string;
   cmdImportSources: string;
   cmdSynthesize: string;
@@ -242,6 +258,22 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     cmdExportJsonld: "JSON-LD 내보내기",
     cmdExportGraphml: "GraphML 내보내기",
     cmdRetryHeld: "보류된 추출 재시도",
+    cmdResumeSync: "동기화 이어서 하기",
+    cmdStopSync: "동기화 멈추기",
+    statusSync: "동기화 {done} / {total}",
+    indexStopped: "색인을 멈췄습니다. 노트 {done}개를 처리했고, 남은 {left}개는 「동기화 이어서 하기」로 이어집니다.",
+    syncStopped: "동기화를 멈췄습니다. 노트 {done}개를 반영했고, 남은 {left}개는 다음 동기화가 이어서 처리합니다.",
+    indexElsewhere: "다른 기기에서 진행 중인 색인이 있습니다. 이 기기에서는 이어서 하지 않습니다.",
+    indexResuming: "끝나지 않은 색인을 이어서 합니다 ({done} / {total}).",
+    indexResumable: "끝나지 않은 색인이 있습니다 ({done} / {total}). 「동기화 이어서 하기」를 실행해 주세요.",
+    stopRequested: "지금 처리 중인 묶음이 끝나면 멈춥니다.",
+    nothingToStop: "진행 중인 동기화가 없습니다.",
+    nothingToResume: "이어서 할 동기화가 없습니다.",
+    resumeIndexBtn: "이어서 하기",
+    batchNotesName: "한 번에 처리할 노트 수",
+    batchNotesDesc: "색인과 동기화를 이 수만큼 나눠 처리합니다. 중간에 끊겨도 끝난 묶음은 남습니다.",
+    autoResumeName: "끝나지 않은 색인 자동으로 이어서 하기",
+    autoResumeDesc: "옵시디언을 다시 열면 남은 노트부터 이어서 처리합니다.",
     cmdReextractBare: "관계 없는 노트 다시 추출",
     // 커맨드 팔레트 검색성 (ISSUE-577) — 「따라잡기」는 은유라 검색에 안 걸린다: 행동 그대로.
     cmdImportSources: "연결한 소스 지금 가져오기",
@@ -441,6 +473,22 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     cmdExportJsonld: "Export JSON-LD",
     cmdExportGraphml: "Export GraphML",
     cmdRetryHeld: "Retry held extractions",
+    cmdResumeSync: "Resume sync",
+    cmdStopSync: "Stop sync",
+    statusSync: "Sync {done} / {total}",
+    indexStopped: "Indexing stopped. {done} notes were processed, and “Resume sync” picks up the remaining {left}.",
+    syncStopped: "Sync stopped. {done} notes were applied, and the next sync picks up the remaining {left}.",
+    indexElsewhere: "An index is in progress on another device. This device will not continue it.",
+    indexResuming: "Resuming the unfinished index ({done} / {total}).",
+    indexResumable: "There is an unfinished index ({done} / {total}). Run “Resume sync” to continue.",
+    stopRequested: "Sync will stop when the current batch finishes.",
+    nothingToStop: "No sync is running.",
+    nothingToResume: "There is no sync to resume.",
+    resumeIndexBtn: "Resume",
+    batchNotesName: "Notes per batch",
+    batchNotesDesc: "Indexing and sync are processed in batches of this size. Finished batches stay if it is interrupted.",
+    autoResumeName: "Resume an unfinished index automatically",
+    autoResumeDesc: "When you reopen Obsidian, it continues from the remaining notes.",
     cmdReextractBare: "Re-extract notes without relations",
     cmdImportSources: "Import connected sources now",
     cmdSynthesize: "Synthesize source digest notes",

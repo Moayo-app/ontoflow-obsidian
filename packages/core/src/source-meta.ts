@@ -19,12 +19,12 @@
 // ⛔ 일괄 수락(#797 cut)과 다른 종이다 — 서로 다른 N건에 도장을 찍는 것이 아니라, 사람이 내린
 //    판단 하나(「이 원문은 이 동사다」)를 같은 원문에 다시 쓰는 것이다(#192 「증분 재적용」).
 // ⛔ 사용자가 쓴 위키링크는 건드리지 않는다 — 메타 줄은 합성하는 API 소스의 노트에서만 읽는다.
-import { extractWikilinks, noteName, type CollectedChange, type CollectState } from "./collect.js";
+import { collectWrite, emptyCollectState, extractWikilinks, noteName, type CollectedChange, type CollectState } from "./collect.js";
 import { FALLBACK_VERB_ID, sameVerbRaw, systemVerbForRaw, verbForRaw, type Observation, type Registry } from "./registry.js";
 import { autoFallbackEdge, type GraphStore, type Patch } from "./store.js";
 
 /** 메타 줄을 합성하는 API 소스 (`sourceIssueMd` 소비처). Dropbox·OneNote·Confluence 는 합성하지 않는다. */
-export const SOURCE_META_KINDS = ["github", "gitlab", "linear", "asana", "jira", "gdrive", "onedrive", "evernote", "notion", "gcal", "dooray", "clickup", "teams"] as const;
+export const SOURCE_META_KINDS = ["github", "gitlab", "linear", "asana", "jira", "gdrive", "onedrive", "evernote", "notion", "gcal", "dooray", "clickup"] as const;
 
 /** 메타 원문 — 합성기가 쓰는 낱말 그대로다(동사 원문 보존 · moayo-hq#271). */
 export const SOURCE_META_RAWS = ["작성", "담당", "코멘트"] as const;
@@ -76,6 +76,17 @@ export function attachSourceMeta(
     if (now.size === 0 && old.size === 0) return c;
     return { ...c, sourceMeta: { now: Object.fromEntries(now), before: Object.fromEntries(old) } };
   });
+}
+
+/**
+ * 저장해 둔 본문에서 「새로 본 노트」의 변경을 다시 만든다 (ISSUE-1512) — 대기로 남긴 새 노트를 이어서 처리할 때
+ * 원본을 다시 받지 않는다. 수집이 처음 봤을 때와 같은 부품(`collectWrite` · `attachSourceMeta`)을 빈 상태 위에서 돌린다.
+ */
+export function createdChangeOf(sourceId: string, path: string, body: string): CollectedChange | null {
+  const scratch = emptyCollectState();
+  const change = collectWrite(scratch, path, body, { mtime: 0, size: 0 });
+  if (change === null) return null;
+  return isSourceMetaSource(sourceId) ? (attachSourceMeta([change], new Map(), scratch)[0] ?? change) : change;
 }
 
 export interface SourceMetaResolution {

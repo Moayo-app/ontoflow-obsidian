@@ -58,3 +58,16 @@ export function isTrackerNotePath(note: string): boolean {
   const sep = note.indexOf(":/");
   return sep > 0 && isWorkspaceOwnVaultSourceId(note.slice(0, sep));
 }
+
+/**
+ * 출처 노트의 소스 kind — `<sourceId>:/<경로>` 접두(source-links sourceLinkOf 와 같은 꼴)에서
+ * 결정론으로 유도한다. 복수 닻 소스 id(`github--<slug>`)는 `--` 앞이 kind 다. 접두가 없으면
+ * null — 플러그인 vault 노트(노트류)다.
+ */
+export function sourceKindOfNote(note: string): string | null {
+  const sep = note.indexOf(":/");
+  if (sep <= 0) return null;
+  const sourceId = note.slice(0, sep);
+  const dash = sourceId.indexOf("--");
+  return dash < 0 ? sourceId : sourceId.slice(0, dash);
+}

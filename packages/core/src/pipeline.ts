@@ -21,7 +21,8 @@ import {
   type MergeProposal,
   type NameResolution,
 } from "./normalize.js";
-import { promoteFallbacks, type PromotionCandidate } from "./promote.js";
+import { judgePromotions, promotionTargets, type PromotionCandidate, type PromotionTarget } from "./promote.js";
+import type { Observation, Registry } from "./registry.js";
 import type { EdgeRetract, EdgeWrite, NormalizationDictionary } from "./store.js";
 
 // 정규화가 응답에 더하는 것 — 둘 다 정본 면의 입력 재료다.
@@ -38,6 +39,31 @@ export interface NormalizedExtras {
 // 옛 허브 응답에는 이 칸이 없다. 소비 측은 부재를 빈 목록으로 읽는다.
 export interface PromotionExtras {
   promotions?: PromotionCandidate[];
+  /**
+   * 미룬 판정의 대상 (ISSUE-1512) — `deferPromotion` 으로 부른 호출만 싣는다. 그때 `promotions` 는 빈 목록이다:
+   * 부른 쪽이 묶음마다 대상을 모아 주행 끝에 한 번 판정한다(`judgePromotions`).
+   */
+  promotionTargets?: PromotionTarget[];
+}
+
+/** 서빙 경로의 선택 (ISSUE-1512). */
+export interface ProcessOptions {
+  /** 승격 판정을 미룬다 — 엔진 호출 없이 대상만 돌려준다. */
+  deferPromotion?: boolean;
+}
+
+async function promotionOf(
+  engine: Engine,
+  registry: Registry,
+  edges: readonly EdgeWrite[],
+  observations: readonly Observation[],
+  resolutions: readonly NameResolution[],
+  concurrency: number | undefined,
+  options: ProcessOptions | undefined,
+): Promise<PromotionExtras> {
+  const targets = promotionTargets(edges, observations, resolutions);
+  if (options?.deferPromotion === true) return { promotions: [], promotionTargets: targets };
+  return { promotions: (await judgePromotions(engine, registry, targets, concurrency)).candidates };
 }
 
 // 허브는 무상태라 별칭 사전도 요청에 실려 온다 (설계 결정 ⓐ — 출처는 언제나 정본).
@@ -131,6 +157,7 @@ export async function processIncremental(
    * 정규화 단은 사전 순서 의존이라 비범위.
    */
   concurrency?: number,
+  options?: ProcessOptions,
 ): Promise<PipelineIncrementalResponse> {
   const extracted = await extractIncremental(engine, request, onNote, concurrency);
   const dictionary = withNames(
@@ -140,14 +167,7 @@ export async function processIncremental(
   const normalized = await normalizeOutputs(engine, dictionary, extracted.add, extracted.retract, onName);
   // 승격 판정은 정규화가 끝난 엣지 위에 선다 — 후보의 (s, o, note) 가 정본에 박힐 그 엣지라,
   // 수락 패치(폴백 철회 + 사람이 고른 동사)가 엇나갈 자리가 없다. 실패는 후보 0 으로 접힌다.
-  const promoted = await promoteFallbacks(
-    engine,
-    request.registry,
-    normalized.add,
-    extracted.proposals,
-    normalized.resolutions,
-    concurrency,
-  );
+  const promoted = await promotionOf(engine, request.registry, normalized.add, extracted.proposals, normalized.resolutions, concurrency, options);
   return {
     add: normalized.add,
     retract: normalized.retract,
@@ -155,7 +175,7 @@ export async function processIncremental(
     held: extracted.held,
     aliases: normalized.aliases,
     merges: normalized.merges,
-    promotions: promoted.candidates,
+    ...promoted,
   };
 }
 
@@ -197,17 +217,11 @@ export async function processReindex(
    * 의존이라 비범위.
    */
   concurrency?: number,
+  options?: ProcessOptions,
 ): Promise<PipelineReindexResponse> {
   const extracted = await extractReindex(engine, request, onNote, concurrency);
   const normalized = await normalizeReindexEdges(engine, extracted.edges, request.dictionary, onName);
-  const promoted = await promoteFallbacks(
-    engine,
-    request.registry,
-    normalized.edges,
-    extracted.proposals,
-    normalized.resolutions,
-    concurrency,
-  );
+  const promoted = await promotionOf(engine, request.registry, normalized.edges, extracted.proposals, normalized.resolutions, concurrency, options);
   return {
     edges: normalized.edges,
     proposals: extracted.proposals,
@@ -215,6 +229,6 @@ export async function processReindex(
     versions: extracted.versions,
     aliases: normalized.aliases,
     merges: normalized.merges,
-    promotions: promoted.candidates,
+    ...promoted,
   };
 }

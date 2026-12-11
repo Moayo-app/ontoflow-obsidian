@@ -25,6 +25,19 @@ export interface PluginSettings {
   byoApiKey: string | null;
   /** 옛 판이 남긴 공유 표시의 정리가 끝났다 — 거둘 것이 없던 시작에서 선다. */
   staleSharesCleared: boolean;
+  /** 한 묶음의 노트 수 (ISSUE-1514) — 색인 · 증분 전송 · 보류 재전송이 이 수로 나뉜다. */
+  batchNotes: number;
+  /** 끝나지 않은 색인을 옵시디언을 열 때 스스로 잇는다 (ISSUE-1514). */
+  autoResumeIndex: boolean;
+}
+
+/** 묶음 크기의 기본값과 범위 — 허브의 가져오기와 같은 기본값이다(ISSUE-1512). */
+export const BATCH_NOTES_DEFAULT = 50;
+export const BATCH_NOTES_MAX = 500;
+export function clampBatchNotes(v: unknown): number {
+  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
+  if (!Number.isFinite(n) || n < 1) return BATCH_NOTES_DEFAULT;
+  return Math.min(BATCH_NOTES_MAX, Math.floor(n));
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -37,6 +50,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   byoModel: "",
   byoApiKey: null,
   staleSharesCleared: false,
+  batchNotes: BATCH_NOTES_DEFAULT,
+  autoResumeIndex: true,
 };
 
 export function parseSettings(raw: unknown): PluginSettings {
@@ -52,6 +67,8 @@ export function parseSettings(raw: unknown): PluginSettings {
     byoModel: typeof doc.byoModel === "string" ? doc.byoModel.trim() : DEFAULT_SETTINGS.byoModel,
     byoApiKey: typeof doc.byoApiKey === "string" && doc.byoApiKey.length > 0 ? doc.byoApiKey : null,
     staleSharesCleared: doc.staleSharesCleared === true,
+    batchNotes: clampBatchNotes(doc.batchNotes),
+    autoResumeIndex: doc.autoResumeIndex !== false,
   };
 }
 

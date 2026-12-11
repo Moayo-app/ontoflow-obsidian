@@ -159,6 +159,8 @@ export interface Account {
    * 않는다: 보관의 근거가 이 기록이다.
    */
   clickupKeepConsentAt?: string;
+  /** 개인 연결을 닫은 뒤 워크스페이스 대상으로 연결한 업무 도구 (ISSUE-1459) — 개인 데이터베이스로는 가져오지 않는다. */
+  workspaceOnlySources?: readonly string[];
   /**
    * 로컬 정본 표식 (ISSUE-940 — #936 D3a) — 옵시디언 플러그인이 「정본 = vault 안 SQLite」를
    * 신고한 계정. 이 계정의 개인 문맥은 허브가 당기지 않는다: 당기면 제공 자리가 생겨 같은 소스로
@@ -668,7 +670,7 @@ export interface PolarEvent {
     paid?: boolean;
     /** 할인 뒤·세금 전 실결제액(센트) — 환불이 돌려줄 금액의 축. */
     net_amount?: number;
-    /** 단가 기반 가격의 수량 — 우리 팩은 고정가 단일이라 null 로 온다(아래 주석). */
+    /** 단가 기반 가격의 수량 — 워크스페이스 구독은 멤버 수(ISSUE-1434), 고정가인 팩은 null 로 온다(아래 주석). */
     units?: number | null;
     currency?: string;
   };
@@ -1173,6 +1175,13 @@ export interface UsageRecord {
    */
   initialHeld?: string[];
   /**
+   * 열린 첫 색인 주행 (ISSUE-1511) — 첫 묶음이 열고 마지막 묶음이 닫는다. 닫히면 이 칸이 사라지고
+   * `initialIndexAt` 이 찍힌다. 달이 바뀌어도 남는다(첫 색인의 몫이다).
+   */
+  initialRun?: InitialIndexRun;
+  /** 워크스페이스 지갑 전용 — 멤버별 열린 첫 색인 주행 (ISSUE-1511). */
+  initialRunBy?: Record<string, InitialIndexRun>;
+  /**
    * 사용량 고지 장부 (AC12 — 80% 알림 · 100% 거래 고지) — 보낸 시각. ⭐ **주기 귀속**이다:
    * 달이 바뀌면 지갑과 함께 비워져 「같은 주기에 중복 발송되지 않는다」가 이 한 자리로 선다.
    */
@@ -1321,6 +1330,13 @@ export type ExtractionKind = "initial-index" | "incremental" | "synthesis";
 export interface ExtractionRequest {
   kind: ExtractionKind;
   /**
+   * 첫 색인 주행의 전체 노트 키 (ISSUE-1511) — **주행을 여는 호출에서만 읽는다.** 없으면 `notes` 가 전체다.
+   * 열린 주행이 있으면 무시한다: 호출마다 다른 목록을 보내도 첫 묶음이 정한 분모가 바뀌지 않는다.
+   */
+  manifest?: string[];
+  /** 영구 보류된 노트의 키 (ISSUE-1511) — 주행 목록에서 빼기만 한다. 차감도 무료도 없다. */
+  dropped?: string[];
+  /**
    * 처리할 노트 — 식별자(경로)와 처리량(자 수)뿐이다: 내용은 이 판정에 닿지 않는다.
    * 합성의 식별자는 `synthesis:<소스id>` 다 — vault·소스 노트 경로(`<id>:/…`)와 꼴이 달라
    * 충돌이 없고, 「그 달 그 소스 재합성 무소비」가 추출의 유지권과 같은 기구로 선다.
@@ -1348,6 +1364,114 @@ function chargedFor(charged: Record<string, number>, note: BilledNote): number {
   const byHash = charged[note.id];
   if (typeof byHash === "number") return byHash;
   return (note.legacyId === undefined ? undefined : charged[note.legacyId]) ?? 0;
+}
+
+// ---- 첫 색인 주행 (ISSUE-1511 · #1507 판정 2, Henry 2026-12-11) ----
+//
+// 「최초 색인 무료」를 호출이 아니라 **주행**으로 센다. 첫 묶음이 주행을 열며 전체 노트의 키를 적고,
+// 그 목록에 남아 있는 노트는 몇 번째 묶음이든 · 달이 바뀌었든 · 끊겼다 이어졌든 차감 0 이다.
+// 목록이 비면 주행이 닫히고 그때 `initialIndexAt` 이 찍힌다 — 사용자 데이터베이스당 영구 1회 그대로다.
+// ⛔ 목록 밖의 노트는 무료가 아니다. 분모는 여는 호출이 한 번 정하고, 그 뒤의 `manifest` 는 읽지 않는다.
+
+/** 열린 첫 색인 주행. 키는 `chargedNotes` 와 같은 해시다 — 평문 경로는 여기 오지 않는다. */
+export interface InitialIndexRun {
+  openedAt: string;
+  /** 마지막으로 목록이 줄어든 시각 — 진전이 없는 주행을 닫는 기준이다. */
+  progressAt: string;
+  /** 여는 호출이 정한 전체 노트 수. */
+  total: number;
+  /** 아직 처리되지 않은 노트의 키. */
+  pending: string[];
+}
+
+/** 진전 없이 이만큼 지난 주행은 닫는다 — 무료 창이 영원히 열려 있지 않게. */
+export const INITIAL_RUN_IDLE_DAYS = 30;
+
+interface InitialSlot {
+  at: string | null;
+  run: InitialIndexRun | undefined;
+}
+
+/** 첫 색인 장부의 자리 — 개인 지갑은 지갑 자체, 워크스페이스 지갑은 멤버별이다. */
+function initialSlotOf(usage: UsageRecord, memberId: string | undefined): InitialSlot {
+  if (memberId === undefined) return { at: usage.initialIndexAt, run: usage.initialRun };
+  return { at: usage.initialIndexBy?.[memberId] ?? null, run: usage.initialRunBy?.[memberId] };
+}
+
+function withInitialSlot(usage: UsageRecord, slot: InitialSlot, memberId: string | undefined): UsageRecord {
+  if (memberId === undefined) {
+    const { initialRun: _run, ...rest } = usage;
+    return { ...rest, initialIndexAt: slot.at, ...(slot.run === undefined ? {} : { initialRun: slot.run }) };
+  }
+  const { initialRunBy, ...rest } = usage;
+  const runs = { ...(initialRunBy ?? {}) };
+  if (slot.run === undefined) delete runs[memberId];
+  else runs[memberId] = slot.run;
+  const by = { ...(usage.initialIndexBy ?? {}) };
+  if (slot.at !== null) by[memberId] = slot.at;
+  return {
+    ...rest,
+    ...(Object.keys(by).length === 0 ? {} : { initialIndexBy: by }),
+    ...(Object.keys(runs).length === 0 ? {} : { initialRunBy: runs }),
+  };
+}
+
+const runIdleMs = (run: InitialIndexRun, now: string): number => Date.parse(now) - Date.parse(run.progressAt);
+
+/** 진전 없이 30일이 지난 주행을 닫는다 — 닫히면 첫 색인을 쓴 것이다 (AC6). */
+function expireInitialSlot(slot: InitialSlot, now: string): InitialSlot {
+  if (slot.run === undefined || !(runIdleMs(slot.run, now) > INITIAL_RUN_IDLE_DAYS * 86_400_000)) return slot;
+  return { at: slot.at ?? now, run: undefined };
+}
+
+/** 주행을 연다 — 첫 색인을 아직 쓰지 않았고 열린 주행이 없을 때만. 분모는 여기서 한 번 정해진다 (AC8). */
+function openInitialSlot(slot: InitialSlot, request: ExtractionRequest, now: string): InitialSlot {
+  if (request.kind !== "initial-index" || slot.at !== null || slot.run !== undefined) return slot;
+  const pending = [...new Set(request.manifest ?? request.notes.map((n) => n.id))];
+  return { at: null, run: { openedAt: now, progressAt: now, total: pending.length, pending } };
+}
+
+/** 처리됐거나 영구 보류된 노트를 목록에서 뺀다. 목록이 비면 닫고 그때 완주 시각을 찍는다. */
+function settleInitialSlot(slot: InitialSlot, done: readonly string[], now: string): InitialSlot {
+  if (slot.run === undefined) return slot;
+  const gone = new Set(done);
+  const pending = slot.run.pending.filter((k) => !gone.has(k));
+  if (pending.length === 0) return { at: slot.at ?? now, run: undefined };
+  if (pending.length === slot.run.pending.length) return slot;
+  return { at: slot.at, run: { ...slot.run, pending, progressAt: now } };
+}
+
+/**
+ * 한 노트도 처리되지 않은 호출의 장부 (ISSUE-1511) — 주행을 열고(분모 고정) 영구 보류분만 뺀다.
+ * 차감 · 유지권 스탬프는 없다. 바뀐 것이 없으면 null 이다.
+ */
+export function holdInitialRun(usage: UsageRecord, request: ExtractionRequest, now: string, memberId?: string): UsageRecord | null {
+  const before = initialSlotOf(usage, memberId);
+  const after = settleInitialSlot(openInitialSlot(expireInitialSlot(before, now), request, now), request.dropped ?? [], now);
+  return after === before ? null : withInitialSlot(usage, after, memberId);
+}
+
+/** 화면이 그리는 첫 색인의 상태 (ISSUE-1511) — 수와 기한뿐이다. */
+export interface InitialIndexProgress {
+  done: number;
+  total: number;
+  /** 이 시각까지 진전이 없으면 주행이 닫힌다. */
+  closesAt: string;
+}
+
+export function initialIndexProgressOf(usage: UsageRecord, now: string, memberId?: string): InitialIndexProgress | null {
+  const { run } = expireInitialSlot(initialSlotOf(usage, memberId), now);
+  if (run === undefined) return null;
+  return {
+    done: run.total - run.pending.length,
+    total: run.total,
+    closesAt: new Date(Date.parse(run.progressAt) + INITIAL_RUN_IDLE_DAYS * 86_400_000).toISOString(),
+  };
+}
+
+/** 첫 색인을 썼는가 — 닫힌 주행(또는 30일 지난 주행)만 「썼다」다. 열린 주행은 아직 쓰는 중이다. */
+export function initialIndexUsedOf(usage: UsageRecord, now: string, memberId?: string): boolean {
+  return expireInitialSlot(initialSlotOf(usage, memberId), now).at !== null;
 }
 
 /** 첫 색인 보류분을 적는다 — 영구 보류는 부르는 쪽이 뺀다(고쳐 쓴 새 글이 무료가 되지 않게). */
@@ -1448,6 +1572,8 @@ export function decideCreditSpend(
   packs: readonly CreditPack[],
   request: ExtractionRequest,
   now: string,
+  /** 워크스페이스 지갑이면 그 멤버 — 첫 색인은 사람×워크스페이스다 (#193). */
+  memberId?: string,
 ): ExtractionDecision {
   if (!Array.isArray(request.notes) || request.notes.length === 0) {
     throw new BillingError(422, ["처리할 노트가 없습니다"]);
@@ -1458,52 +1584,25 @@ export function decideCreditSpend(
     }
   }
   const period = monthOf(now);
-  const current: UsageRecord =
+  const rolled: UsageRecord =
     usage.period === period ? usage : { ...usage, period, credits: 0, chargedNotes: {}, notices: {} };
-
-  if (request.kind === "initial-index") {
-    // 최초 색인은 소비 0 · 영구 1회 (AC7·AC10). 재실행은 거절하지 않는다 (ISSUE-564) —
-    // ⛔ 옛 402(「재색인은 구독 몫」)는 자리 반출+소멸 뒤 재탄생(rev 0)을 영원히 막아
-    //    「언제든 전량 반출과 소멸이 가능합니다」를 거짓으로 만들었다 (Henry 실왕복, rev 82).
-    // ⭐ 그렇다고 장부 리셋(재탄생 = 공짜 최초)도 아니다 — 그건 「소진 → 소멸 → 재탄생」으로
-    //    월 상한을 우회시킨다(Henry 어뷰징 지적). 답은 **증분 과금 의미론으로의 폴스루**다:
-    //    유지권(chargedNotes — 계정 축이라 자리 소멸에도 산다)이 같은 달 재추출을 0 으로
-    //    만들고, 새·변경 노트만 정상 소비된다 — 재건은 서고, 장부 우회 소득은 0 이다.
-    //    plan.reindex(유료 재색인 가용)는 종전대로 소비 0 이다.
-    if (plan.reindex || current.initialIndexAt === null) {
-      // ⭕ 유지권 스탬프 (Henry 승인, 2026-11-18 — 「죄책감을 들게 하는 작업이 아니다」) —
-      // 소비 0 경로도 「그 달 처리된 노트」다: 경로 불문 한 문장(「그 달 그 노트의 최신
-      // 유지권」)이 되어, 최초 색인 직후의 소멸→재건이 같은 달이면 진짜 0 으로 선다.
-      // 어뷰징 소득 무변 — 재처리는 이미 그 달 받은 처리의 반복이고, 새 처리량은 그대로
-      // 과금되며, 빈도는 크레딧이 아니라 토큰 버킷의 몫이다 (#353 — 제8조③).
-      const nextCharged = { ...(current.chargedNotes ?? {}) };
-      for (const note of request.notes) {
-        if (chargedFor(nextCharged, note) > 0) continue;
-        nextCharged[note.id] = creditsForChars(note.chars); // **쓰기는 해시 키뿐** (P2 ①)
-      }
-      return {
-        allowed: true,
-        usage: {
-          ...settleInitialHeld(current, request.notes),
-          initialIndexAt: current.initialIndexAt ?? now,
-          chargedNotes: nextCharged,
-          lastAt: now,
-        },
-        packs: [...packs],
-        creditsSpent: 0,
-        notices: [], // 소비 0 — 임계가 움직이지 않는다
-      };
-    }
-    // 무료 층 재실행 — 아래 증분 가격으로 떨어진다 (유지권 교차).
-  }
+  // 첫 색인 주행 (ISSUE-1511) — 닫을 것은 닫고(AC6), 열 것은 연다(AC8). 열린 주행의 목록에 남은 노트가 무료다.
+  const slot = openInitialSlot(expireInitialSlot(initialSlotOf(rolled, memberId), now), request, now);
+  const current = withInitialSlot(rolled, slot, memberId);
+  // 전체 재색인(유료 요금제)은 종전대로 소비 0 이다 — 목록과 무관하게 그 호출의 노트 전부.
+  // ⛔ 무료 층의 재실행은 거절하지 않고 증분 가격으로 센다 (ISSUE-564): 유지권(chargedNotes)이 같은 달
+  //    재추출을 0 으로 만들고 새 · 변경 노트만 소비된다. 장부를 되돌려 주지 않으므로 「소진 → 소멸 →
+  //    재탄생」으로 월 상한을 우회할 수 없다.
+  const freeAll = request.kind === "initial-index" && plan.reindex;
 
   const charged = current.chargedNotes ?? {};
   let cost = 0;
-  const heldFree = new Set(current.initialHeld ?? []); // 첫 색인에서 보류된 노트 — 첫 색인의 몫이다 (ISSUE-1411)
+  // 첫 색인의 몫 — 열린 주행에 남은 노트(ISSUE-1511)와, 옛 장부의 보류분(ISSUE-1411).
+  const firstIndexFree = new Set([...(slot.run?.pending ?? []), ...(current.initialHeld ?? [])]);
   const seen = new Set<string>(); // 한 요청 안 같은 id 도 한 번만 — 장부(nextCharged)와 같은 규칙 (#441)
   for (const note of request.notes) {
     // 같은 달 같은 노트는 무소비 — 「그 달 그 노트의 최신 유지권」 (#193).
-    if (seen.has(note.id) || heldFree.has(note.id) || chargedFor(charged, note) > 0) continue;
+    if (freeAll || seen.has(note.id) || firstIndexFree.has(note.id) || chargedFor(charged, note) > 0) continue;
     seen.add(note.id);
     cost += creditsForChars(note.chars);
   }
@@ -1527,13 +1626,16 @@ export function decideCreditSpend(
   }
   const fromMonthly = Math.min(cost, quota === null ? cost : monthlyLeft);
   const fromPacks = cost - fromMonthly;
+  // 유지권 스탬프 — 소비 0 경로도 「그 달 처리된 노트」다 (Henry 승인 2026-11-18): 첫 색인 직후의
+  // 소멸 → 재건이 같은 달이면 0 으로 선다. **쓰기는 해시 키뿐** (P2 ①).
   const nextCharged = { ...charged };
   for (const note of request.notes) {
-    if ((nextCharged[note.id] ?? 0) > 0) continue;
+    if (chargedFor(nextCharged, note) > 0) continue;
     nextCharged[note.id] = creditsForChars(note.chars);
   }
+  const settledSlot = settleInitialSlot(slot, [...request.notes.map((n) => n.id), ...(request.dropped ?? [])], now);
   const spent: UsageRecord = {
-    ...settleInitialHeld(current, request.notes),
+    ...withInitialSlot(settleInitialHeld(current, request.notes), settledSlot, memberId),
     credits: current.credits + fromMonthly,
     chargedNotes: nextCharged,
     lastAt: now,
@@ -1740,7 +1842,7 @@ export interface ConsoleView {
    * 있었다). 지금 기준은 「쿼터가 유한한가」이므로 하위 유료 층도 이 칸을 받는다. 무제한
    * 요금제면 null 이고 화면이 막대를 그리지 않는다.
    */
-  freeTier: { monthlyCredits: number; used: number; initialIndexUsed: boolean } | null;
+  freeTier: { monthlyCredits: number; used: number; initialIndexUsed: boolean; initialIndex: InitialIndexProgress | null } | null;
   /**
    * 사용량 — 쿼터와 별개 축이다: 쿼터는 유한한 요금제에만 있고(freeTier), 사용량은 전 층이
    * 본다. 실린 것은 집계 레코드 그대로 건수·시점뿐이다 — 노트 제목·경로가 들어올 필드가
@@ -1815,7 +1917,7 @@ export function consoleView(
     freeTier:
       quota === null
         ? null
-        : { monthlyCredits: quota, used: usage.credits, initialIndexUsed: usage.initialIndexAt !== null },
+        : { monthlyCredits: quota, used: usage.credits, initialIndexUsed: initialIndexUsedOf(usage, now), initialIndex: initialIndexProgressOf(usage, now) },
     usage: { period: usage.period, credits: usage.credits, lastAt: usage.lastAt },
     packsBalance: packsBalance(packs, now),
     packs: packListView(packs, now),

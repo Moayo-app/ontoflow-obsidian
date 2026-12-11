@@ -54,6 +54,7 @@ import {
   parseProjection,
   projectionDataFor,
   rebuild,
+  scratchStore,
   reconcile,
   recordAliases,
   recordIndexProgress,
@@ -74,6 +75,7 @@ import {
   startInitialIndex,
   type CanonicalDump,
   type CollectedChange,
+  type EdgeWrite,
   type ContextEdge,
   type Engine,
   type EngineFetchLike,
@@ -786,6 +788,65 @@ export async function sendToHub(
   };
 }
 
+/** 한 번의 전송이 남긴 것 — 묶음으로 나눠 보낸 결과 (ISSUE-1514). */
+export interface BatchedDispatch {
+  /** 끝난 묶음들의 합. */
+  dispatch: HubDispatch;
+  /** 끝난 묶음에 실린 변경. */
+  sent: CollectedChange[];
+  /** 보내지 못한 변경 — 멈췄거나 한 묶음이 실패했다. 호출자가 보류 큐로 잇는다. */
+  rest: CollectedChange[];
+  /** 실패한 묶음의 오류. 멈춘 것은 오류가 아니다. */
+  error: unknown;
+  stopped: boolean;
+}
+
+/**
+ * 증분 전송을 묶음으로 나눈다 (ISSUE-1514). 묶음마다 추출 → 정본 반영이 끝나고 `afterBatch` 가 불린다(저장 · 진행 표시).
+ * 묶음 사이에서 `stop` 을 읽는다: 멈추면 끝난 묶음은 남고 나머지는 `rest` 로 돌아간다. 한 묶음이 실패하면 그 묶음부터가
+ * `rest` 다 — 앞의 묶음은 이미 반영됐다.
+ */
+export async function sendToHubInBatches(
+  io: FileIo,
+  vaultDir: string,
+  store: GraphStore,
+  registry: Registry,
+  hub: Extractor,
+  changes: readonly CollectedChange[],
+  opts: {
+    batchNotes?: number;
+    stop?: () => boolean;
+    afterBatch?: (batch: readonly CollectedChange[], dispatch: HubDispatch, done: number, total: number) => Promise<void>;
+  } = {},
+): Promise<BatchedDispatch> {
+  const size = Math.max(1, Math.floor(opts.batchNotes ?? INDEX_BATCH_NOTES));
+  const total = changes.length;
+  const sum: HubDispatch = { patch: zeroPatch(), held: [], verbObservations: 0, aliasesRecorded: 0, mergesQueued: 0, notices: [] };
+  const sent: CollectedChange[] = [];
+  for (let from = 0; from < total; from += size) {
+    if (from > 0 && opts.stop?.() === true) return { dispatch: sum, sent, rest: changes.slice(from), error: null, stopped: true };
+    const batch = changes.slice(from, from + size);
+    let dispatch: HubDispatch;
+    try {
+      dispatch = await sendToHub(io, vaultDir, store, registry, hub, batch);
+    } catch (error) {
+      return { dispatch: sum, sent, rest: changes.slice(from), error, stopped: false };
+    }
+    sum.patch.added += dispatch.patch.added;
+    sum.patch.updated += dispatch.patch.updated;
+    sum.patch.skipped += dispatch.patch.skipped;
+    sum.patch.retracted += dispatch.patch.retracted;
+    sum.held.push(...dispatch.held);
+    sum.verbObservations += dispatch.verbObservations;
+    sum.aliasesRecorded += dispatch.aliasesRecorded;
+    sum.mergesQueued += dispatch.mergesQueued;
+    for (const n of dispatch.notices) if (!sum.notices.includes(n)) sum.notices.push(n);
+    sent.push(...batch);
+    await opts.afterBatch?.(batch, dispatch, Math.min(total, from + size), total);
+  }
+  return { dispatch: sum, sent, rest: [], error: null, stopped: false };
+}
+
 // ---- 오프라인 보류 (#12 AC5) — 추출 몫만 쌓는다: 로컬 효과는 applyLocal 이 이미 반영했다 ----
 
 export async function holdForLater(
@@ -896,6 +957,7 @@ export class IndexAllHeldError extends Error {
 export async function resetInterruptedIndex(io: FileIo, vaultDir: string): Promise<boolean> {
   const state = await loadOnboarding(io, vaultDir);
   if (state.indexing === null || state.completedAt !== null) return false;
+  if ((await loadIndexRun(io, vaultDir)) !== null) return false; // 진행 기록이 있으면 지우지 않는다 — 이어서 한다 (ISSUE-1514)
   await saveOnboarding(io, vaultDir, abortInitialIndex(state));
   return true;
 }
@@ -920,7 +982,10 @@ export async function runInitialIndex(
    * 관계는 그대로 가고, 새로 추출한 노트의 자동 관계만 바뀐다. 추출이 길어 교체 시점에 다시 읽는다.
    */
   current: () => GraphStore | null = () => null,
+  /** 묶음으로 나눠 보낸다 (ISSUE-1514) — 없으면 호출 하나의 옛 꼴이다(주행 단위 장부를 모르는 허브). */
+  run: IndexRunOptions | null = null,
 ): Promise<InitialIndexResult> {
+  if (run !== null) return runBatchedIndex(io, vaultDir, reader, registry, hub, now, current, run);
   // AC2 — 동의(와 선행 단계) 전이면 수집 적재조차 시작하지 않는다: 관문을 먼저 지난다.
   // (전이 자체는 노트 수가 확정된 뒤 실제 수로 다시 한다 — 여기서는 관문 판정만 빌린다.)
   startInitialIndex(await loadOnboarding(io, vaultDir), 0);
@@ -991,6 +1056,348 @@ export async function runInitialIndex(
     await saveOnboarding(io, vaultDir, abortInitialIndex(await loadOnboarding(io, vaultDir)));
     throw e;
   }
+}
+
+// ---- 묶음으로 나눈 첫 색인 (ISSUE-1514) — 묶음마다 결과를 곁에 적고, 끊기면 남은 노트부터 잇는다 ----
+//
+// 열린 정본은 주행이 끝날 때까지 그대로다(투영 · 로컬 MCP 가 반쯤 빈 그래프를 읽지 않는다). 묶음의 결과는
+// 그래프 홈의 `index-run/` 에 묶음마다 한 파일로 쌓이고, 주행이 끝나면 한 번에 정본으로 바꿔 끼운 뒤 지운다.
+// 진행 기록(`run.json`)은 판 · 전체 목록 · 끝난 노트를 든다. 본문은 적지 않는다: 끝난 노트는 본문의 지문만 남긴다.
+
+/** 한 묶음의 노트 수 — 허브의 가져오기와 같은 기본값이다(ISSUE-1512). */
+export const INDEX_BATCH_NOTES = 50;
+const INDEX_RUN_DIR = "index-run";
+const INDEX_RUN_SCHEMA = 1;
+
+export interface IndexRunRecord {
+  schema: typeof INDEX_RUN_SCHEMA;
+  /** 이 주행을 연 기기 — 동기화된 vault 에서 다른 기기는 잇지 않는다. */
+  device: string;
+  startedAt: string;
+  /** 판 — 등록부 버전과 추출 지시문 버전. 지시문 버전은 첫 묶음의 응답이 알려 준다. */
+  registry: number;
+  prompt: string | null;
+  /** 주행의 전체 노트(정렬) — 분모이자 묶음의 순서다. */
+  notes: string[];
+  /** 끝난 노트 → 처리한 본문의 지문. 그 뒤 고친 노트는 지문이 달라 다시 처리한다. */
+  done: Record<string, string>;
+  /** 끝난 노트 → 그 노트를 마지막으로 처리한 묶음 번호. 고쳐서 다시 처리한 노트의 옛 묶음 결과는 쓰지 않는다. */
+  at: Record<string, number>;
+  /** 보류로 돌아온 노트 — 주행 끝에 재시도 큐로 간다. */
+  held: HeldNote[];
+  /** 곁에 쌓인 묶음 파일의 수. */
+  batches: number;
+}
+
+interface IndexRunBatch {
+  edges: EdgeWrite[];
+  aliases: { node: string; alias: string }[];
+  merges: MergeProposal[];
+  proposals: Parameters<typeof observeVerbs>[1];
+  promotions: PromotionCandidate[];
+}
+
+export interface IndexRunOptions {
+  /** 이 기기의 표지. */
+  device: string;
+  /** 한 묶음의 노트 수. */
+  batchNotes?: number;
+  /** 묶음 사이에서 읽는다 — true 면 거기서 멈춘다(끝난 묶음은 남는다). */
+  stop?: () => boolean;
+  /** 묶음이 끝날 때마다 — 끝난 수와 전체 수. */
+  onProgress?: (done: number, total: number) => void;
+}
+
+/** 사용자가 멈췄다 — 진행 기록은 남아 있고 다음에 이어진다. */
+export class IndexRunStopped extends Error {
+  constructor(
+    readonly done: number,
+    readonly total: number,
+  ) {
+    super(`색인을 멈췄다 (${String(done)}/${String(total)})`);
+    this.name = "IndexRunStopped";
+  }
+}
+
+/** 다른 기기가 연 주행이 있다 — 이 기기는 잇지 않는다. */
+export class IndexRunElsewhere extends Error {
+  constructor() {
+    super("다른 기기에서 진행 중인 색인이 있다");
+    this.name = "IndexRunElsewhere";
+  }
+}
+
+/** 본문의 지문 — 암호 용도가 아니다: 「그 뒤 고쳤는가」만 가른다. 길이를 함께 실어 충돌을 줄인다. */
+export function bodyMark(body: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x01000193;
+  for (let i = 0; i < body.length; i++) {
+    const c = body.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193) >>> 0;
+    b = Math.imul(b + c, 0x85ebca6b) >>> 0;
+  }
+  return `${String(body.length)}.${a.toString(36)}.${b.toString(36)}`;
+}
+
+async function indexRunDir(io: FileIo, vaultDir: string): Promise<string> {
+  return `${(await resolveHome(io, vaultDir)).dir}/${INDEX_RUN_DIR}`;
+}
+
+export async function loadIndexRun(io: FileIo, vaultDir: string): Promise<IndexRunRecord | null> {
+  const text = await io.readText(`${await indexRunDir(io, vaultDir)}/run.json`);
+  if (text === null) return null;
+  try {
+    const doc = JSON.parse(text) as Partial<IndexRunRecord>;
+    if (doc.schema !== INDEX_RUN_SCHEMA || typeof doc.device !== "string" || !Array.isArray(doc.notes)) return null;
+    return {
+      schema: INDEX_RUN_SCHEMA,
+      device: doc.device,
+      startedAt: typeof doc.startedAt === "string" ? doc.startedAt : "",
+      registry: typeof doc.registry === "number" ? doc.registry : -1,
+      prompt: typeof doc.prompt === "string" ? doc.prompt : null,
+      notes: doc.notes.filter((n): n is string => typeof n === "string"),
+      done: typeof doc.done === "object" && doc.done !== null ? doc.done : {},
+      at: typeof doc.at === "object" && doc.at !== null ? doc.at : {},
+      held: Array.isArray(doc.held) ? doc.held : [],
+      batches: typeof doc.batches === "number" && doc.batches >= 0 ? Math.floor(doc.batches) : 0,
+    };
+  } catch {
+    return null; // 깨진 기록은 없는 것이다 — 새 주행이 열린다
+  }
+}
+
+async function saveIndexRun(io: FileIo, vaultDir: string, record: IndexRunRecord): Promise<void> {
+  const dir = await indexRunDir(io, vaultDir);
+  await io.mkdir(dir);
+  // 쓰다 죽어도 옛 기록이 온전하다 — 곁에 쓰고 바꿔 끼운다.
+  await io.writeText(`${dir}/run.json.tmp`, JSON.stringify(record));
+  await io.rename(`${dir}/run.json.tmp`, `${dir}/run.json`);
+}
+
+/** 진행 기록과 곁의 묶음 파일을 지운다. 기록이 아는 수보다 하나 더 지운다 — 기록 직전에 죽은 묶음 파일까지. */
+export async function clearIndexRun(io: FileIo, vaultDir: string): Promise<void> {
+  const dir = await indexRunDir(io, vaultDir);
+  const record = await loadIndexRun(io, vaultDir);
+  const upTo = (record?.batches ?? 0) + 1;
+  for (let k = 1; k <= upTo; k++) await io.remove(`${dir}/b${String(k)}.json`);
+  await io.remove(`${dir}/run.json.tmp`);
+  await io.remove(`${dir}/run.json`);
+  // 빈 폴더는 둔다 — 옵시디언의 파일 지우기는 폴더를 받지 않는다.
+}
+
+async function loadRunBatch(io: FileIo, dir: string, k: number): Promise<IndexRunBatch | null> {
+  const text = await io.readText(`${dir}/b${String(k)}.json`);
+  if (text === null) return null;
+  try {
+    return JSON.parse(text) as IndexRunBatch;
+  } catch {
+    return null;
+  }
+}
+
+/** 남은 노트 — 목록의 순서 그대로: 지금 vault 에 있고, 아직 안 했거나 그 뒤 고친 것. */
+export function indexRunRemaining(record: IndexRunRecord, files: Record<string, { body: string }>): string[] {
+  return record.notes.filter((note) => {
+    const file = files[note];
+    return file !== undefined && record.done[note] !== bodyMark(file.body);
+  });
+}
+
+async function runBatchedIndex(
+  io: FileIo,
+  vaultDir: string,
+  reader: VaultReader,
+  registry: Registry,
+  hub: Extractor,
+  now: string,
+  current: () => GraphStore | null,
+  run: IndexRunOptions,
+): Promise<InitialIndexResult> {
+  startInitialIndex(await loadOnboarding(io, vaultDir), 0); // 관문 — 동의 전이면 아무것도 읽지 않는다
+  const dir = await indexRunDir(io, vaultDir);
+  const size = Math.max(1, Math.floor(run.batchNotes ?? INDEX_BATCH_NOTES));
+
+  let record = await loadIndexRun(io, vaultDir);
+  if (record !== null && record.device !== run.device) throw new IndexRunElsewhere();
+  if (record !== null && record.registry !== registry.version) {
+    // 판이 바뀌었다 — 옛 판의 결과에 새 판의 결과를 잇지 않는다.
+    await clearIndexRun(io, vaultDir);
+    record = null;
+  }
+  if (record === null) {
+    // 새 주행 — 수집 상태를 전량으로 세운다(이후 증분의 기준점). 목록은 경로 순이다.
+    const excluded = await excludedRoots(io, vaultDir);
+    const state = await loadCollectState(io, vaultDir);
+    await reconcile(reader, state, excluded);
+    await saveCollectState(io, vaultDir, state);
+    record = {
+      schema: INDEX_RUN_SCHEMA,
+      device: run.device,
+      startedAt: now,
+      registry: registry.version,
+      prompt: null,
+      notes: Object.keys(state.files).sort(),
+      done: {},
+      at: {},
+      held: [],
+      batches: 0,
+    };
+    await saveIndexRun(io, vaultDir, record);
+  }
+  let rec: IndexRunRecord = record;
+  const total = rec.notes.length;
+  // 진행 표시는 끝나기 전에는 전체에 닿지 않는다 — 닿으면 완료로 찍힌다.
+  const progress = async (at: IndexRunRecord): Promise<void> => {
+    const done = Math.min(Object.keys(at.done).length, Math.max(0, total - 1));
+    await saveOnboarding(io, vaultDir, recordIndexProgress(startInitialIndex(await loadOnboarding(io, vaultDir), total), done, now));
+    run.onProgress?.(Object.keys(at.done).length, total);
+  };
+  await progress(rec);
+
+  try {
+    // 다음 묶음의 별칭 사전 — 열린 정본의 사본에 앞 묶음들의 결과를 얹은 것. 열린 정본은 건드리지 않는다.
+    const work = await scratchStore(io, current());
+    const layer = async (batch: IndexRunBatch): Promise<void> => {
+      if (batch.edges.length > 0) await applyPatch(work, registry, { add: batch.edges, retract: [] });
+      for (const pair of batch.aliases) {
+        try {
+          await recordAliases(work, [pair]);
+        } catch {
+          // 충돌 쌍은 건너뛴다 — 끝의 반영도 같은 쌍을 버린다
+        }
+      }
+    };
+    for (let k = 1; k <= rec.batches; k++) {
+      const stored = await loadRunBatch(io, dir, k);
+      if (stored !== null) await layer(stored);
+    }
+
+    for (;;) {
+      const { files } = await loadCollectState(io, vaultDir);
+      const remaining = indexRunRemaining(rec, files);
+      if (remaining.length === 0) break;
+      if (run.stop?.() === true) throw new IndexRunStopped(Object.keys(rec.done).length, total);
+      const notes: ReindexNote[] = remaining.slice(0, size).map((note) => ({ note, body: (files[note] as { body: string }).body }));
+      const res = await hub.extractReindex({
+        registry,
+        notes,
+        dictionary: loadDictionary(work),
+        // 주행의 분모는 첫 묶음에만 싣는다 — 허브가 한 번만 읽는다(ISSUE-1511).
+        ...(rec.batches === 0 ? { runNotes: rec.notes } : {}),
+      });
+      if (rec.prompt !== null && res.versions.prompt !== rec.prompt) {
+        // 끊긴 사이에 지시문 판이 바뀌었다 — 처음부터 다시 한다. 방금 받은 묶음도 새 주행이 다시 받는다.
+        await clearIndexRun(io, vaultDir);
+        return await runBatchedIndex(io, vaultDir, reader, registry, hub, now, current, run);
+      }
+      const batch: IndexRunBatch = {
+        edges: res.edges,
+        aliases: res.aliases,
+        merges: res.merges,
+        proposals: res.proposals,
+        promotions: res.promotions ?? [],
+      };
+      const k = rec.batches + 1;
+      await io.mkdir(dir);
+      await io.writeText(`${dir}/b${String(k)}.json`, JSON.stringify(batch));
+      const sent = new Set(notes.map((n) => n.note));
+      const done = { ...rec.done };
+      const at = { ...rec.at };
+      for (const n of notes) {
+        done[n.note] = bodyMark(n.body);
+        at[n.note] = k;
+      }
+      rec = {
+        ...rec,
+        prompt: res.versions.prompt,
+        done,
+        at,
+        held: [...rec.held.filter((h) => !sent.has(h.note)), ...res.held],
+        batches: k,
+      };
+      await saveIndexRun(io, vaultDir, rec); // 묶음 파일이 먼저, 기록이 나중 — 사이에 죽으면 그 묶음을 다시 한다
+      await layer(batch);
+      await progress(rec);
+    }
+
+    // ---- 끝 — 한 번에 바꿔 끼운다 ----
+    const ended = rec;
+    const heldNotes = new Set(ended.held.map((h) => h.note));
+    if (total > 0 && ended.notes.every((n) => heldNotes.has(n)) && ended.held.some((h) => h.permanent !== true)) {
+      await clearIndexRun(io, vaultDir);
+      throw new IndexAllHeldError(total);
+    }
+    const batches: IndexRunBatch[] = [];
+    const edges: EdgeWrite[] = [];
+    for (let k = 1; k <= ended.batches; k++) {
+      const stored = await loadRunBatch(io, dir, k);
+      if (stored === null) continue;
+      batches.push(stored);
+      // 노트의 관계는 그 노트를 마지막으로 처리한 묶음의 것만 쓴다 — 고치기 전 본문의 결과가 섞이지 않는다.
+      for (const e of stored.edges) if (e.src.note === null || ended.at[e.src.note] === k) edges.push(e);
+    }
+    const { files } = await loadCollectState(io, vaultDir);
+    // 이 주행의 결과가 지금 본문의 것인 노트 — 그 뒤 고친 노트는 증분의 결과가 더 새것이라 건드리지 않는다.
+    const fresh = (note: string): boolean => files[note] !== undefined && ended.done[note] === bodyMark((files[note] as { body: string }).body);
+
+    // 보류 큐가 교체보다 먼저다(사이에 죽으면 정본은 옛것이고 주행이 남아 다시 끝낸다).
+    if (heldNotes.size > 0) {
+      const queue = await loadHoldQueue(io, vaultDir);
+      const requeued = Object.entries(files).flatMap(([note, f]) => (heldNotes.has(note) ? [wholeNoteChange(note, f.body)] : []));
+      await saveHoldQueue(io, vaultDir, { ...queue, items: [...queue.items.filter((c) => !heldNotes.has(c.note)), ...requeued] });
+    }
+    const aliases = batches.flatMap((b) => b.aliases);
+    const merges = batches.flatMap((b) => b.merges);
+    const apply = async (target: GraphStore): Promise<void> => {
+      await retractExtracted(target, (note) => fresh(note) && !heldNotes.has(note));
+      const add = edges.filter((e) => e.src.note === null || fresh(e.src.note));
+      await applyPatch(target, registry, { add, retract: [] });
+      await applyNormalization(io, vaultDir, target, aliases, merges);
+      await addMissingLinks(io, vaultDir, target, registry, files);
+    };
+    const store = await rebuild(io, vaultDir, { registry: ended.registry, prompt: ended.prompt ?? "" }, apply, current());
+    const proposals = batches.flatMap((b) => b.proposals);
+    if (proposals.length > 0) {
+      const queue = await loadReviewQueue(io, vaultDir);
+      await saveReviewQueue(io, vaultDir, observeVerbs(queue, proposals));
+    }
+    await queuePromotions(io, vaultDir, batches.flatMap((b) => b.promotions));
+    await saveOnboarding(io, vaultDir, recordIndexProgress(startInitialIndex(await loadOnboarding(io, vaultDir), total), total, now));
+    await clearIndexRun(io, vaultDir); // 곁의 파일과 진행 기록을 남기지 않는다
+    run.onProgress?.(total, total);
+    return { store, total, held: ended.held, apply };
+  } catch (e) {
+    // 「색인 시작」이 다시 열리게 표식을 걷는다. 진행 기록은 남는다 — 다음이 이어서 한다.
+    await saveOnboarding(io, vaultDir, abortInitialIndex(await loadOnboarding(io, vaultDir)));
+    throw e;
+  }
+}
+
+/**
+ * 지난 세션이 남긴 첫 색인을 본다 (ISSUE-1514). 진행 기록이 이 기기의 것이고 판이 같으면 그대로 둔다(잇는다).
+ * 판이 바뀌었으면 기록을 지운다. 기록 없이 표식만 남았으면(나누지 않은 옛 꼴) 시작 전으로 돌린다.
+ */
+export async function inspectInterruptedIndex(
+  io: FileIo,
+  vaultDir: string,
+  registryVersion: number,
+  device: string,
+): Promise<{ state: "none" | "reset" | "resumable" | "elsewhere"; done: number; total: number }> {
+  const record = await loadIndexRun(io, vaultDir);
+  const onboarding = await loadOnboarding(io, vaultDir);
+  const dangling = onboarding.indexing !== null && onboarding.completedAt === null;
+  if (record === null) {
+    if (dangling) await saveOnboarding(io, vaultDir, abortInitialIndex(onboarding));
+    return { state: dangling ? "reset" : "none", done: 0, total: 0 };
+  }
+  const counts = { done: Object.keys(record.done).length, total: record.notes.length };
+  if (record.device !== device) return { state: "elsewhere", ...counts };
+  if (dangling) await saveOnboarding(io, vaultDir, abortInitialIndex(onboarding)); // 단추는 다시 열린다 — 기록이 이어 준다
+  if (record.registry !== registryVersion) {
+    await clearIndexRun(io, vaultDir);
+    return { state: "reset", done: 0, total: 0 };
+  }
+  return { state: "resumable", ...counts };
 }
 
 // ---- 이미 첫 색인을 마친 사용자 (ISSUE-1411) — 링크는 자동으로 채우고(엔진 0 · 크레딧 0), 노트는 사용자가 부를 때만 다시 보낸다 ----

@@ -28,6 +28,8 @@ class Plugin {
   async saveData(d) { this._data = d; }
   addCommand(c) { this.commands.push(c); return c; }
   addSettingTab(t) { this.settingTab = t; }
+  // 상태 줄 (ISSUE-1514) — 진행 「동기화 n / 전체」가 서는 자리. 마지막 글만 든다.
+  addStatusBarItem() { const el = { text: "", setText(t) { el.text = t; } }; this.statusBar = el; return el; }
   registerEvent() { this.eventCount++; }
   registerInterval(id) { return id; }
 }
