@@ -59,6 +59,18 @@ import { obsidianFetch } from "./net.js";
 const P = pluginStrings(typeof getLanguage === "function" ? getLanguage() : "en");
 
 // 확신 밴드 (ISSUE-372) — 경계는 추출 게이트의 관례(0.8 고확신)와 0.5 중간선이다.
+/**
+ * 버튼·입력이 많은 줄은 그것들을 이름·설명 아래 줄로 내린다 — 한 줄에 두면 이름·설명 칸이
+ * 눌려 영어에서는 폭 0 으로 사라졌다(소스 등록 · 온보딩 첫 줄).
+ */
+function stackControls(setting: Setting): Setting {
+  // 스타일은 setCssStyles 로만 — style 속성에 직접 대입하면 포털 심사 Error 다(1.2.1 Review branch 실측).
+  setting.settingEl.setCssStyles({ flexWrap: "wrap" });
+  setting.infoEl.setCssStyles({ flex: "1 1 100%", marginInlineEnd: "0" });
+  setting.controlEl.setCssStyles({ flex: "1 1 100%", flexWrap: "wrap", justifyContent: "flex-start", marginTop: "8px" });
+  return setting;
+}
+
 const confidenceBand = (v: number): string => (v >= 0.8 ? P.confidenceHigh : v >= 0.5 ? P.confidenceMid : P.confidenceLow);
 import { configureEmbeddedSqlJs } from "./sql-wasm.js";
 import { desktopVaultPath, mcpConfigSnippet } from "./mcp-config.js";
@@ -1123,7 +1135,7 @@ class OnboardingModal extends Modal {
     contentEl.createEl("h2", { text: P.onboardingTitle });
     const view = onboardingView(await loadOnboarding(this.plugin.io, PLUGIN_VAULT_DIR));
 
-    new Setting(contentEl)
+    stackControls(new Setting(contentEl))
       .setName(fmt(P.stepHubConnect, { state: view.hubConnected ? "✓" : P.notYetSuffix }))
       .setDesc(P.stepHubConnectDesc)
       // 딥링크 둘 (#441) — 「설정 탭에서 넣어 주세요」가 길 없는 안내였다: 설정이 비면
@@ -1570,28 +1582,6 @@ class OntoFlowSettingTab extends PluginSettingTab {
           }),
       );
 
-    // 묶음 크기와 자동 이어하기 (ISSUE-1514).
-    new Setting(containerEl)
-      .setName(P.batchNotesName)
-      .setDesc(P.batchNotesDesc)
-      .addText((t) =>
-        t
-          .setPlaceholder(String(BATCH_NOTES_DEFAULT))
-          .setValue(String(this.plugin.settings.batchNotes))
-          .onChange(async (v) => {
-            this.plugin.settings.batchNotes = clampBatchNotes(v);
-            await this.plugin.saveSettings();
-          }),
-      );
-    new Setting(containerEl)
-      .setName(P.autoResumeName)
-      .setDesc(P.autoResumeDesc)
-      .addToggle((t) =>
-        t.setValue(this.plugin.settings.autoResumeIndex).onChange(async (v) => {
-          this.plugin.settings.autoResumeIndex = v;
-          await this.plugin.saveSettings();
-        }),
-      );
     new Setting(containerEl)
       .setName(P.byoModelName)
       .setDesc(P.byoModelDesc)
@@ -1615,6 +1605,29 @@ class OntoFlowSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         });
       });
+
+    // 묶음 크기와 자동 이어하기 (ISSUE-1514).
+    new Setting(containerEl)
+      .setName(P.batchNotesName)
+      .setDesc(P.batchNotesDesc)
+      .addText((t) =>
+        t
+          .setPlaceholder(String(BATCH_NOTES_DEFAULT))
+          .setValue(String(this.plugin.settings.batchNotes))
+          .onChange(async (v) => {
+            this.plugin.settings.batchNotes = clampBatchNotes(v);
+            await this.plugin.saveSettings();
+          }),
+      );
+    new Setting(containerEl)
+      .setName(P.autoResumeName)
+      .setDesc(P.autoResumeDesc)
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.autoResumeIndex).onChange(async (v) => {
+          this.plugin.settings.autoResumeIndex = v;
+          await this.plugin.saveSettings();
+        }),
+      );
 
     // ---- AI 연결 (ISSUE-879) — 데스크톱에만 선다. 글상자는 읽기 전용이고, 복사가 막히면 직접 고르는 길이다 ----
     const vaultAbsPath = desktopVaultPath(this.app.vault.adapter);
@@ -1723,7 +1736,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
     let srcId = "";
     let srcKind: SourceKind = "md";
     let srcRoot = "";
-    const setting = new Setting(containerEl)
+    const setting = stackControls(new Setting(containerEl))
       .setName(P.registerSourceName)
       .setDesc(P.registerSourceDesc)
       .addText((t) => t.setPlaceholder(P.sourceIdPlaceholder).onChange((v) => (srcId = v.trim())))

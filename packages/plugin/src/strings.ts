@@ -416,7 +416,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     vaultAllowedTag: "vault 가져오기 허용",
     byoUrlName: "BYO 추출 엔드포인트",
     byoUrlDesc:
-      "OpenAI 호환 주소입니다(예: http://localhost:11434 · Ollama·vLLM·LM Studio). 모델명과 함께 설정하면 추출이 이 엔드포인트로만 가고, 노트 본문은 기기를 떠나지 않습니다. 품질 게이트 밖(비보증)이며, 비우면 모아요 서빙(기본)입니다.",
+      "OpenAI 호환 주소입니다(예: http://localhost:11434 · Ollama·vLLM·LM Studio). 모델명과 함께 설정하면 추출이 이 엔드포인트로만 가고, 노트 본문은 기기를 떠나지 않습니다. 품질은 보증하지 않습니다. 비우면 OntoFlow 서버가 추출합니다(기본).",
     byoModelName: "BYO 모델명",
     byoModelDesc: "엔드포인트에 떠 있는 모델 이름 — 선택은 사용자 몫입니다(품질 비보증).",
     byoKeyName: "BYO API 키 (선택)",
@@ -631,7 +631,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     vaultAllowedTag: "vault import allowed",
     byoUrlName: "BYO extraction endpoint",
     byoUrlDesc:
-      "An OpenAI-compatible address (e.g. http://localhost:11434 · Ollama, vLLM, LM Studio). With a model name set, extraction goes only to this endpoint and note bodies never leave the device. It is outside the quality gate (no guarantee); leave it empty for Moayo serving (default).",
+      "An OpenAI-compatible address (e.g. http://localhost:11434 · Ollama, vLLM, LM Studio). With a model name set, extraction goes only to this endpoint and note bodies never leave the device. Quality is not guaranteed. Leave it empty to have the OntoFlow server extract (default).",
     byoModelName: "BYO model name",
     byoModelDesc: "The model served at the endpoint — the choice is yours (no quality guarantee).",
     byoKeyName: "BYO API key (optional)",

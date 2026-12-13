@@ -20,7 +20,8 @@
 // (`githubAccessLost` — 명시 표지 `accessLost` 를 싣는다: 조용한 빈 수집이 아니라 이름 붙은 삭제다).
 import type { CollectState, VaultFileStat } from "./collect.js";
 import { participationOf, viewerIdOf, type Participation } from "./tracker-participation.js";
-import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { keptEntryStats, sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { assertPersonalRepo, type PersonalRepoFacts } from "./personal-repos.js";
 import { GITHUB_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 
 export class GitHubError extends Error {
@@ -111,6 +112,8 @@ export interface GitHubIngestClient {
   /** 이 사용자 토큰에 보이는 앱 설치 (ISSUE-1175) — 주인 계정과 저장소 범위만. 접근권 상실 판정의
    * 재료다. 선택 구현: 없으면 404 는 종전대로 재연결 안내다. */
   listInstallations?(): Promise<GitHubInstallation[]>;
+  /** 개인 저장소 길의 사실 (ISSUE-1548) — 소유자 · 포크 · 협업자 수 · 공개 범위. 선택 구현: 없으면 「확인하지 못했다」다. */
+  personalFacts?(repoFullName: string): Promise<PersonalRepoFacts>;
 }
 
 /** 앱 설치 한 건 (ISSUE-1175) — `GET /user/installations` 의 `account.login` · `repository_selection`. */
@@ -158,6 +161,15 @@ export interface GitHubPull {
   viewerKnown?: boolean;
   /** 접근권 상실 (ISSUE-1175) — 그 사람만 저장소에서 빠졌다: 빈 전량이라 그 저장소 유래가 지워진다. */
   accessLost?: true;
+  /** 개인 저장소 길에서 건너뛴 다른 사람의 글 수 (ISSUE-1548) — 이슈와 댓글. 본문은 싣지 않았다. */
+  othersSkipped?: number;
+  /** 읽지 않았지만 지우지도 않는 항목 id (ISSUE-1548) — 전에 가져온 남의 글(과 GitLab 위키). 이미 만든 그래프는 남는다. */
+  kept?: string[];
+}
+
+/** 가져오는 방식 (ISSUE-1548) — `personal` 이면 조건을 먼저 확인하고 본인이 쓴 이슈 · 댓글만 싣는다. */
+export interface GitHubPullOptions {
+  personal?: boolean;
 }
 
 export interface GitHubKnown {
@@ -178,7 +190,10 @@ export async function pullGitHubChanges(
   client: GitHubIngestClient,
   repoFullName: string,
   known: GitHubKnown,
+  options: GitHubPullOptions = {},
 ): Promise<GitHubPull> {
+  // 개인 저장소 길 (ISSUE-1548) — 조건 확인이 첫 문이다: 깨졌거나 확인하지 못하면 여기서 멈추고 본문 요청은 0 이다.
+  const mine = options.personal === true ? await assertPersonalRepo(client.personalFacts?.bind(client), repoFullName) : null;
   let repo: GitHubRepoInfo;
   try {
     repo = await client.getRepo(repoFullName);
@@ -204,17 +219,28 @@ export async function pullGitHubChanges(
   const me = await viewerIdOf(client);
   const items: GitHubPulledItem[] = [];
   let cursor = known.cursor;
+  let othersSkipped = 0;
+  const kept: string[] = [];
   for (const issue of issues) {
     const mtime = Date.parse(issue.updatedAt);
     if (Number.isNaN(mtime)) throw new GitHubError([`이슈 수정 시각이 날짜가 아니다: ${issueId(issue.number)}`]);
     if (cursor === null || issue.updatedAt > cursor) cursor = issue.updatedAt;
+    if (mine !== null && issue.authorId !== mine) {
+      // 다른 사람이 쓴 이슈 — 본문도 댓글도 읽지 않는다. 전에 가져온 것은 그 스탬프 그대로 두어 지우지도 않는다
+      // (이미 만든 그래프는 남는다 — #1459): 대조가 `kept` 로 옛 파일을 그대로 둔다.
+      othersSkipped += 1;
+      if (known.files[issueId(issue.number)] !== undefined) kept.push(issueId(issue.number));
+      continue;
+    }
     // 코멘트는 변경 이슈에만 (ISSUE-529) — 무변 항목은 본문도 코멘트도 다시 나르지 않는다.
     const changed = known.files[issueId(issue.number)] !== mtime;
     let md: string | null = null;
     let commenters: (string | null | undefined)[] | null = null;
     if (changed) {
-      const comments =
+      const all =
         client.listComments === undefined ? [] : await client.listComments(repoFullName, issue.number);
+      const comments = mine === null ? all : all.filter((c) => c.authorId === mine);
+      othersSkipped += all.length - comments.length;
       md = issueNoteMd(issue, comments);
       commenters = comments.map((c) => c.authorId);
     }
@@ -228,7 +254,7 @@ export async function pullGitHubChanges(
       ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { cursor, unchanged: false, items, viewerKnown: me !== null };
+  return { cursor, unchanged: false, items, viewerKnown: me !== null, ...(mine === null ? {} : { othersSkipped, kept }) };
 }
 
 /**
@@ -271,14 +297,16 @@ export function githubKnownOf(state: CollectState, sourceId: string): GitHubKnow
 }
 
 /** 끌어온 묶음을 #55 경계로 편다 — 무변 묶음은 명시 거부 (빈 목록 = 전체 삭제 오판 방지). */
-export function githubPulledReader(pull: GitHubPull): SourceReader {
+export function githubPulledReader(pull: GitHubPull, state?: CollectState, sourceId = "github"): SourceReader {
   if (pull.unchanged) {
     throw new GitHubError(["무변 묶음이다 — 수집을 건너뛴다 (reconcile 에 들이밀면 전체 삭제로 오판한다)"]);
   }
   const byPath = new Map(pull.items.map((f) => [sourceEntryPath({ id: f.id, title: f.title }), f]));
   return {
     async list(): Promise<VaultFileStat[]> {
-      return [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      const listed = [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      const keep = state === undefined ? [] : keptEntryStats(state, sourceId, pull.kept).filter((k) => !byPath.has(k.path));
+      return [...listed, ...keep];
     },
     async read(path: string): Promise<string> {
       const file = byPath.get(path);

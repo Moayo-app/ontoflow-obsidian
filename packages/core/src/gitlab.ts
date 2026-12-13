@@ -13,7 +13,8 @@
 // 모듈 산출 어디에도 공유 기록 꼴이 없는 것이 구조 증명이다.
 import type { CollectState, VaultFileStat } from "./collect.js";
 import { participationOf, viewerIdOf, type Participation } from "./tracker-participation.js";
-import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { keptEntryStats, sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { assertPersonalRepo, type PersonalRepoFacts } from "./personal-repos.js";
 import { GITLAB_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 
 export class GitLabError extends Error {
@@ -94,6 +95,8 @@ export interface GitLabIngestClient {
   projectVisibility?(projectPath: string): Promise<string | null>;
   /** 이 연결의 나 (ISSUE-1177) — 사용자 id. 선택 구현: 없으면 참여 꼴을 싣지 않는다. */
   viewerId?(): Promise<string | null>;
+  /** 개인 저장소 길의 사실 (ISSUE-1548) — 선택 구현: 없으면 「확인하지 못했다」다. */
+  personalFacts?(projectPath: string): Promise<PersonalRepoFacts>;
 }
 
 // ---- 위키 스탬프 — 내용 해시(FNV-1a 32bit)를 mtime 자리에 쓴다: 결정적·무변 재수집 0 ----
@@ -136,6 +139,15 @@ export interface GitLabPull {
   viewerKnown?: boolean;
   /** 접근권 상실 (ISSUE-1175 AC1) — 항목 0 · 커서 없음과 함께 선다: 대조가 그 프로젝트 유래를 전부 걷는다. */
   accessLost?: true;
+  /** 개인 저장소 길에서 건너뛴 다른 사람의 글 수 (ISSUE-1548). */
+  othersSkipped?: number;
+  /** 읽지 않았지만 지우지도 않는 항목 id (ISSUE-1548) — 전에 가져온 남의 글(과 GitLab 위키). 이미 만든 그래프는 남는다. */
+  kept?: string[];
+}
+
+/** 가져오는 방식 (ISSUE-1548) — `personal` 이면 조건을 먼저 확인하고, 위키는 읽지 않고, 본인이 쓴 이슈 · 댓글만 싣는다. */
+export interface GitLabPullOptions {
+  personal?: boolean;
 }
 
 export interface GitLabKnown {
@@ -180,9 +192,15 @@ export async function pullGitLabChanges(
   client: GitLabIngestClient,
   projectPath: string,
   known: GitLabKnown,
+  options: GitLabPullOptions = {},
 ): Promise<GitLabPull> {
+  if (options.personal === true) {
+    // 조건 확인이 첫 문이다 — 깨졌거나 확인하지 못하면 여기서 멈춘다. 접근권 상실 판정(위키 탐침)은 이 길에 없다.
+    const mine = await assertPersonalRepo(client.personalFacts?.bind(client), projectPath);
+    return pullGitLabChangesOrThrow(client, projectPath, known, mine);
+  }
   try {
-    return await pullGitLabChangesOrThrow(client, projectPath, known);
+    return await pullGitLabChangesOrThrow(client, projectPath, known, null);
   } catch (e) {
     if (await gitlabAccessLost(client, projectPath, known, e)) {
       return { cursor: null, unchanged: false, items: [], skippedNonMarkdown: 0, viewerKnown: true, accessLost: true };
@@ -233,8 +251,10 @@ async function pullGitLabChangesOrThrow(
   client: GitLabIngestClient,
   projectPath: string,
   known: GitLabKnown,
+  mine: string | null,
 ): Promise<GitLabPull> {
-  const wikis = wikiItems(await client.listWikiPages(projectPath), known);
+  // 개인 저장소 길은 위키를 읽지 않는다 (ISSUE-1548 — 문서는 작성자를 가를 수 없다).
+  const wikis = mine === null ? wikiItems(await client.listWikiPages(projectPath), known) : { items: [], skipped: 0, unchanged: true };
   if (known.cursor !== null) {
     const delta = await client.listIssues(projectPath, known.cursor);
     if (delta.length === 0 && wikis.unchanged) {
@@ -245,16 +265,27 @@ async function pullGitLabChangesOrThrow(
   const me = await viewerIdOf(client);
   const items: GitLabPulledItem[] = [...wikis.items];
   let cursor = known.cursor;
+  let othersSkipped = 0;
+  // 위키는 이 길에서 읽지 않는다 — 전에 가져온 것은 그대로 둔다.
+  const kept: string[] = mine === null ? [] : Object.keys(known.files ?? {}).filter((id) => id.startsWith("w-"));
   for (const issue of issues) {
     const mtime = Date.parse(issue.updatedAt);
     if (Number.isNaN(mtime)) throw new GitLabError([`이슈 수정 시각이 날짜가 아니다: ${issueId(issue.iid)}`]);
     if (cursor === null || issue.updatedAt > cursor) cursor = issue.updatedAt;
+    if (mine !== null && issue.authorId !== mine) {
+      // 다른 사람이 쓴 이슈 — 읽지 않는다. 전에 가져온 것은 그 스탬프 그대로 두어 지우지 않는다.
+      othersSkipped += 1;
+      if (known.files[issueId(issue.iid)] !== undefined) kept.push(issueId(issue.iid));
+      continue;
+    }
     // 노트는 변경 이슈에만 (ISSUE-529) — 무변 항목은 본문도 코멘트도 다시 나르지 않는다.
     const changed = known.files[issueId(issue.iid)] !== mtime;
     let md: string | null = null;
     let commenters: (string | null | undefined)[] | null = null;
     if (changed) {
-      const notes = client.listIssueNotes === undefined ? [] : await client.listIssueNotes(projectPath, issue.iid);
+      const all = client.listIssueNotes === undefined ? [] : await client.listIssueNotes(projectPath, issue.iid);
+      const notes = mine === null ? all : all.filter((n) => n.authorId === mine);
+      othersSkipped += all.length - notes.length;
       md = sourceIssueMd({ author: issue.author, assignees: issue.assignees, body: issue.descriptionMd }, notes);
       commenters = notes.map((n) => n.authorId);
     }
@@ -268,7 +299,7 @@ async function pullGitLabChangesOrThrow(
       ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { cursor, unchanged: false, items, skippedNonMarkdown: wikis.skipped, viewerKnown: me !== null };
+  return { cursor, unchanged: false, items, skippedNonMarkdown: wikis.skipped, viewerKnown: me !== null, ...(mine === null ? {} : { othersSkipped, kept }) };
 }
 
 /** 플러그인 면 — #55 수집 상태에서 known 을 만든다 (커서는 CollectState.cursor 자리). */
@@ -278,14 +309,16 @@ export function gitlabKnownOf(state: CollectState, sourceId: string): GitLabKnow
 }
 
 /** 끌어온 묶음을 #55 경계로 편다 — 무변 묶음은 명시 거부 (빈 목록 = 전체 삭제 오판 방지). */
-export function gitlabPulledReader(pull: GitLabPull): SourceReader {
+export function gitlabPulledReader(pull: GitLabPull, state?: CollectState, sourceId = "gitlab"): SourceReader {
   if (pull.unchanged) {
     throw new GitLabError(["무변 묶음이다 — 수집을 건너뛴다 (reconcile 에 들이밀면 전체 삭제로 오판한다)"]);
   }
   const byPath = new Map(pull.items.map((f) => [sourceEntryPath({ id: f.id, title: f.title }), f]));
   return {
     async list(): Promise<VaultFileStat[]> {
-      return [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      const listed = [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      const keep = state === undefined ? [] : keptEntryStats(state, sourceId, pull.kept).filter((k) => !byPath.has(k.path));
+      return [...listed, ...keep];
     },
     async read(path: string): Promise<string> {
       const file = byPath.get(path);

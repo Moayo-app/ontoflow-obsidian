@@ -163,6 +163,23 @@ export function sourceKnownStats(state: CollectState, sourceId: string): Record<
 }
 
 /**
+ * 이번 묶음이 「그대로 둔다」고 한 항목의 파일 (ISSUE-1548) — 수집 상태에 있는 그 항목의 경로와 스탯을 그대로 낸다.
+ * 읽지 않기로 한 글(개인 저장소 길의 남의 글 · 위키)이 「부재 = 삭제」로 지워지지 않는다. 제목이 바뀌어도 경로는 옛것이다.
+ */
+export function keptEntryStats(state: CollectState, sourceId: string, kept: readonly string[] | undefined): { path: string; mtime: number; size: number }[] {
+  if (kept === undefined || kept.length === 0) return [];
+  const prefix = `${sourceId}:/`;
+  const ids = new Set(kept);
+  const out: { path: string; mtime: number; size: number }[] = [];
+  for (const [path, f] of Object.entries(state.files)) {
+    if (!path.startsWith(prefix)) continue;
+    const rel = path.slice(prefix.length);
+    if (ids.has(rel.split("/")[0] ?? "")) out.push({ path: rel, mtime: f.mtime, size: 0 });
+  }
+  return out;
+}
+
+/**
  * API 소스 항목(페이지·노트)의 상대 경로 꼴 — `<항목id>/<제목>.md`: 제목이 노드 이름이 되고,
  * 항목 id 가 충돌을 막는다. OneNote(#56)·Evernote(#57)가 같은 꼴을 쓴다.
  */

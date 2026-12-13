@@ -135,7 +135,7 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
   },
   gitlab: {
     known: (state, id) => gitlabKnownOf(state, id),
-    reader: (doc) => gitlabPulledReader(doc as Parameters<typeof gitlabPulledReader>[0]),
+    reader: (doc, state, id) => gitlabPulledReader(doc as Parameters<typeof gitlabPulledReader>[0], state, id),
   },
   linear: {
     known: (state, id) => linearKnownOf(state, id),
@@ -147,7 +147,7 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
   },
   github: {
     known: (state, id) => githubKnownOf(state, id),
-    reader: (doc) => githubPulledReader(doc as Parameters<typeof githubPulledReader>[0]),
+    reader: (doc, state, id) => githubPulledReader(doc as Parameters<typeof githubPulledReader>[0], state, id),
   },
   jira: {
     known: (state, id) => jiraKnownOf(state, id),
@@ -402,7 +402,8 @@ export async function collectGitHubSources(
   anchors: readonly string[],
   primary: string,
   pull: IngestPull,
-): Promise<{ changes: CollectedChange[]; problems: string[]; accessLost: string[] }> {
+): Promise<{ changes: CollectedChange[]; problems: string[]; accessLost: string[]; notices: string[] }> {
+  const notices: string[] = [];
   const changes: CollectedChange[] = [];
   const problems: string[] = [];
   // 접근권을 잃어 이번에 지운 저장소 (ISSUE-1175) — 안내는 부르는 쪽 몫이다. 지운 것이 있을 때만 싣는다:
@@ -413,9 +414,10 @@ export async function collectGitHubSources(
       const r = await collectApiSource(io, vaultDir, "github", pull, instance);
       changes.push(...r.changes);
       if (removedByAccessLoss(r)) accessLost.push(instance.anchor);
+      for (const n of r.notices ?? []) notices.push(`${instance.anchor}: ${n}`); // ISSUE-1548 — 건너뛴 남의 글 수
     } catch (e) {
       problems.push(`${instance.anchor}: ${(e as Error).message}`);
     }
   }
-  return { changes, problems, accessLost };
+  return { changes, problems, accessLost, notices };
 }
