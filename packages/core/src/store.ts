@@ -5,7 +5,7 @@
 // 포맷이라 BYOAI 정본 직결(어느 도구로든 직접 연다)이 그대로 성립한다. 디스크 원자성은
 // 임시 파일 + rename 으로 진다.
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
-import { isDocumentNotePath, isTrackerNotePath } from "./tracker-paths.js";
+import { isDocumentNotePath, isTrackerNotePath, isUnshareableNotePath } from "./tracker-paths.js";
 import { FALLBACK_VERB_ID, SEED_REGISTRY, serializeRegistry, storableVerbs, verbEnum, type Registry } from "./registry.js";
 
 export const ONTOFLOW_DIR = ".ontoflow";
@@ -865,6 +865,10 @@ export async function markShared(store: GraphStore, kind: ShareKind, ref: string
   } else if (isDocumentNotePath(r)) {
     // ⛔ 문서류 유래 노트도 같다 (ISSUE-1188 — #1182 「셋 다 같게」). 본인 연결로 좁힌 범위가 공유 한 번에 풀린다.
     throw new StoreError([`연결한 문서 소스에서 가져온 노트는 공유할 수 없다: ${r}`]);
+  } else if (isUnshareableNotePath(r)) {
+    // ⛔ Slack 에서 남긴 스레드도 같다 (ISSUE-1764 — #1414): 그 채널을 볼 수 없는 멤버에게 닿는다. 전에는
+    //    투영만 걸렀고 표시는 섰다. 트래커 · 문서류는 위에서 걸렸으니 여기 닿는 것은 Slack 하나다.
+    throw new StoreError([`Slack 에서 남긴 스레드는 공유할 수 없다: ${r}`]);
   } else if (
     !one(store.db, "SELECT 1 AS ok FROM edges WHERE src_note = ?", [r]) &&
     !one(store.db, "SELECT 1 AS ok FROM nodes WHERE path = ?", [r])

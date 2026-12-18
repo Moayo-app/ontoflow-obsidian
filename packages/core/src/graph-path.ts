@@ -8,6 +8,13 @@
 //   ① `pathIndex`  가벼운 관계 줄 → 인접표 + 링크 허브 후보(종류를 물어야 확정된다)
 //   ② `pathDag`    두 끝에서 걸어 최단 길이와 그 길 위의 노드를 낸다(이름을 물어야 순서가 선다)
 //   ③ `pickPaths`  이름 순서까지 넣어 앞의 셋을 고른다
+//
+// ⛔ 같은 분류의 형제는 잇지 않는다 (ISSUE-1665). 「A 사례다 장애」 · 「B 사례다 장애」는 A 와 B 가 같은 종류일 뿐
+//    이어진 것이 아니다 — 길의 중간 노드 N 에 **N 을 목적어로 둔 분류 관계로 들어와 또 그런 관계로 나가는** 걸음 쌍만 막는다.
+//    계층 사슬(A 종류다 B 종류다 C) · N 의 다른 관계 · N 이 끝인 길은 그대로다. 사촌(A 종류다 N 종류다 M, B 종류다 M)은
+//    M 에서 막힌다 — 같은 상위 종류에 매달린 형제라서다. 노드 하나를 빼는 링크 허브(#1504)와 달리
+//    걸음 쌍의 일이라, 걷기의 자리가 노드가 아니라 「노드 + 분류로만 들어왔는가」다. 분류를 골라 물으면(`families` 에
+//    분류) 묻는 사람이 분류의 길을 원하는 것이라 막지 않는다.
 // 읽기 전용이다 — 쓰기 SQL 이 없다.
 import { isLinkHubNode, LINK_HUB_MIN_SOURCES } from "./map-shape.js";
 import { SYSTEM_META_VERBS, type Registry, type Superclass } from "./registry.js";
@@ -102,6 +109,29 @@ export interface PathIndex {
   between(a: string, b: string): PathLightEdge[];
   /** 꼴 셈으로는 링크 허브인 노드 — 종류가 개념이어야 확정된다. */
   hubCandidates: string[];
+  /** `into` 를 목적어로 둔 분류 관계인가 — 형제 걸음을 막는 데 쓴다. 분류를 골라 물으면 늘 거짓이다. */
+  classInto(edge: PathLightEdge, into: string): boolean;
+  /** 두 노드 사이에 분류 관계가 하나라도 있는가 — 없으면 걸음 쌍을 따질 것이 없다(빠른 길). */
+  hasClass(a: string, b: string): boolean;
+}
+
+/** 걷는 자리 — 노드와, 그 노드에 분류 관계(노드가 목적어)로만 들어왔는가. */
+const stateKey = (id: string, byClass: boolean): string => (byClass ? `${id}\u0000c` : id);
+
+/**
+ * `at`(분류로만 들어왔으면 `byClass`)에서 `n` 으로 걸어 `n` 에 `arrive` 꼴로 닿게 하는 관계 — 대표가 맨 앞이다.
+ * 분류로만 들어온 자리에서는 그 자리를 목적어로 둔 분류 관계로 나가지 못한다.
+ */
+function stepEdges(index: PathIndex, at: string, byClass: boolean, n: string, arrive: boolean): PathLightEdge[] {
+  if (!index.hasClass(at, n)) return arrive ? [] : index.between(at, n);
+  return index.between(at, n).filter((e) => (!byClass || !index.classInto(e, at)) && index.classInto(e, n) === arrive);
+}
+
+/** `stepEdges` 가 비지 않는가 — 배열을 만들지 않는다(걷기의 안쪽 고리). */
+function canStep(index: PathIndex, at: string, byClass: boolean, n: string, arrive: boolean): boolean {
+  if (!index.hasClass(at, n)) return !arrive;
+  for (const e of index.between(at, n)) if ((!byClass || !index.classInto(e, at)) && index.classInto(e, n) === arrive) return true;
+  return false;
 }
 
 const pairKey = (a: string, b: string): string => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
@@ -127,6 +157,9 @@ export function pathIndex(
   opts: PathOptions = {},
 ): PathIndex {
   const want = opts.families === undefined || opts.families.length === 0 ? null : new Set<string>(opts.families);
+  const classEdges = new Set<string>();
+  const classPairs = new Set<string>();
+  const siblingRule = want === null || !want.has("분류");
   const adj = new Map<string, Set<string>>();
   const pairs = new Map<string, PathLightEdge[]>();
   const shape = new Map<string, { outgoing: number; typed: number; from: Set<string> }>();
@@ -151,6 +184,10 @@ export function pathIndex(
       const family = familyOf(e);
       if (family === null || !want.has(family)) continue;
     }
+    if (siblingRule && !e.fallback && familyOf(e) === "분류") {
+      classEdges.add(e.id);
+      classPairs.add(pairKey(e.s, e.o));
+    }
     link(e.s, e.o);
     link(e.o, e.s);
     const key = pairKey(e.s, e.o);
@@ -163,7 +200,13 @@ export function pathIndex(
   for (const [id, s] of shape) {
     if (s.outgoing === 0 && s.typed === 0 && s.from.size >= LINK_HUB_MIN_SOURCES) hubCandidates.push(id);
   }
-  return { adj, between: (a, b) => pairs.get(pairKey(a, b)) ?? [], hubCandidates };
+  return {
+    adj,
+    between: (a, b) => pairs.get(pairKey(a, b)) ?? [],
+    hubCandidates,
+    classInto: (e, into) => e.o === into && classEdges.has(e.id),
+    hasClass: (a, b) => classPairs.size > 0 && classPairs.has(pairKey(a, b)),
+  };
 }
 
 /** 후보 가운데 종류가 개념인 것 — 판정은 지도의 것과 같은 함수다. */
@@ -179,43 +222,61 @@ export function linkHubsAmong(candidates: readonly string[], kindOf: (id: string
 export interface PathDag {
   /** 최단 길이. */
   hops: number;
-  /** 최단 경로 위의 노드 → 끝까지 남은 걸음. */
+  /** 최단 경로 위의 노드 → 끝까지 남은 걸음(그 노드가 놓인 자리 가운데 하나). 이름을 물을 노드 목록이다. */
   left: Map<string, number>;
+  /** 최단 경로 위의 걷는 자리(`stateKey`) → 끝까지 남은 걸음. */
+  states: Map<string, number>;
 }
 
-/** 한쪽 끝에서 `limit` 걸음까지. 링크 허브는 반대쪽 끝일 때만 밟고, 거기서 더 뻗지 않는다. */
-function walk(index: PathIndex, hubs: ReadonlySet<string>, start: string, other: string, limit: number, stopAt: string | null): Map<string, number> {
-  const dist = new Map<string, number>([[start, 0]]);
-  let ring = [start];
-  for (let d = 0; d < limit && ring.length > 0; d++) {
-    const next: string[] = [];
-    for (const at of ring) {
-      if (at !== start && hubs.has(at)) continue; // 끝점인 허브에서 더 뻗지 않는다
-      for (const n of index.adj.get(at) ?? []) {
-        if (dist.has(n)) continue;
-        if (hubs.has(n) && n !== other) continue;
-        dist.set(n, d + 1);
-        next.push(n);
-      }
-    }
-    if (stopAt !== null && dist.has(stopAt)) break; // 그 겹에서 닿았다 — 더 깊이 갈 까닭이 없다
-    ring = next;
-  }
-  return dist;
-}
-
-/** ② 두 끝에서 걷는다 — 시작에서 끝이 닿는 겹까지, 끝에서 그 길이만큼. 닿지 않으면 null. */
+/**
+ * ② 시작에서 끝이 닿는 겹까지 걷고(링크 허브는 끝일 때만 밟고 거기서 더 뻗지 않는다), 그 겹에서 거슬러 최단 경로 위의
+ * 자리만 남긴다. 닿지 않으면 null.
+ */
 export function pathDag(index: PathIndex, hubs: ReadonlySet<string>, from: string, to: string, maxHops: number): PathDag | null {
-  const ahead = walk(index, hubs, from, to, maxHops, to);
-  const hops = ahead.get(to);
-  if (hops === undefined) return null;
-  const back = walk(index, hubs, to, from, hops, null);
-  const left = new Map<string, number>();
-  for (const [id, d] of back) {
-    const a = ahead.get(id);
-    if (a !== undefined && a + d === hops) left.set(id, d);
+  type State = { id: string; byClass: boolean };
+  const depth = new Map<string, number>([[stateKey(from, false), 0]]);
+  const layers: State[][] = [[{ id: from, byClass: false }]];
+  const nexts = (st: State, onEach: (n: State) => void): void => {
+    if (st.id !== from && hubs.has(st.id)) return; // 끝점인 허브에서 더 뻗지 않는다
+    for (const n of index.adj.get(st.id) ?? []) {
+      if (hubs.has(n) && n !== to) continue;
+      if (canStep(index, st.id, st.byClass, n, false)) onEach({ id: n, byClass: false });
+      if (canStep(index, st.id, st.byClass, n, true)) onEach({ id: n, byClass: true });
+    }
+  };
+  let hops: number | null = null;
+  for (let d = 0; d < maxHops && hops === null; d++) {
+    const next: State[] = [];
+    for (const st of layers[d] as State[]) {
+      nexts(st, (n) => {
+        const key = stateKey(n.id, n.byClass);
+        if (depth.has(key)) return;
+        depth.set(key, d + 1);
+        next.push(n);
+      });
+    }
+    if (next.length === 0) break;
+    layers.push(next);
+    if (next.some((n) => n.id === to)) hops = d + 1; // 그 겹에서 닿았다 — 더 깊이 갈 까닭이 없다
   }
-  return { hops, left };
+  if (hops === null) return null;
+  const states = new Map<string, number>();
+  const left = new Map<string, number>();
+  const keep = (st: State, d: number): void => {
+    states.set(stateKey(st.id, st.byClass), d);
+    if (!left.has(st.id)) left.set(st.id, d);
+  };
+  for (const st of layers[hops] as State[]) if (st.id === to) keep(st, 0);
+  for (let d = hops - 1; d >= 0; d--) {
+    for (const st of layers[d] as State[]) {
+      let on = false;
+      nexts(st, (n) => {
+        if (states.get(stateKey(n.id, n.byClass)) === hops - d - 1) on = true;
+      });
+      if (on) keep(st, hops - d);
+    }
+  }
+  return { hops, left, states };
 }
 
 export interface PickedPath {
@@ -248,31 +309,41 @@ function partialOrder(a: Partial, b: Partial): number {
  * 순서가 바뀌지 않는 기준이라(셈은 더해지고 이름은 뒤에 이어진다) 전부를 늘어놓지 않아도 같은 답이다.
  */
 export function pickPaths(index: PathIndex, dag: PathDag, from: string, to: string, nameOf: (id: string) => string, limit = PATH_MAX_PATHS): PickedPath[] {
-  const byLeft: string[][] = [];
-  for (const [id, d] of dag.left) (byLeft[d] ??= []).push(id);
-  const best = new Map<string, Partial[]>([[to, [{ confirmed: 0, fallback: 0, names: [nameOf(to)], nodes: [to], edges: [] }]]]);
+  const byLeft: { id: string; byClass: boolean }[][] = [];
+  for (const [key, d] of dag.states) {
+    const byClass = key.endsWith("\u0000c");
+    (byLeft[d] ??= []).push({ id: byClass ? key.slice(0, -2) : key, byClass });
+  }
+  const tip = (): Partial[] => [{ confirmed: 0, fallback: 0, names: [nameOf(to)], nodes: [to], edges: [] }];
+  const best = new Map<string, Partial[]>();
+  for (const st of byLeft[0] ?? []) best.set(stateKey(st.id, st.byClass), tip());
   for (let d = 1; d <= dag.hops; d++) {
     for (const at of byLeft[d] ?? []) {
       const found: Partial[] = [];
-      for (const n of index.adj.get(at) ?? []) {
-        if (dag.left.get(n) !== d - 1) continue;
-        const rep = index.between(at, n)[0];
-        if (rep === undefined) continue;
-        for (const tail of best.get(n) ?? []) {
-          found.push({
-            confirmed: tail.confirmed + (rep.by === "user" ? 1 : 0),
-            fallback: tail.fallback + (rep.fallback ? 1 : 0),
-            names: [nameOf(at), ...tail.names],
-            nodes: [at, ...tail.nodes],
-            edges: [rep, ...tail.edges],
-          });
+      for (const n of index.adj.get(at.id) ?? []) {
+        for (const arrive of [false, true]) {
+          const nk = stateKey(n, arrive);
+          if (dag.states.get(nk) !== d - 1) continue;
+          const rep = stepEdges(index, at.id, at.byClass, n, arrive)[0];
+          if (rep === undefined) continue;
+          for (const tail of best.get(nk) ?? []) {
+            found.push({
+              confirmed: tail.confirmed + (rep.by === "user" ? 1 : 0),
+              fallback: tail.fallback + (rep.fallback ? 1 : 0),
+              names: [nameOf(at.id), ...tail.names],
+              nodes: [at.id, ...tail.nodes],
+              edges: [rep, ...tail.edges],
+            });
+          }
         }
       }
       found.sort(partialOrder);
-      best.set(at, found.slice(0, limit));
+      // 같은 노드 줄이 두 꼴(분류로 · 아니게)로 닿을 수 있다 — 앞선 것 하나만 둔다.
+      const seen = new Set<string>();
+      best.set(stateKey(at.id, at.byClass), found.filter((p) => !seen.has(p.nodes.join("\u0000")) && seen.add(p.nodes.join("\u0000"))).slice(0, limit));
     }
   }
-  return (best.get(from) ?? []).map((p) => ({ nodes: p.nodes, edges: p.edges }));
+  return (best.get(stateKey(from, false)) ?? []).map((p) => ({ nodes: p.nodes, edges: p.edges }));
 }
 
 /** 뽑힌 관계의 온 칸 — 호출자가 id 로 다시 읽어 넘긴다. */

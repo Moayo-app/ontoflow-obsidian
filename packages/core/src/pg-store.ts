@@ -40,8 +40,8 @@ import {
 } from "./graph-path.js";
 import { parseNodeProps } from "./node-props.js";
 import { isIdentifierPrefixVariant, isRootVariant, titleStrippedOf } from "./normalize.js";
-import { FALLBACK_VERB_ID, parseRegistry, serializeRegistry, SEED_REGISTRY, verbLemma, type Registry } from "./registry.js";
-import { findContradictions } from "./resurface.js";
+import { FALLBACK_VERB_ID, parseRegistry, serializeRegistry, SEED_REGISTRY, SYSTEM_META_VERBS, verbLemma, type Registry } from "./registry.js";
+import { findContradictions, OPPOSING_VERBS } from "./resurface.js";
 import { idFloorAt, ulid, openWorkingStore, type FileIo, type GraphStore } from "./store.js";
 
 export class PgStoreError extends Error {
@@ -66,7 +66,7 @@ export const CANONICAL_SCHEMA_SHAPE = /^ontoflow(_[a-z0-9][a-z0-9_]{0,60})?$/;
 export function assertCanonicalSchema(schema: string): void {
   if (!CANONICAL_SCHEMA_SHAPE.test(schema)) {
     throw new PgStoreError(422, [
-      `정본 스키마는 ontoflow 또는 ontoflow_<구성원> 꼴이어야 한다: ${JSON.stringify(schema)}`,
+      `데이터베이스 스키마는 ontoflow 또는 ontoflow_<멤버> 형식이어야 합니다: ${JSON.stringify(schema)}`,
     ]);
   }
 }
@@ -95,10 +95,10 @@ export function memberSchema(accountId: string): string {
     throw new PgStoreError(422, [`멤버 스키마를 만들 수 없는 계정 id 다: ${JSON.stringify(accountId)}`]);
   }
   if (schema === ORG_SCHEMA) {
-    throw new PgStoreError(422, [`예약된 자리다 — ${ORG_SCHEMA} 는 조직 공용 스키마라 멤버가 쓸 수 없다`]);
+    throw new PgStoreError(422, [`예약된 스키마입니다 — ${ORG_SCHEMA} 는 워크스페이스 공용 스키마라 멤버가 쓸 수 없습니다`]);
   }
   if (schema === BUSINESS_GRAPH_SCHEMA) {
-    throw new PgStoreError(422, [`예약된 자리다 — ${BUSINESS_GRAPH_SCHEMA} 는 업무 레코드 그래프라 멤버가 쓸 수 없다`]);
+    throw new PgStoreError(422, [`예약된 스키마입니다 — ${BUSINESS_GRAPH_SCHEMA} 는 업무 레코드 그래프라 멤버가 쓸 수 없습니다`]);
   }
   return schema;
 }
@@ -238,7 +238,7 @@ export function assertCanonicalRows(dump: CanonicalDump): void {
   if (problems.length > 0) {
     const shown = problems.slice(0, ROW_PROBLEM_CAP);
     if (problems.length > shown.length) shown.push(`외 ${problems.length - shown.length}건 — 정본 행을 교정한 뒤 다시 시도한다`);
-    throw new PgStoreError(422, ["정본 행이 깨져 있다 — 아래 행을 교정해야 한다", ...shown]);
+    throw new PgStoreError(422, ["데이터베이스의 행이 깨져 있습니다 — 아래 행을 고쳐 주세요", ...shown]);
   }
 }
 
@@ -295,7 +295,7 @@ export async function restoreCanonical(
     // 데이터의 꼴 문제다: 맨 500 대신 422 로 원문 메시지를 실어 교정 좌표를 준다.
     if (e instanceof PgStoreError) throw e;
     throw new PgStoreError(422, [
-      "정본 복원이 실패했다 — 정본 행의 제약 위반이다 (행을 교정한 뒤 다시 시도한다)",
+      "데이터베이스 복원에 실패했습니다 — 행이 제약 조건에 맞지 않습니다 (행을 고친 뒤 다시 시도해 주세요)",
       String(e instanceof Error ? e.message : e),
     ]);
   }
@@ -835,8 +835,8 @@ export async function flushCanonicalDeltaToPg(
   if (dump.schema !== CANONICAL_DUMP_SCHEMA || base.schema !== CANONICAL_DUMP_SCHEMA) {
     throw new PgStoreError(422, [`덤프 스키마가 맞지 않는다 (기대 ${CANONICAL_DUMP_SCHEMA})`]);
   }
-  if (base.rev !== dump.rev) throw new PgStoreError(422, ["기준 덤프와 지금 덤프의 rev 가 다르다 — 같은 적재에서 나온 쌍이어야 한다"]);
-  if (dump.rev === 0) throw new PgStoreError(422, ["빈 정본의 첫 저장은 전량 치환이다"]);
+  if (base.rev !== dump.rev) throw new PgStoreError(422, ["기준 덤프와 지금 덤프의 rev 가 다릅니다 — 같은 읽기에서 나온 쌍이어야 합니다"]);
+  if (dump.rev === 0) throw new PgStoreError(422, ["빈 데이터베이스의 첫 저장은 모두 새로 써야 합니다"]);
   assertCanonicalRows(dump);
   if (renamesCollide(base.nodes, dump.nodes)) {
     const full = await flushCanonicalToPg(session, schema, dump, extra);
@@ -893,9 +893,18 @@ export async function flushCanonicalDeltaToPg(
 }
 
 /**
- * 걷은 관계는 다시 서지 않는다 (ISSUE-1305) — 판단 기록의 살아 있는 철회(콘솔 · 대화)와 같은 자동 관계(끝점 · 동사 ·
- * 출처 노트)가 **새로** 들어오면 뺀다. 되돌리면 그 행이 닫혀 막는 것도 풀린다. 사람이 정한 관계와 다른 노트의 같은
- * 주장은 지나가고, 이미 서 있는 행은 지우지 않는다(합치기가 옮겨 온 관계를 지우면 합치기 되돌리기가 그것을 잃는다).
+ * 걷은 관계는 다시 서지 않는다 (ISSUE-1305) — 판단 기록의 살아 있는 철회(콘솔 · 대화)와 같은 주장의 자동 관계가 **새로**
+ * 들어오면 뺀다. 되돌리면 그 행이 닫혀 막는 것도 풀린다. 사람이 정한 관계와 다른 노트의 같은 주장은 지나가고, 이미 서
+ * 있는 행은 지우지 않는다(합치기가 옮겨 온 관계를 지우면 합치기 되돌리기가 그것을 잃는다).
+ *
+ * 「같은 주장」의 열쇠 (ISSUE-1662 · Henry 2026-12-15 「추천대로 막기」) — 같은 출처 노트 · 같은 두 끝점이면:
+ *   · 같은 동사 · 같은 방향 (#1305 그대로).
+ *   · 폴백(`related-to`) · 뒤집힌 방향 · 같은 상위분류의 다른 동사 — 엔진 · 지시문이 바뀌면 같은 주장이 이 꼴로 바꿔 말해져
+ *     다시 섰다(#1657 실측: 엔진 교체 때 11.4%).
+ *   끝점은 노드가 같거나, 이름의 `titleStrippedOf`(소문자 · 공백 · 바깥 겹낫표)가 같으면 같다. 포함 관계 이름은 다른 끝점이다.
+ *   넓히지 않는 자리: 상반 쌍(`supports` ↔ `refutes` — 반대 주장) · 걷은 것이 폴백(같은 동사만) · system 동사와 기본 등록부
+ *   밖 동사(사용자가 확정한 커스텀 동사 · #856 승격분 — 같은 열쇠만) · 다른 상위분류의 동사(다른 주장) · 모순 평결로 걷은 관계의 뒤집힌 방향(그것은 평결이
+ *   남긴 쪽이다 — 평결 기록은 걷은 쪽만 싣는다).
  * 읽기가 가드 밖인 것은 `withKeptExcerpts` 와 같다 — 그 사이 선 판단은 rev 를 올려 이 쓰기를 409 로 꺾는다.
  */
 async function withoutRetracted(session: PgCanonicalSession, schema: string, dump: CanonicalDump): Promise<CanonicalDump> {
@@ -906,17 +915,63 @@ async function withoutRetracted(session: PgCanonicalSession, schema: string, dum
   )) as { doc: string }[];
   if (rows.length === 0) return dump;
   const ids = new Set(dump.nodes.map((n) => n.id));
+  const nameOf = new Map(dump.nodes.map((n) => [n.id, n.name]));
   const byName = new Map([...dump.aliases.map((a) => [a.alias, a.node_id] as const), ...dump.nodes.map((n) => [n.name, n.id] as const)]);
   const end = (id: string, name: string): string => (ids.has(id) ? id : (byName.get(name) ?? id));
-  const retracted = new Set(
-    rows.flatMap((r) => (JSON.parse(r.doc) as VerdictDoc).removed.map((e) => logicalKey({ ...e, s: end(e.s, e.sn), o: end(e.o, e.on) }))),
-  );
-  const back = dump.edges.filter((e) => e.by === "auto" && retracted.has(logicalKey(e)));
+  // 끝점의 얼굴 — 풀린 노드의 이름(없으면 기록의 이름)을 벗긴 꼴. 같은 노드는 늘 같은 얼굴이다. 대소문자만 다른 두 이름 ·
+  // 사용자가 분리 판정한 쌍(distinctions)도 얼굴이 같으면 같은 끝점으로 친다 — 막는 쪽으로만 넓어지고(덜 서는 것) 되돌리면 풀린다.
+  const face = (id: string, fallbackName: string): string => titleStrippedOf(nameOf.get(id) ?? fallbackName);
+  const familyOf = SEED_FAMILIES;
+  const opposing = new Set(OPPOSING_VERBS.flatMap(([a, b]) => [`${a}\u0000${b}`, `${b}\u0000${a}`]));
+  const system = new Set(SYSTEM_META_VERBS.map((v) => v.id));
+  type Claim = { s: string; o: string; v: string; note: string | null; verdict: boolean };
+  const byNote = new Map<string | null, Claim[]>();
+  const all: Claim[] = rows.flatMap((r) => {
+    const doc = JSON.parse(r.doc) as VerdictDoc;
+    return doc.removed.map((e) => {
+      const s = end(e.s, e.sn);
+      const o = end(e.o, e.on);
+      return { s: face(s, e.sn), o: face(o, e.on), v: e.v, note: e.src_note, verdict: doc.findingKey !== undefined };
+    });
+  });
+  for (const c of all) {
+    const list = byNote.get(c.note);
+    if (list === undefined) byNote.set(c.note, [c]);
+    else list.push(c);
+  }
+  const blocks = (e: CanonicalEdge): boolean => {
+    const claims = byNote.get(e.src_note);
+    if (claims === undefined) return false;
+    const s = face(e.s, e.s);
+    const o = face(e.o, e.o);
+    return claims.some((c) => {
+      const same = c.s === s && c.o === o;
+      const flipped = c.s === o && c.o === s;
+      if (!same && !flipped) return false;
+      if (same && c.v === e.v) return true; // #1305 — 같은 열쇠
+      // 걷은 것이 폴백이면 같은 동사만 — 연관은 방향이 없으니 뒤집힌 방향도 같은 주장이다(평결이 남긴 쪽은 빼고).
+      if (c.v === FALLBACK_VERB_ID) return flipped && e.v === c.v && !c.verdict;
+      // 넓힌 열쇠 — 걷은 동사 · 새 동사가 둘 다 등록부의 닫힌 동사일 때만, 걷은 것이 폴백이 아닐 때만.
+      const was = familyOf.get(c.v);
+      const now = familyOf.get(e.v);
+      if (was === undefined || now === undefined || system.has(c.v) || system.has(e.v)) return false;
+      if (flipped && c.verdict) return false; // 평결이 남긴 쪽
+      if (opposing.has(`${c.v}\u0000${e.v}`)) return false; // 반대 주장
+      return e.v === FALLBACK_VERB_ID || e.v === c.v || now === was;
+    });
+  };
+  const back = dump.edges.filter((e) => e.by === "auto" && blocks(e));
   if (back.length === 0) return dump;
   const standing = new Set((await edgesTouching(session, schema, [...new Set(back.map((e) => e.s))])).map(logicalKey));
   const blocked = new Set(back.filter((e) => !standing.has(logicalKey(e))));
   return { ...dump, edges: dump.edges.filter((e) => !blocked.has(e)) };
 }
+
+/**
+ * 넓힌 열쇠가 읽는 상위분류 — 기본 등록부의 닫힌 동사뿐이다. 사용자가 확정한 커스텀 동사(#856 승격분이 이것을 쓴다)와
+ * system 동사는 여기 없어 같은 열쇠만 막는다.
+ */
+const SEED_FAMILIES: ReadonlyMap<string, string> = new Map(SEED_REGISTRY.verbs.map((v) => [v.id, v.superclass]));
 
 /**
  * 발췌 잇기 (ISSUE-876) — flush 는 전량 치환이라, 발췌 칸을 모르는 옛 클라이언트(1.1.x 플러그인)의
@@ -3461,7 +3516,7 @@ export function noteVisible(scope: ReadScope, note: string | null): boolean {
 
 /** SQL 글자값 — 한 질의에 표가 여러 번 나와 자리표로 싣지 못한다. 역슬래시 · 제어 문자는 서버 설정에 따라 뜻이 달라 거부한다. */
 function quoted(text: string): string {
-  if (/[\u0000-\u001f\u007f\\]/.test(text)) throw new PgStoreError(422, ["읽을 수 있는 자리에 쓸 수 없는 글자가 있다"]);
+  if (/[\u0000-\u001f\u007f\\]/.test(text)) throw new PgStoreError(422, ["읽을 곳 목록에 쓸 수 없는 글자가 있습니다"]);
   return `'${text.replaceAll("'", "''")}'`;
 }
 

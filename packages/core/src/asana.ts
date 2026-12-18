@@ -15,7 +15,8 @@
 // 변경은 상위의 수정으로 치지 않아 증분이 따로 서야 하고, 그것은 재론이다.
 import type { CollectState, VaultFileStat } from "./collect.js";
 import { participationOf, viewerIdOf, type Participation } from "./tracker-participation.js";
-import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { keptEntryStats, sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { assertPersonalSolo, type PersonalSoloFacts } from "./personal-solo.js";
 import { ASANA_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 
 export class AsanaError extends Error {
@@ -100,6 +101,14 @@ export interface AsanaIngestClient {
    * 목록 꼴 · modifiedSince 의미는 `listTasks` 와 같다. 선택 구현: 없으면 이 길이 없다(403 은 종전대로).
    */
   listMyTasks?(projectGid: string, modifiedSince: string | null): Promise<AsanaTaskEntry[]>;
+  /** 혼자 쓰는 도구 길의 조건 사실 (ISSUE-1692) — 선택 구현: 없거나 던지면 「확인하지 못했다」다. */
+  personalFacts?(projectGid: string): Promise<PersonalSoloFacts>;
+}
+
+export interface AsanaPullOptions {
+  /** 혼자 쓰는 도구 길 (ISSUE-1692) — 조건을 먼저 확인하고 본인이 쓴 작업과 댓글만 읽는다. */
+  personal?: boolean;
+  ownerAttested?: boolean;
 }
 
 export interface AsanaPulledItem {
@@ -122,6 +131,10 @@ export interface AsanaPull {
   viewerKnown?: boolean;
   /** 접근권 상실 (ISSUE-1175 AC1) — 항목 0 · 커서 없음과 함께 선다: 대조가 그 프로젝트 유래를 전부 걷는다. */
   accessLost?: true;
+  /** 혼자 쓰는 도구 길 (ISSUE-1692) — 본인이 쓰지 않아 건너뛴 작업과 댓글의 수. */
+  othersSkipped?: number;
+  /** 읽지 않고 그대로 두는 항목 — 전에 가져온 것은 지우지 않는다. */
+  kept?: string[];
 }
 
 export interface AsanaKnown {
@@ -148,7 +161,16 @@ export async function pullAsanaChanges(
   known: AsanaKnown,
   /** 이번 수집의 시작 시각(RFC3339) — 다음 커서의 재료다. */
   now: string,
+  options: AsanaPullOptions = {},
 ): Promise<AsanaPull> {
+  // 혼자 쓰는 도구 길 (ISSUE-1692) — 조건 확인이 첫 문이다: 깨졌거나 확인하지 못하면 여기서 멈추고 목록 · 본문 요청은 0 이다.
+  // 그 길은 프로젝트 전체 길 하나뿐이다 — 혼자 쓰는 곳에서 403 이 나면 실패로 둔다(배정 작업 길 · 접근권 상실로 접지 않는다).
+  if (options.personal === true) {
+    const projectGid = parseAsanaGid(anchor);
+    if (projectGid === null) throw new AsanaError(["가져올 프로젝트의 꼴이 어긋난다 — 다시 연결해 주세요"]);
+    const mine = await assertPersonalSolo(client.personalFacts?.bind(client), projectGid, options.ownerAttested === true);
+    return pullAsanaChangesOrThrow(client, anchor, known, now, "project", mine);
+  }
   try {
     return await pullAsanaChangesOrThrow(client, anchor, known, now, "project");
   } catch (e) {
@@ -205,6 +227,8 @@ async function pullAsanaChangesOrThrow(
   known: AsanaKnown,
   now: string,
   route: AsanaRoute,
+  /** 혼자 쓰는 도구 길의 나 — null 이면 그 길이 아니다. */
+  mine: string | null = null,
 ): Promise<AsanaPull> {
   const projectGid = parseAsanaGid(anchor);
   if (projectGid === null) throw new AsanaError(["가져올 프로젝트의 꼴이 어긋난다 — 다시 연결해 주세요"]);
@@ -228,6 +252,8 @@ async function pullAsanaChangesOrThrow(
   const me = await viewerIdOf(client);
   const names = new Map<string, string | null>();
   const items: AsanaPulledItem[] = [];
+  let othersSkipped = 0;
+  const kept: string[] = [];
   for (const task of tasks) {
     const id = itemId(task.gid);
     const modified = Date.parse(task.modifiedAt);
@@ -239,9 +265,17 @@ async function pullAsanaChangesOrThrow(
       items.push({ id, title: task.name, mtime: before, md: null, ...(kept === undefined ? {} : { participation: kept }) }); // 무변 — 스탬프를 그대로 든다
       continue;
     }
-    const comments = await client.listTaskComments(task.gid);
+    if (mine !== null && task.createdByGid !== mine) {
+      // 본인이 만들지 않은 작업 — 본문도 댓글도 읽지 않는다. 전에 가져온 것은 그대로 둔다(이미 만든 그래프는 남는다 — #1459).
+      othersSkipped += 1;
+      if (before !== undefined) kept.push(id);
+      continue;
+    }
+    const all = await client.listTaskComments(task.gid);
+    const comments = mine === null ? all : all.filter((c) => c.authorGid === mine);
+    othersSkipped += all.length - comments.length;
     let mtime = modified;
-    for (const c of comments) {
+    for (const c of all) {
       const at = Date.parse(c.createdAt);
       if (!Number.isNaN(at) && at > mtime) mtime = at;
     }
@@ -262,7 +296,7 @@ async function pullAsanaChangesOrThrow(
     );
     items.push({ id, title: task.name, mtime, md, ...(participation === undefined ? {} : { participation }) });
   }
-  return { cursor: nextCursor, unchanged: false, items, viewerKnown: me !== null };
+  return { cursor: nextCursor, unchanged: false, items, viewerKnown: me !== null, ...(mine === null ? {} : { othersSkipped, kept }) };
 }
 
 /** 플러그인 면 — #55 수집 상태에서 known 을 만든다 (커서는 CollectState.cursor 자리). */
@@ -272,14 +306,17 @@ export function asanaKnownOf(state: CollectState, sourceId: string): AsanaKnown 
 }
 
 /** 끌어온 묶음을 #55 경계로 편다 — 무변 묶음은 명시 거부 (빈 목록 = 전체 삭제 오판 방지). */
-export function asanaPulledReader(pull: AsanaPull): SourceReader {
+export function asanaPulledReader(pull: AsanaPull, state?: CollectState, sourceId = "asana"): SourceReader {
   if (pull.unchanged) {
     throw new AsanaError(["무변 묶음이다 — 수집을 건너뛴다 (reconcile 에 들이밀면 전체 삭제로 오판한다)"]);
   }
   const byPath = new Map(pull.items.map((f) => [sourceEntryPath({ id: f.id, title: f.title }), f]));
   return {
     async list(): Promise<VaultFileStat[]> {
-      return [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      const listed = [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      // 혼자 쓰는 도구 길이 건너뛴 작업(ISSUE-1692) — 전에 가져온 것은 지우지 않는다.
+      const keep = state === undefined ? [] : keptEntryStats(state, sourceId, pull.kept).filter((k) => !byPath.has(k.path));
+      return [...listed, ...keep];
     },
     async read(path: string): Promise<string> {
       const file = byPath.get(path);

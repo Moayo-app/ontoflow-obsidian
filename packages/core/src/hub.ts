@@ -368,6 +368,65 @@ function restoreOutputBrackets(out: EngineOutput, text: string): EngineOutput {
   };
 }
 
+// ---- 두 문장을 합친 인과 관계 빼기 (ISSUE-1665) ----
+
+/** 문장 끝 문장부호 — 뒤보기 정규식은 쓰지 않는다(플러그인 번들 · 옛 엔진). */
+const SENTENCE_END = /[.!?。…]+(?:\s+|$)/;
+/** 새 덩어리를 여는 줄 — 빈 줄 · 목록 · 머리글 · 인용 · 표. */
+const BLOCK_START = /^(?:$|[-*+>|#]|\d+[.)]\s)/;
+const DIFF_PREFIX = /^[+\- ]/;
+
+/**
+ * 본문을 문장으로 — 줄을 꺾은 글(80자 꺾기)의 한 문장이 두 줄에 걸쳐도 한 문장이다: 줄바꿈은 다음 줄이 새 덩어리를 열 때나
+ * 앞 줄이 문장부호 · 쌍점으로 끝날 때만 경계다. 증분의 diff 는 줄머리(+ · - · 공백)를 떼고 읽는다.
+ */
+function sentencesOf(text: string): string[] {
+  const isDiff = /^@@ /m.test(text);
+  const lines = text.split("\n").filter((l) => !(isDiff && (l.startsWith("@@") || l.startsWith("+++") || l.startsWith("---")))).map((l) => (isDiff ? l.replace(DIFF_PREFIX, "") : l).trim());
+  const blocks: string[] = [];
+  let cur = "";
+  for (const line of lines) {
+    if (cur.length > 0 && (BLOCK_START.test(line) || /[.!?。…:：]$/.test(cur))) {
+      blocks.push(cur);
+      cur = "";
+    }
+    cur = cur.length === 0 ? line : `${cur} ${line}`;
+  }
+  if (cur.length > 0) blocks.push(cur);
+  return blocks.flatMap((b) => b.split(SENTENCE_END));
+}
+
+/**
+ * 두 끝이 본문에 **각각은 나오는데 한 문장 안에 함께는 나오지 않는가.** 지시문 규칙 「한 문장 안에 주어와 목적어가 함께
+ * 서술된 관계만」의 결정론 집행이다 — #1659 실측에서 엔진은 장애 회고의 「원인: X」와 「멈춘 것은 Y」를 「X causes Y」
+ * 하나로 합쳤다. 대소문자는 가리지 않는다. 거짓(판단하지 않음)인 자리:
+ *   · 한쪽이라도 본문에 그대로 나오지 않는다(엔진이 고쳐 쓴 이름).
+ *   · 끝점 이름이 문장 경계를 품는다(「e.g. X」 · 줄바꿈) — 어느 문장에도 들 수 없다.
+ *   · **노트의 제목**(파일 이름 · 머리글 줄 — 증분의 diff 에서도)에 나온다 — 모든 문장에 함께 있는 것으로 친다. 「새벽 예약 멈춤
+ *     장애 회고」의 「원인: DB 연결 고갈」은 그 장애의 원인이다(제목이 문장의 주어다). 이 예외가 없으면 1,000장 그래프의 causes
+ *     110 중 93 이 빠졌고 그 대부분이 맞는 관계였다(#1665 실측).
+ */
+export function splitEndpointsAcrossSentences(s: string, o: string, text: string, note = ""): boolean {
+  const low = text.toLowerCase();
+  const a = s.toLowerCase();
+  const b = o.toLowerCase();
+  if (a.length === 0 || b.length === 0 || !low.includes(a) || !low.includes(b)) return false;
+  if ([a, b].some((x) => x.includes("\n") || SENTENCE_END.test(x))) return false;
+  const headings = [...text.matchAll(/^[+\- ]?#{1,6}[ \t]+(.+)$/gm)].map((m) => m[1]).join("\n");
+  const title = `${(note.split("/").at(-1) ?? "").replace(/\.md$/i, "")}\n${headings}`.toLowerCase();
+  if (title.includes(a) || title.includes(b)) return false;
+  return !sentencesOf(low).some((sentence) => sentence.includes(a) && sentence.includes(b));
+}
+
+/**
+ * 한 노트의 엔진 산출에서 두 문장을 합친 `causes` 관계를 뺀다 — 결정론 · 엔진 호출 0. 합친 관계가 실제로 틀린 답을 만든 꼴이
+ * 「원인 → 멈춘 것」이었다. 같은 인과의 `supports` · `refutes` 는 논증의 관계라 「이 연구는 … 뒷받침한다」처럼 문장을 넘는 것이
+ * 정상이어서 그대로 둔다. 분류 · 구성 · 순차 · 연관 · 철회 · 제안도 건드리지 않는다.
+ */
+function dropSplitCauses(out: EngineOutput, text: string, note: string): EngineOutput {
+  return { ...out, edges: out.edges.filter((e) => e.fallback === true || e.v !== "causes" || !splitEndpointsAcrossSentences(e.s, e.o, text, note)) };
+}
+
 // ---- 분할 처리 (AC11) ----
 
 // 거친 토큰 근사 — 보수적으로 자수를 쓴다. 정밀 보정은 서빙 설정값(budget)의 몫.
@@ -858,9 +917,13 @@ export async function extractIncremental(
     try {
       for (const chunk of chunks) {
         outputs.push(
-          restoreOutputBrackets(
-            await callEngine(engine, buildIncrementalPrompt(change.note, chunk, context, request.registry), request.registry),
+          dropSplitCauses(
+            restoreOutputBrackets(
+              await callEngine(engine, buildIncrementalPrompt(change.note, chunk, context, request.registry), request.registry),
+              change.diff,
+            ),
             change.diff,
+            change.note,
           ),
         );
       }
@@ -1019,7 +1082,11 @@ export async function extractReindex(
     try {
       for (const chunk of chunks) {
         outputs.push(
-          restoreOutputBrackets(await callEngine(engine, buildReindexPrompt(note, chunk, request.registry, candidateRules), request.registry), body),
+          dropSplitCauses(
+            restoreOutputBrackets(await callEngine(engine, buildReindexPrompt(note, chunk, request.registry, candidateRules), request.registry), body),
+            body,
+            note,
+          ),
         );
       }
     } catch (e) {

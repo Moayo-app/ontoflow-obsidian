@@ -63,7 +63,7 @@ function edgeRows(store: GraphStore): EdgeRow[] {
 // ---- 모순 (AC1) ----
 
 /** 상반 동사 쌍 — 같은 주어·목적어에 둘 다 서 있으면 모순이다 (등록부 씨앗 기준). */
-const OPPOSING_VERBS: readonly [string, string][] = [["supports", "refutes"]];
+export const OPPOSING_VERBS: readonly [string, string][] = [["supports", "refutes"]];
 
 export function findContradictions(store: GraphStore, registry: Registry): ResurfaceFinding[] {
   const out: ResurfaceFinding[] = [];

@@ -206,8 +206,8 @@ export const PLANS: readonly Plan[] = [
   {
     id: "free",
     name: "Free",
-    blurb: "최초 색인 1회와 월 30크레딧, 주간 리포트 — 기한 없이 무료입니다.",
-    blurbEn: "One initial index, 30 credits a month and a weekly report — free with no time limit.",
+    blurb: "처음 가져오기 1회(데이터베이스마다)와 월 30크레딧, 주간 리포트 — 기한 없이 무료입니다.",
+    blurbEn: "One first import per database, 30 credits a month and a weekly report — free with no time limit.",
     price: { kind: "free" },
     monthlyCredits: FREE_MONTHLY_CREDITS,
     seatStorageGb: 1,
@@ -220,8 +220,8 @@ export const PLANS: readonly Plan[] = [
   {
     id: "standard",
     name: "Standard",
-    blurb: "월 2,000크레딧과 전체 재색인 — 매일 쓰기에 넉넉한 용량입니다.",
-    blurbEn: "2,000 credits a month and full re-index — room for everyday writing.",
+    blurb: "월 2,000크레딧과 모두 다시 처리 — 매일 쓰기에 넉넉한 용량입니다.",
+    blurbEn: "2,000 credits a month and reprocess all — room for everyday writing.",
     // 도출 2026-11-03 (#130) → 크레딧 승계 2026-11-06 (#193·#197).
     price: { kind: "set", monthlyUsd: 15 },
     monthlyCredits: 2000,
@@ -266,8 +266,8 @@ export const PLANS: readonly Plan[] = [
   {
     id: "team-standard",
     name: "Team Standard",
-    blurb: "멤버당 월 2,000크레딧 풀에 원격 MCP 를 더합니다 — 외부 AI 도구가 팀 그래프에 연결됩니다.",
-    blurbEn: "A pool of 2,000 credits per member a month, plus remote MCP — external AI tools connect to the team graph.",
+    blurb: "멤버당 월 2,000크레딧을 워크스페이스가 함께 쓰고, 원격 MCP 를 더합니다 — 멤버마다 외부 AI 도구를 자기 그래프와 전문가 찾기에 연결합니다.",
+    blurbEn: "2,000 credits per member a month, shared across the workspace, plus remote MCP — each member connects external AI tools to their own graph and to Expert Finder.",
     price: { kind: "set", monthlyUsd: 20 },
     monthlyCredits: 2000,
     seatStorageGb: 10,
@@ -280,8 +280,8 @@ export const PLANS: readonly Plan[] = [
   {
     id: "team-pro",
     name: "Team Pro",
-    blurb: "멤버당 월 6,000크레딧 풀, SSO·SCIM — 모든 기능이 포함됩니다.",
-    blurbEn: "A pool of 6,000 credits per member a month, SSO and SCIM — everything included.",
+    blurb: "멤버당 월 6,000크레딧을 워크스페이스가 함께 쓰고, SSO·SCIM 까지 — 모든 기능이 포함됩니다.",
+    blurbEn: "6,000 credits per member a month, shared across the workspace, plus SSO and SCIM — everything included.",
     price: { kind: "set", monthlyUsd: 40 },
     monthlyCredits: 6000, // ⭕ #193 재개정 (2026-11-15) — 무제한 → 멤버당 6,000 풀
     seatStorageGb: 30,
@@ -347,7 +347,7 @@ export function quotaOf(plan: Plan): number | null {
 
 /** 워크스페이스 풀 — 멤버당 크레딧 × 멤버 수 (#197 「좌석당 N 풀」). 무제한은 그대로다. */
 export function teamPoolOf(plan: Plan, seats: number): number | null {
-  if (!plan.seatBased) throw new PlanError(422, [`${plan.name} 은 워크스페이스 플랜이 아닙니다`]);
+  if (!plan.seatBased) throw new PlanError(422, [`${plan.name} 은 워크스페이스 요금제가 아닙니다`]);
   if (!Number.isInteger(seats) || seats < 1) throw new PlanError(422, [`멤버 수가 양의 정수가 아닙니다: ${seats}`]);
   return plan.monthlyCredits === null ? null : plan.monthlyCredits * seats;
 }

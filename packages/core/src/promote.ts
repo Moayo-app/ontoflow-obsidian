@@ -95,13 +95,13 @@ export function parsePromotion(text: string, verbIds: ReadonlySet<string>): stri
     throw new HubError(422, [`JSON 오류: ${(e as Error).message}`]);
   }
   if (typeof doc !== "object" || doc === null || Array.isArray(doc)) {
-    throw new HubError(422, ["판정 출력이 객체가 아닙니다"]);
+    throw new HubError(422, ["AI 응답의 형식이 맞지 않습니다 (객체가 아닙니다)"]);
   }
   if (!("verb" in doc)) throw new HubError(422, ["verb 가 없습니다"]);
   const { verb } = doc as Record<string, unknown>;
   if (verb === null) return null;
   if (typeof verb !== "string" || !verbIds.has(verb)) {
-    throw new HubError(422, [`verb 가 등록부 밖입니다: ${JSON.stringify(verb)} — 자유 문자열 동사 0`]);
+    throw new HubError(422, [`등록되지 않은 관계 이름입니다: ${JSON.stringify(verb)}`]);
   }
   return verb;
 }

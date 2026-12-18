@@ -99,7 +99,7 @@ interface Adapter {
 
 const BOARD_ADAPTER: Adapter = {
   known: (state, id) => boardKnownOf(state, id),
-  reader: (doc) => boardPulledReader(doc as Parameters<typeof boardPulledReader>[0]),
+  reader: (doc, state, id) => boardPulledReader(doc as Parameters<typeof boardPulledReader>[0], state, id),
 };
 
 // 응답은 각 어댑터의 *Pull 꼴(JSON 왕복 안전)이다 — 여기서의 cast 는 그 계약의 표면화일 뿐,
@@ -139,11 +139,11 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
   },
   linear: {
     known: (state, id) => linearKnownOf(state, id),
-    reader: (doc) => linearPulledReader(doc as Parameters<typeof linearPulledReader>[0]),
+    reader: (doc, state, id) => linearPulledReader(doc as Parameters<typeof linearPulledReader>[0], state, id),
   },
   asana: {
     known: (state, id) => asanaKnownOf(state, id),
-    reader: (doc) => asanaPulledReader(doc as Parameters<typeof asanaPulledReader>[0]),
+    reader: (doc, state, id) => asanaPulledReader(doc as Parameters<typeof asanaPulledReader>[0], state, id),
   },
   github: {
     known: (state, id) => githubKnownOf(state, id),
@@ -151,11 +151,11 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
   },
   jira: {
     known: (state, id) => jiraKnownOf(state, id),
-    reader: (doc) => jiraPulledReader(doc as Parameters<typeof jiraPulledReader>[0]),
+    reader: (doc, state, id) => jiraPulledReader(doc as Parameters<typeof jiraPulledReader>[0], state, id),
   },
   confluence: {
     known: (state, id) => confluenceKnownOf(state, id),
-    reader: (doc) => confluencePulledReader(doc as Parameters<typeof confluencePulledReader>[0]),
+    reader: (doc, state, id) => confluencePulledReader(doc as Parameters<typeof confluencePulledReader>[0], state, id),
   },
   trello: BOARD_ADAPTER,
   dooray: BOARD_ADAPTER,

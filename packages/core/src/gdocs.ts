@@ -124,6 +124,8 @@ export interface GdocsSynthesisClient {
   ensureFolder(name: string): Promise<{ id: string }>;
   /** 폴더 안에서 appProperties `ontoflowSynthesis = sourceId` 인 우리 문서 — 없으면 null. */
   findSynthesisDoc(folderId: string, sourceId: string): Promise<{ id: string } | null>;
+  /** 폴더 안에 이미 문서가 있는 합성 소스 id — 아직 없는 소스를 첫 동기화에서 채우는 재료다. */
+  listSynthesisSources(folderId: string): Promise<string[]>;
   /** 변환 업로드로 새 구글 문서 — 폴더 · 제목 · appProperties 를 함께 싣는다. */
   createDoc(folderId: string, sourceId: string, title: string, html: string): Promise<{ id: string }>;
   /** 같은 문서의 내용 덮어쓰기 — 제목도 함께 맞춘다. */

@@ -53,6 +53,12 @@ export const ATLASSIAN_ALLOWED_SCOPES = [
   "read:me",
   "offline_access",
 ] as const;
+/**
+ * 혼자 쓰는 도구 길의 Atlassian 추가 권한 (ISSUE-1692 · Henry 2026-12-15 「같은 앱에 더하기」) — 사람을 세는 데만 쓴다:
+ * Jira 사이트의 사용자 목록 · Confluence 그룹 구성원 · 공간 권한. 그 길로 연결할 때만 요청한다 — 워크스페이스 연결은
+ * 위 목록 그대로다(최소 권한). 개발자 콘솔의 앱에 이 셋을 먼저 더해야 한다(사람 손).
+ */
+export const ATLASSIAN_SOLO_EXTRA_SCOPES = ["read:jira-user", "read:confluence-groups", "read:space.permission:confluence"] as const;
 /** Evernote MCP(#98) — 수집은 read 하나, 합성 출고는 create 하나: 분리가 스코프다. */
 export const EVERNOTE_INGEST_ALLOWED_SCOPES = ["read"] as const;
 export const EVERNOTE_SYNTHESIS_ALLOWED_SCOPES = ["create"] as const;

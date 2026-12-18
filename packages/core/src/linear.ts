@@ -13,7 +13,8 @@
 // 없고, 스키마를 실왕복으로 확인하지 못했다. 재론 = 닻을 프로젝트까지 넓힐 때.
 import type { CollectState, VaultFileStat } from "./collect.js";
 import { participationOf, viewerIdOf, type Participation } from "./tracker-participation.js";
-import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { keptEntryStats, sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { assertPersonalSolo, type PersonalSoloFacts } from "./personal-solo.js";
 import { LINEAR_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 
 export class LinearError extends Error {
@@ -96,6 +97,15 @@ export interface LinearIngestClient {
    * 불린다. 목록 질의에 얹지 않고 따로 묻는다 — 이 질의가 거절돼도 수집은 선다(구독자 0 으로 본다).
    */
   listIssueSubscriberIds?(issueId: string): Promise<string[]>;
+  /** 혼자 쓰는 도구 길의 조건 사실 (ISSUE-1605) — 선택 구현: 없거나 던지면 「확인하지 못했다」다. */
+  personalFacts?(teamId: string): Promise<PersonalSoloFacts>;
+}
+
+export interface LinearPullOptions {
+  /** 혼자 쓰는 도구 길 (ISSUE-1605) — 조건을 먼저 확인하고 본인이 쓴 글만 읽는다. */
+  personal?: boolean;
+  /** 회사나 기관 이메일의 계정에 대한 처분 권한 확인을 연결 때 받았다 — 없으면 그런 계정에서 멈춘다. */
+  ownerAttested?: boolean;
 }
 
 export interface LinearPulledItem {
@@ -118,6 +128,10 @@ export interface LinearPull {
   viewerKnown?: boolean;
   /** 접근권 상실 (ISSUE-1175) — 항목 0 · 커서 없음과 함께 선다: 대조가 그 팀 유래를 전부 걷는다. */
   accessLost?: true;
+  /** 혼자 쓰는 도구 길 (ISSUE-1605) — 본인이 쓰지 않아 건너뛴 이슈와 댓글의 수. */
+  othersSkipped?: number;
+  /** 읽지 않고 그대로 두는 항목 — 전에 가져온 것은 지우지 않는다. */
+  kept?: string[];
 }
 
 export interface LinearKnown {
@@ -151,9 +165,12 @@ export async function pullLinearChanges(
   client: LinearIngestClient,
   anchor: string,
   known: LinearKnown,
+  options: LinearPullOptions = {},
 ): Promise<LinearPull> {
   const teamId = parseLinearTeamId(anchor);
   if (teamId === null) throw new LinearError(["가져올 팀의 꼴이 어긋난다 — 다시 연결해 주세요"]);
+  // 혼자 쓰는 도구 길 (ISSUE-1605) — 조건 확인이 첫 문이다: 깨졌거나 확인하지 못하면 여기서 멈추고 본문 요청은 0 이다.
+  const mine = options.personal === true ? await assertPersonalSolo(client.personalFacts?.bind(client), teamId, options.ownerAttested === true) : null;
   const knownFiles = known.files ?? {};
   let issues: LinearIssueEntry[];
   try {
@@ -172,6 +189,8 @@ export async function pullLinearChanges(
   const items: LinearPulledItem[] = [];
   let cursor = typeof known.cursor === "string" ? known.cursor : null;
   let cursorMs = cursor === null ? Number.NEGATIVE_INFINITY : Date.parse(cursor);
+  let othersSkipped = 0;
+  const kept: string[] = [];
   for (const issue of issues) {
     const mtime = Date.parse(issue.updatedAt);
     if (Number.isNaN(mtime)) throw new LinearError([`이슈 수정 시각이 날짜가 아니다: ${itemId(issue.id)}`]);
@@ -179,11 +198,20 @@ export async function pullLinearChanges(
       cursor = issue.updatedAt;
       cursorMs = mtime;
     }
+    if (mine !== null && issue.authorId !== mine) {
+      // 본인이 쓰지 않은 이슈(다른 계정 · 자동 연동은 작성자가 비어 온다) — 본문도 댓글도 읽지 않는다.
+      // 전에 가져온 것은 그대로 둔다(이미 만든 그래프는 남는다 — #1459).
+      othersSkipped += 1;
+      if (knownFiles[itemId(issue.id)] !== undefined) kept.push(itemId(issue.id));
+      continue;
+    }
     let md: string | null = null;
     const strong: (string | null | undefined)[] = [issue.authorId, ...(issue.assigneeIds ?? [])];
     let commenters: (string | null | undefined)[] | null = null;
     if (knownFiles[itemId(issue.id)] !== mtime) {
-      const comments = await client.listIssueComments(issue.id);
+      const all = await client.listIssueComments(issue.id);
+      const comments = mine === null ? all : all.filter((c) => c.authorId === mine);
+      othersSkipped += all.length - comments.length;
       md = sourceIssueMd({ author: issue.author, assignees: issue.assignees, body: issue.descriptionMd }, comments);
       commenters = comments.map((c) => c.authorId);
       // 구독자 — 이미 강이면 묻지 않는다. 거절·단절은 구독자 0 으로 접는다(수집을 세우지 않는다).
@@ -204,7 +232,7 @@ export async function pullLinearChanges(
       ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { cursor, unchanged: false, items, viewerKnown: me !== null };
+  return { cursor, unchanged: false, items, viewerKnown: me !== null, ...(mine === null ? {} : { othersSkipped, kept }) };
 }
 
 /** 플러그인 면 — #55 수집 상태에서 known 을 만든다 (커서는 CollectState.cursor 자리). */
@@ -214,14 +242,16 @@ export function linearKnownOf(state: CollectState, sourceId: string): LinearKnow
 }
 
 /** 끌어온 묶음을 #55 경계로 편다 — 무변 묶음은 명시 거부 (빈 목록 = 전체 삭제 오판 방지). */
-export function linearPulledReader(pull: LinearPull): SourceReader {
+export function linearPulledReader(pull: LinearPull, state?: CollectState, sourceId = "linear"): SourceReader {
   if (pull.unchanged) {
     throw new LinearError(["무변 묶음이다 — 수집을 건너뛴다 (reconcile 에 들이밀면 전체 삭제로 오판한다)"]);
   }
   const byPath = new Map(pull.items.map((f) => [sourceEntryPath({ id: f.id, title: f.title }), f]));
   return {
     async list(): Promise<VaultFileStat[]> {
-      return [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      const listed = [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      const keep = state === undefined ? [] : keptEntryStats(state, sourceId, pull.kept).filter((k) => !byPath.has(k.path));
+      return [...listed, ...keep];
     },
     async read(path: string): Promise<string> {
       const file = byPath.get(path);

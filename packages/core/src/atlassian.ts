@@ -18,7 +18,8 @@
 // 예산을 태우는 일이라 어댑터에 자동 재시도가 없고, 코어는 중단 + 재개 커서로 돌려준다.
 import type { CollectState, VaultFileStat } from "./collect.js";
 import { participationOf, type Participation } from "./tracker-participation.js";
-import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { keptEntryStats, sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
+import { assertPersonalSolo, type PersonalSoloFacts } from "./personal-solo.js";
 import { ATLASSIAN_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 
 export class AtlassianError extends Error {
@@ -92,6 +93,8 @@ export interface JiraIssueEntry {
   /** 보고자·담당자의 Atlassian account id (ISSUE-1177) — 참여 대조의 재료다. displayName 으로 대조하지 않는다. */
   reporterId?: string | null;
   assigneeId?: string | null;
+  /** 만든 사람의 account id (ISSUE-1692) — 보고자는 바꿀 수 있어 혼자 쓰는 도구 길은 이것으로 본인 글을 가린다. */
+  creatorId?: string | null;
 }
 
 /** 이슈 코멘트 한 건 (ISSUE-529) — 본문은 ADF 로 오고 md 변환은 코어(adfToMd) 몫이다. */
@@ -115,6 +118,9 @@ export interface ConfluencePageEntry {
   title: string;
   /** ADF JSON 문자열 (body-format=atlas_doc_format) — 목록에 본문이 동승한다. */
   adf: string;
+  /** 처음 만든 사람 · 마지막으로 고친 사람의 account id (ISSUE-1692 — 변호사 답 질문 5 ②). 모르면 null. */
+  authorId?: string | null;
+  lastEditorId?: string | null;
 }
 
 export interface AtlassianIngestClient {
@@ -135,6 +141,25 @@ export interface AtlassianIngestClient {
    * 없으면 접근권 상실을 가르지 않는다(전량 대조가 지금처럼 빈 목록으로 걷는다).
    */
   jiraProjectVisible?(projectKey: string): Promise<boolean>;
+  /**
+   * 혼자 쓰는 도구 길의 조건 사실 (ISSUE-1692) — 닻은 `<Jira 프로젝트 키>/<Confluence 공간 키>` 꼴이다. 선택 구현: 없거나
+   * 던지면 「확인하지 못했다」다.
+   */
+  personalFacts?(anchor: string): Promise<PersonalSoloFacts>;
+}
+
+export interface AtlassianPullOptions {
+  /** 혼자 쓰는 도구 길 (ISSUE-1692) — 조건을 먼저 확인하고 본인이 쓴 글만 읽는다. */
+  personal?: boolean;
+  ownerAttested?: boolean;
+  /** 조건 확인의 닻 — 그 연결의 `<Jira 프로젝트 키>/<Confluence 공간 키>`. 사람은 두 제품을 합쳐 센다. */
+  anchor?: string;
+}
+
+/** 혼자 쓰는 도구 길의 첫 문 — 그 길이 아니면 null. 깨졌거나 확인하지 못하면 여기서 멈춘다(본문 요청 0). */
+async function soloGate(client: AtlassianIngestClient, options: AtlassianPullOptions): Promise<string | null> {
+  if (options.personal !== true) return null;
+  return assertPersonalSolo(client.personalFacts?.bind(client), options.anchor ?? "", options.ownerAttested === true);
 }
 
 // ---- ADF → md — 결정적 변환: 같은 입력은 같은 출력이다 (스탬프의 전제) ----
@@ -290,6 +315,10 @@ export interface JiraPull {
   viewerKnown?: boolean;
   /** 접근권 상실 (ISSUE-1175) — 항목 0 · 커서 없음과 함께 선다: 대조가 그 프로젝트 유래를 전부 걷는다. */
   accessLost?: true;
+  /** 혼자 쓰는 도구 길 (ISSUE-1692) — 본인이 쓰지 않아 건너뛴 이슈와 댓글의 수. */
+  othersSkipped?: number;
+  /** 읽지 않고 그대로 두는 항목 — 전에 가져온 것은 지우지 않는다. */
+  kept?: string[];
 }
 
 export interface JiraKnown {
@@ -327,7 +356,8 @@ const jiraHasKnown = (known: JiraKnown): boolean => Object.keys(known.files ?? {
  * 때문에 과거분이 섞여 와도 코어가 > 로 거른다 — 놓침 0·중복 0). ② 변경이 있거나 첫 수집이면
  * 전량 재목록 — 본문은 스탯 대조로 변경분만 실린다. 자격 상실은 명시 오류다 (#313 꼴).
  */
-export async function pullJiraChanges(client: AtlassianIngestClient, projectKey: string, known: JiraKnown): Promise<JiraPull> {
+export async function pullJiraChanges(client: AtlassianIngestClient, projectKey: string, known: JiraKnown, options: AtlassianPullOptions = {}): Promise<JiraPull> {
+  const mine = await soloGate(client, options);
   let issues: JiraIssueEntry[];
   try {
     if (known.cursor !== null) {
@@ -357,12 +387,20 @@ export async function pullJiraChanges(client: AtlassianIngestClient, projectKey:
   }
   const items: JiraPulledItem[] = [];
   let cursor = known.cursor;
+  let othersSkipped = 0;
+  const kept: string[] = [];
   for (const issue of issues) {
     const mtime = Date.parse(issue.updatedAt);
     if (Number.isNaN(mtime)) throw new AtlassianError([`이슈 수정 시각이 날짜가 아니다: ${jiraId(issue.key)}`]);
     if (cursor === null || issue.updatedAt > cursor) cursor = issue.updatedAt;
     // 코멘트는 변경 이슈에만 (ISSUE-529) — 무변 항목은 본문도 코멘트도 다시 나르지 않는다.
     const changed = known.files[jiraId(issue.key)] !== mtime;
+    // 혼자 쓰는 도구 길 (ISSUE-1692) — 본인이 만들지 않은 이슈는 본문도 댓글도 읽지 않는다. 전에 가져온 것은 남긴다.
+    if (mine !== null && changed && issue.creatorId !== mine) {
+      othersSkipped += 1;
+      if (known.files[jiraId(issue.key)] !== undefined) kept.push(jiraId(issue.key));
+      continue;
+    }
     let md: string | null = null;
     let commenters: (string | null | undefined)[] | null = null;
     if (changed) {
@@ -372,6 +410,11 @@ export async function pullJiraChanges(client: AtlassianIngestClient, projectKey:
       } catch (e) {
         if (isAuthLoss(e)) throw authError(e);
         throw e;
+      }
+      if (mine !== null) {
+        const all = comments.length;
+        comments = comments.filter((c) => c.authorId === mine);
+        othersSkipped += all - comments.length;
       }
       md = sourceIssueMd(
         { author: issue.reporter, assignees: issue.assignee == null ? [] : [issue.assignee], body: adfToMd(issue.descriptionAdf) },
@@ -388,7 +431,7 @@ export async function pullJiraChanges(client: AtlassianIngestClient, projectKey:
       ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { cursor, unchanged: false, items, viewerKnown: me !== null };
+  return { cursor, unchanged: false, items, viewerKnown: me !== null, ...(mine === null ? {} : { othersSkipped, kept }) };
 }
 
 // ---- Confluence — 내용 스탬프 + 전역 예산 가드 (AC2·AC3) ----
@@ -415,6 +458,10 @@ export interface ConfluencePull {
   tail: boolean;
   unchanged: boolean;
   items: ConfluencePulledItem[];
+  /** 혼자 쓰는 도구 길 (ISSUE-1692) — 처음 만든 사람이나 마지막으로 고친 사람이 본인이 아니라 건너뛴 페이지의 수. */
+  othersSkipped?: number;
+  /** 읽지 않고 그대로 두는 항목 — 전에 가져온 것은 지우지 않는다. */
+  kept?: string[];
 }
 
 export interface ConfluenceKnown {
@@ -443,7 +490,11 @@ export async function pullConfluencePages(
   client: AtlassianIngestClient,
   spaceKey: string,
   known: ConfluenceKnown,
+  options: AtlassianPullOptions = {},
 ): Promise<ConfluencePull> {
+  const mine = await soloGate(client, options);
+  let othersSkipped = 0;
+  const kept: string[] = [];
   let me: string;
   let space: ConfluenceSpaceInfo | null;
   try {
@@ -464,12 +515,19 @@ export async function pullConfluencePages(
       batch = await client.listPageBatch(space.id, cursor);
     } catch (e) {
       if (e instanceof AtlassianApiError && e.status === 429) {
-        return { complete: false, resumeCursor: cursor, tail, unchanged: false, items };
+        return { complete: false, resumeCursor: cursor, tail, unchanged: false, items, ...(mine === null ? {} : { othersSkipped, kept }) };
       }
       if (isAuthLoss(e)) throw authError(e);
       throw e;
     }
     for (const page of batch.pages) {
+      // 혼자 쓰는 도구 길 (ISSUE-1692 · 변호사 답 질문 5 ②) — 처음 만든 사람과 마지막으로 고친 사람이 모두 본인인 페이지만.
+      // 모르면 본인 글로 치지 않는다. 전에 가져온 것은 남긴다.
+      if (mine !== null && (page.authorId !== mine || page.lastEditorId !== mine)) {
+        othersSkipped += 1;
+        if (known.files[confluenceId(page.id)] !== undefined) kept.push(confluenceId(page.id));
+        continue;
+      }
       const md = adfToMd(page.adf);
       const stamp = atlassianContentStamp(md);
       items.push({
@@ -485,11 +543,12 @@ export async function pullConfluencePages(
   }
   // 완결 목록이 섰다 — 무변 판정: 전 항목 스탬프 일치 + known 의 부재(삭제) 없음.
   // 꼬리 목록에선 부재 대조가 거짓 삭제라 무변 판정을 하지 않는다 (combine 뒤의 전량이 정본).
-  if (tail) return { complete: true, resumeCursor: null, tail, unchanged: false, items };
-  const current = new Set(items.map((i) => i.id));
+  const solo = mine === null ? {} : { othersSkipped, kept };
+  if (tail) return { complete: true, resumeCursor: null, tail, unchanged: false, items, ...solo };
+  const current = new Set([...items.map((i) => i.id), ...kept]);
   const removed = Object.keys(known.files).some((id) => id.startsWith("c-") && !current.has(id));
   const changed = removed || items.some((i) => i.md !== null);
-  return { complete: true, resumeCursor: null, tail, unchanged: !changed, items };
+  return { complete: true, resumeCursor: null, tail, unchanged: !changed, items, ...solo };
 }
 
 /** 중단된 묶음 잇기 (AC3) — 앞 묶음의 항목에 뒤 묶음을 이어 붙인다. 완결은 뒤 묶음이,
@@ -502,6 +561,9 @@ export function combineConfluencePulls(first: ConfluencePull, next: ConfluencePu
     tail: first.tail,
     unchanged: false,
     items: [...first.items, ...next.items],
+    ...(first.othersSkipped === undefined && next.othersSkipped === undefined
+      ? {}
+      : { othersSkipped: (first.othersSkipped ?? 0) + (next.othersSkipped ?? 0), kept: [...(first.kept ?? []), ...(next.kept ?? [])] }),
   };
 }
 
@@ -517,11 +579,13 @@ export function confluenceKnownOf(state: CollectState, sourceId: string): Conflu
   return { resumeCursor: typeof cursor === "string" ? cursor : null, files: sourceKnownStats(state, sourceId) };
 }
 
-function readerOf(items: { id: string; title: string; mtime: number; md: string | null }[]): SourceReader {
+function readerOf(items: { id: string; title: string; mtime: number; md: string | null }[], keep: VaultFileStat[] = []): SourceReader {
   const byPath = new Map(items.map((f) => [sourceEntryPath({ id: f.id, title: f.title }), f]));
   return {
     async list(): Promise<VaultFileStat[]> {
-      return [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      const listed = [...byPath.keys()].map((path) => ({ path, mtime: byPath.get(path)?.mtime ?? 0, size: 0 }));
+      // 혼자 쓰는 도구 길이 건너뛴 항목(ISSUE-1692) — 전에 가져온 것은 지우지 않는다.
+      return [...listed, ...keep.filter((k) => !byPath.has(k.path))];
     },
     async read(path: string): Promise<string> {
       const file = byPath.get(path);
@@ -534,21 +598,21 @@ function readerOf(items: { id: string; title: string; mtime: number; md: string 
 }
 
 /** Jira 묶음을 #55 경계로 편다 — 무변 묶음은 명시 거부 (빈 목록 = 전체 삭제 오판 방지). */
-export function jiraPulledReader(pull: JiraPull): SourceReader {
+export function jiraPulledReader(pull: JiraPull, state?: CollectState, sourceId = "jira"): SourceReader {
   if (pull.unchanged) {
     throw new AtlassianError(["무변 묶음이다 — 수집을 건너뛴다 (reconcile 에 들이밀면 전체 삭제로 오판한다)"]);
   }
-  return readerOf(pull.items);
+  return readerOf(pull.items, state === undefined ? [] : keptEntryStats(state, sourceId, pull.kept));
 }
 
 /** Confluence 묶음을 #55 경계로 편다 — 무변·**미완결** 묶음은 명시 거부: 부분 목록을
  * reconcile 에 들이밀면 뒷부분 전체가 삭제로 오판된다 (AC3 의 안전면). */
-export function confluencePulledReader(pull: ConfluencePull): SourceReader {
+export function confluencePulledReader(pull: ConfluencePull, state?: CollectState, sourceId = "confluence"): SourceReader {
   if (pull.unchanged) {
     throw new AtlassianError(["무변 묶음이다 — 수집을 건너뛴다 (reconcile 에 들이밀면 전체 삭제로 오판한다)"]);
   }
   if (!pull.complete || pull.tail) {
     throw new AtlassianError(["미완결·꼬리 묶음이다 — resumeCursor 로 이어 받아 combine 한 뒤 투입한다 (AC3 — 부분 목록은 전체 삭제로 오판된다)"]);
   }
-  return readerOf(pull.items);
+  return readerOf(pull.items, state === undefined ? [] : keptEntryStats(state, sourceId, pull.kept));
 }

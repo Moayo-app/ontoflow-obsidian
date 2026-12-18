@@ -5,6 +5,7 @@
 // (fixtures/decision-gate — 정밀도 99.2% · 재현율 97.5%). 고치면 그 시험을 다시 넘어야 하고 NOTE_DECISION_VERSION 을 올린다.
 import { DEFAULT_CONTEXT_BUDGET, ENGINE_MODEL, isContactShaped, mapNotePool, splitBody, type Engine } from "./hub.js";
 import { ENGINE_FAILURE_FUSE } from "./normalize.js";
+import { dateIn, noteDecidedOn } from "./note-dates.js";
 
 export const NOTE_DECISION_VERSION = "d1";
 
@@ -159,19 +160,7 @@ export async function quotePrint(secret: string, quote: string): Promise<string>
   return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-const DATE = /(?:^|\D)(20\d{2})(?:\s*[-./]\s*|년\s*)(\d{1,2})(?:\s*[-./]\s*|월\s*)(\d{1,2})(?!\d)/;
-
-function dateIn(text: string): string | null {
-  const m = DATE.exec(text);
-  if (m === null) return null;
-  const day = `${m[1]!}-${m[2]!.padStart(2, "0")}-${m[3]!.padStart(2, "0")}`;
-  const parsed = new Date(`${day}T00:00:00Z`);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(day) ? day : null;
-}
-
-const DATE_LABEL = /^\s*(?:[-*]\s+)?\**(?:날짜|일시|회의\s?일시|회의일|작성일|date|created|created[-_ ]at)\**\s*[:：]/i;
 const COMMENT_HEAD = /^### .* — 20\d{2}-\d{2}-\d{2}T/; // 이슈 · 카드의 댓글 머리 (sources.ts)
-const HEAD_LINES = 15;
 
 /**
  * 정한 날 — 근거 문장을 품은 제목(댓글 머리 포함)의 날짜 → 글머리의 날짜 칸 → 파일 이름의 날짜.
@@ -192,11 +181,7 @@ export function decidedOn(note: string, body: string, quote: string): string | n
     const day = dateIn(line);
     if (day !== null) return day;
   }
-  for (const line of lines.slice(0, HEAD_LINES)) {
-    const day = DATE_LABEL.test(line) ? dateIn(line) : null;
-    if (day !== null) return day;
-  }
-  return dateIn(note.split("/").at(-1) ?? "");
+  return noteDecidedOn(note, body);
 }
 
 async function sha256(text: string): Promise<string> {
@@ -259,7 +244,7 @@ export interface FoundDecision extends NoteDecision {
 }
 
 export interface DecisionSearch {
-  /** 날짜순(오래된 것부터). */
+  /** 날짜순 — 최근에 정한 것부터(ISSUE-1655 — 첫 줄이 지금 값이다). */
   dated: FoundDecision[];
   /** 정한 날을 모르는 것 — 순서를 말할 수 없다. */
   undated: FoundDecision[];
@@ -295,7 +280,7 @@ export function searchDecisions(rows: readonly NoteDecisionRow[], query: string)
   const named = new Set(hits.map((d) => d.topic));
   const others = all.filter((d) => !shown.has(d) && !named.has(d.topic)).sort(latest);
   return {
-    dated: hits.filter((d) => d.on !== null).sort((a, b) => a.on!.localeCompare(b.on!) || a.note.localeCompare(b.note)),
+    dated: hits.filter((d) => d.on !== null).sort((a, b) => b.on!.localeCompare(a.on!) || a.note.localeCompare(b.note)),
     undated: hits.filter((d) => d.on === null),
     otherTopics: [...new Set(others.map((d) => d.topic))].slice(0, DECISION_TOPICS_MAX),
     total: all.length,

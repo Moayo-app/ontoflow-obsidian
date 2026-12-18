@@ -10,6 +10,7 @@
 // isMachineAuthored 가 그대로 걸러 재수집 산출 0 이다 (AC3).
 import { isMachineAuthored } from "./collect.js";
 import { ENGINE_MODEL, assertEngineContract, type Engine, type EngineCall } from "./hub.js";
+import { SYSTEM_META_VERBS } from "./registry.js";
 import { resolveHome, type FileIo, type GraphStore } from "./store.js";
 
 export class SynthesisError extends Error {
@@ -73,6 +74,48 @@ export function synthesisInputFor(store: GraphStore, sourceId: string): Synthesi
   return { sourceId, nodes, edges };
 }
 
+/** 그래프에 관계가 있는 소스 id 전부 — 출처가 `<소스id>:/` 꼴인 것만이다(vault 노트는 소스가 아니다). */
+export function synthesisSourceIds(store: GraphStore): string[] {
+  return all(
+    store,
+    "SELECT DISTINCT substr(src_note, 1, instr(src_note, ':/') - 1) AS id FROM edges WHERE instr(src_note, ':/') > 1 ORDER BY id",
+    [],
+  ).map((r) => r.id as string);
+}
+
+/** 한 번에 싣는 관계 줄의 글자 상한 — 서빙 문맥 8,192토큰에 입력과 출력이 함께 들어가야 한다. */
+export const SYNTHESIS_MAX_EDGE_CHARS = 3600;
+
+const edgeLine = (e: SynthesisEdge): string => `- ${e.s} —${e.v}→ ${e.o} (신뢰도 ${e.confidence}${e.fallback ? " · 폴백" : ""})`;
+
+/**
+ * 큰 소스를 엔진이 받는 크기로 줄인다 — 많이 이어진 노드의 관계부터 고르고, 폴백과 작성자·담당자 줄은 뒤로 민다.
+ * 상한 안이면 입력 그대로다. 크레딧도 줄인 크기로 센다.
+ */
+export function capSynthesisInput(input: SynthesisInput, maxChars = SYNTHESIS_MAX_EDGE_CHARS): SynthesisInput {
+  const size = (e: SynthesisEdge): number => edgeLine(e).length + 1;
+  if (input.edges.reduce((n, e) => n + size(e), 0) <= maxChars) return input;
+  const meta = new Set(SYSTEM_META_VERBS.map((v) => v.id));
+  const late = (e: SynthesisEdge): number => (meta.has(e.v) ? 2 : e.fallback ? 1 : 0);
+  const degree = new Map<string, number>();
+  for (const e of input.edges) {
+    if (meta.has(e.v)) continue;
+    for (const n of [e.s, e.o]) degree.set(n, (degree.get(n) ?? 0) + 1);
+  }
+  const weight = (e: SynthesisEdge): number => (degree.get(e.s) ?? 0) + (degree.get(e.o) ?? 0);
+  const ranked = [...input.edges].sort((a, b) => late(a) - late(b) || weight(b) - weight(a)); // 동률은 입력 순서(안정 정렬)
+  const kept = new Set<SynthesisEdge>();
+  let left = maxChars;
+  for (const e of ranked) {
+    if (size(e) > left) continue;
+    kept.add(e);
+    left -= size(e);
+  }
+  const edges = input.edges.filter((e) => kept.has(e));
+  if (edges.length === 0) throw new SynthesisError([`합성할 관계가 너무 깁니다 — 소스 「${input.sourceId}」`]);
+  return { sourceId: input.sourceId, nodes: [...new Set(edges.flatMap((e) => [e.s, e.o]))].sort(), edges };
+}
+
 // ---- 엔진 계약 경유 합성 판정 (AC6 — hub.ts assertEngineContract 그대로 집행) ----
 
 /** 합성 출력 스키마 — 제목·요약·섹션(머리글+불릿). 구조는 스키마가, 어휘는 프롬프트가 강제한다. */
@@ -108,9 +151,7 @@ export const SYNTHESIS_SCHEMA: Record<string, unknown> = {
 export const SYNTHESIS_PROMPT_VERSION = "s1";
 
 export function buildSynthesisCall(input: SynthesisInput): EngineCall {
-  const lines = input.edges.map(
-    (e) => `- ${e.s} —${e.v}→ ${e.o} (신뢰도 ${e.confidence}${e.fallback ? " · 폴백" : ""})`,
-  );
+  const lines = input.edges.map(edgeLine);
   const prompt = [
     "당신은 지식 그래프를 사람이 읽는 정리 노트로 옮기는 서기다. 아래 관계들을 주제별로 묶어",
     "한국어 정리 노트를 만든다. 규칙: ① 노드 이름은 원문 그대로 쓰고 본문에서 [[노드 이름]]",

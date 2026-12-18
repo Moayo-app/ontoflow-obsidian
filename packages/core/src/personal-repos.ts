@@ -93,6 +93,12 @@ export async function assertPersonalRepo(factsOf: PersonalRepoFactsOf | undefine
 /** 멈춘 저장소의 이유 줄 머리 — 콘솔이 이 머리로 「멈춤」 표시를 세운다. */
 export const PERSONAL_REPO_STOPPED_PREFIX = "가져오기를 멈췄습니다.";
 
+/**
+ * 조건이 깨져 멈춘 저장소 뒤에 덧붙이는 말 (ISSUE-1605 · 이용약관 추가 문구(안) 2항) — 그 저장소를 연결에서 빼고
+ * 사본을 지운다. 남은 저장소가 없으면 연결이 끊긴다.
+ */
+export const PERSONAL_REPO_FORGOTTEN = "이 저장소를 연결에서 빼고 가져온 원본 사본을 지웠습니다. 이미 만든 그래프는 남습니다.";
+
 /** 건너뛴 글의 수를 결과 줄로 (AC6). */
 export function othersSkippedNotice(count: number): string {
   return `다른 사람이 쓴 글 ${count}건은 건너뜀`;

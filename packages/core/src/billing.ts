@@ -117,6 +117,14 @@ export interface Account {
    */
   hostedSeat?: { provisionedAt: string } | null;
   /**
+   * 탈퇴 대기 (ISSUE-1749 · Henry 판정 2026-12-18 「탈퇴도 구독 취소와 동일하게 해당 기간까지는 쓸 수 있고」) —
+   * 결제한 기간이 남은 구독이 있으면 탈퇴는 바로 지우지 않고 기간 끝까지 이 표식으로 선다. 그동안 계정은 그대로
+   * 쓰이고, 로그인해 취소할 수 있다(`DELETE` 표식). 기간이 끝나면 허브 정소가 탈퇴를 집행한다(`withdrawalDue`).
+   * `scheduledCancel` — 구독의 기간 말 해지를 **탈퇴가 걸었는가**. 참이면 탈퇴 취소가 그 해지도 되돌린다
+   * (먼저 스스로 해지해 둔 구독은 되살리지 않는다).
+   */
+  withdrawalPending?: { requestedAt: string; scheduledCancel: boolean } | null;
+  /**
    * 이메일 축이 처음 인증된 시각 (ISSUE-358) — 칸 부재·null = 한 번도 인증된 적 없음.
    * 인증된 세션이 처음 닿을 때 한 번 찍히고 불변이다. 도장 없는 계정에 인증된 토큰이
    * 이메일 병합으로 닿으면 축의 주인이 그 토큰으로 확정되어 낯선 uid 의 문·패스키가
@@ -249,7 +257,7 @@ export function createAccount(
   if (accountId.length === 0) throw new BillingError(422, ["계정 id 가 비어 있습니다"]);
   const normalized = normalizeEmail(email);
   if (normalized === null) throw new BillingError(422, ["계정 이메일이 비어 있습니다 — 계정의 축입니다"]);
-  if (providers.length === 0) throw new BillingError(422, ["로그인 수단이 없는 계정은 서지 않습니다"]);
+  if (providers.length === 0) throw new BillingError(422, ["로그인 수단이 없는 계정은 만들 수 없습니다"]);
   return {
     id: accountId,
     orgId: `org:${accountId}`,
@@ -383,7 +391,7 @@ export interface BillingAuth {
 
 function assertAccountOwner({ authAccountId, accountId }: BillingAuth): void {
   if (authAccountId !== accountId) {
-    throw new BillingError(403, ["남의 계정입니다 — 구독·처리·금고 호출은 소유자뿐입니다"]);
+    throw new BillingError(403, ["다른 사람의 계정입니다 — 구독·처리·연결 정보는 소유자만 쓸 수 있습니다"]);
   }
 }
 
@@ -412,7 +420,7 @@ export function externalCheckout(auth: BillingAuth, polarUrl: string): CheckoutS
     url.protocol === "https:" && (url.hostname === "polar.sh" || url.hostname.endsWith(".polar.sh"));
   if (!polarHosted) {
     throw new BillingError(422, [
-      "외부 체크아웃은 Polar 호스티드(https)뿐입니다 — 카드 정보가 우리 표면을 지나지 않습니다",
+      "외부 체크아웃은 Polar 호스티드(https)뿐입니다 — 카드 정보는 OntoFlow 에 전달되지 않습니다",
     ]);
   }
   return { accountId: auth.accountId, url: polarUrl };
@@ -520,11 +528,11 @@ export function dunningStageOf(subscription: Subscription | null, now: string): 
 /** 단계 고지 (AC8 — 거래 고지라 §50 수신동의와 무관 · #197 경계) — 화면·오류가 같은 자구를 쓴다. */
 export const DUNNING_NOTICES: Record<DunningStage, string> = {
   grace:
-    "결제가 밀렸습니다 — 7일 안에 결제가 서면 서비스가 그대로 유지됩니다. 유예 중 삭제되는 것은 없습니다.",
+    "결제가 밀렸습니다 — 7일 안에 결제되면 서비스가 그대로 유지됩니다. 기다리는 동안 삭제되는 것은 없습니다.",
   "read-only":
-    "결제 유예(7일)가 지났습니다 — 새 추출·가져오기가 멈추고 읽기와 내보내기만 동작합니다. 결제가 서면 즉시 재개됩니다.",
+    "결제 유예(7일)가 지났습니다 — 새 AI 처리·가져오기가 멈추고 읽기와 내보내기만 동작합니다. 결제되면 바로 다시 시작됩니다.",
   suspended:
-    "구독이 정지됐습니다 — 처리가 멈춥니다. 데이터는 삭제되지 않으며 내보내기는 계속 동작합니다. 결제가 서면 즉시 재개됩니다.",
+    "구독이 정지됐습니다 — 처리가 멈춥니다. 데이터는 삭제되지 않으며 내보내기는 계속 동작합니다. 결제되면 바로 다시 시작됩니다.",
 };
 
 /** 처리(추출·수집 — 쓰기성)의 문 — 읽기 전용·정지 단계는 402 로 선다. 내보내기는 부르지 않는다. */
@@ -555,7 +563,7 @@ export function terminationAccessOf(subscription: Subscription | null, now: stri
 export function assertTerminationOpen(subscription: Subscription | null, now: string): void {
   if (terminationAccessOf(subscription, now) === "closed") {
     throw new BillingError(403, [
-      `이관 창(해지 후 ${String(TERMINATION_EXPORT_WINDOW_DAYS)}일)이 끝나 접근이 닫혔습니다 — 자리 제공 데이터는 창 종료와 함께 삭제 대상입니다`,
+      `해지 후 데이터를 옮길 수 있는 기간(${String(TERMINATION_EXPORT_WINDOW_DAYS)}일)이 끝나 접근이 닫혔습니다 — 제공 데이터베이스의 데이터는 이 기간이 끝나면 삭제 대상입니다`,
     ]);
   }
 }
@@ -1100,6 +1108,36 @@ export function cancelSubscription(
   // 상태를 canceled 로 닫는 것은 **기간 말의 해지 웹훅**이고, 여기는 접수 표식만 선다.
   if (subscription.cancelAtPeriodEnd === true) return subscription; // 재접수 — 시계 재스탬프 0
   return { ...subscription, cancelAtPeriodEnd: true, updatedAt: now };
+}
+
+/**
+ * 탈퇴 대기가 집행될 때인가 (ISSUE-1749) — 결제한 기간이 끝났으면 참이다.
+ *
+ * - 구독 기록이 없거나 이미 끝났으면(canceled) 지금이다.
+ * - 기간 말 해지가 걸린 구독은 기간 끝(`currentPeriodEnd`)이 지났을 때다. 끝을 모르면 기간 말 웹훅이
+ *   canceled 로 닫을 때까지 기다린다(추측하지 않는다).
+ * - ⛔ 해지가 걸리지 않은 활성 구독은 **집행하지 않는다** — 그대로 지우면 계정 없는 사람에게 갱신 청구가 이어진다.
+ *   탈퇴는 해지를 건 뒤에만 대기로 서므로, 이 꼴은 누가 그 사이 해지를 걷은 것이다(사람이 볼 일).
+ */
+export function withdrawalDue(account: Account, subscription: Subscription | null, now: string): boolean {
+  if (account.withdrawalPending == null) return false;
+  if (subscription === null || subscription.status === "canceled") return true;
+  if (subscription.cancelAtPeriodEnd !== true) return false;
+  return subscription.currentPeriodEnd !== undefined && Date.parse(subscription.currentPeriodEnd) <= Date.parse(now);
+}
+
+/**
+ * 탈퇴한 계정의 구독 기록을 지울 때 (ISSUE-1749 · Henry 판정 2026-12-18 「전상법 5년 보존이니까 UUID 와 이어지는 기록으로」) —
+ * 전자상거래법 시행령 제6조 ①의 「대금결제 및 재화등의 공급에 관한 기록」 5년. 기록은 계정 UUID 를 키로 남고
+ * 이메일 · 로그인 수단은 계정 행과 함께 사라진다. 시계는 그 기록이 마지막으로 닫힌 시각(`updatedAt`)이다.
+ */
+export const PAYMENT_RECORD_RETENTION_YEARS = 5;
+
+export function paymentRecordExpired(subscription: Subscription, now: string): boolean {
+  if (subscription.status !== "canceled") return false;
+  const closed = new Date(subscription.updatedAt);
+  closed.setUTCFullYear(closed.getUTCFullYear() + PAYMENT_RECORD_RETENTION_YEARS);
+  return closed.getTime() <= Date.parse(now);
 }
 
 // ---- 증액·무료→유료 전환 (AC3 · `§13`⑥) — 30일 전 동의 없이 시행되지 않는다 ----
@@ -1747,7 +1785,7 @@ export function decidePlanSwitch(
     // ⭐ 「무료로 내려가기」는 변경이 아니라 **해지**다. 한 호출로 완결되는 해지 도구가
     //    이미 있으므로(AC2 · 공정위 고시) 거기로 돌려세운다 — 두 경로가 같은 일을 하면
     //    「해지는 했는데 구독이 남은」 상태가 생긴다.
-    throw new BillingError(422, ["무료 층으로 내려가는 것은 해지입니다 — 해지를 눌러 주세요 (약관 제8조 ②)"]);
+    throw new BillingError(422, ["무료 요금제로 내려가는 것은 해지입니다 — 해지를 눌러 주세요 (약관 제8조 ②)"]);
   }
   assertSubscribable(target); // 좌석 축 · 가격 미확정을 여기서 함께 거른다
   if (subscription.status !== "active") {

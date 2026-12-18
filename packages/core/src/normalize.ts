@@ -247,7 +247,7 @@ function parseJudgment(text: string, candidates: ReadonlySet<string>): Judgment 
     throw new HubError(422, [`JSON 오류: ${(e as Error).message}`]);
   }
   if (typeof doc !== "object" || doc === null || Array.isArray(doc)) {
-    throw new HubError(422, ["판정 출력이 객체가 아닙니다"]);
+    throw new HubError(422, ["AI 응답의 형식이 맞지 않습니다 (객체가 아닙니다)"]);
   }
   const { match, confidence } = doc as Record<string, unknown>;
   const problems: string[] = [];

@@ -63,9 +63,10 @@ describe("플러그인 문체 (#687 스윕 ⑤) — 다섯 규칙 위반 0", () 
     //    실례였다(스윕 ⑤ 1차). 되살린 뒤 이 단언이 그 자리를 지킨다.
     expect(PLUGIN_STRINGS.ko.settingsNetworkNote).toContain("텔레메트리·사용 분석은 없습니다");
     expect(PLUGIN_STRINGS.en.settingsNetworkNote).toMatch(/No telemetry/i);
-    expect(PLUGIN_STRINGS.ko.workspaceDesc).toContain("따라잡기");
+    // 「따라잡기」(은유)는 쉬운 말 스윕(2026-12-18)이 「다음 동기화 때」로 풀었다 — 뜻(허용 뒤 다시 보낸다)은 남는다.
+    expect(PLUGIN_STRINGS.ko.workspaceDesc).toContain("허용되면 다음 동기화 때 다시 보내집니다");
     expect(PLUGIN_STRINGS.ko.workspaceDesc).toContain("「내 워크스페이스」");
-    expect(PLUGIN_STRINGS.en.workspaceDesc).toMatch(/catch-up/);
+    expect(PLUGIN_STRINGS.en.workspaceDesc).toMatch(/sent again on the next sync after it is allowed/);
     expect(PLUGIN_STRINGS.ko.dbPlaceDesc).toContain("내보내기·가져오기");
     expect(PLUGIN_STRINGS.en.dbPlaceDesc).toMatch(/export and import/);
     // 더 내부어로 가지 않았는지 — 「내 스키마」는 「내 영역」보다 내부어다.
@@ -78,8 +79,8 @@ describe("플러그인 문체 (#687 스윕 ⑤) — 다섯 규칙 위반 0", () 
     //    가이드 소제목을 먼저 고쳐 한동안 갈려 있었고, 스윕 ⑤ 가 플러그인 쪽을 맞췄다.
     expect(PLUGIN_STRINGS.ko.hubUnreachableHeld.startsWith("서버에 닿지 않습니다 — ")).toBe(true);
     expect(PLUGIN_STRINGS.en.hubUnreachableHeld.startsWith("The server is unreachable — ")).toBe(true);
-    expect(PLUGIN_STRINGS.ko.usage100.startsWith("크레딧 지갑이 소진됐습니다 — ")).toBe(true);
-    expect(PLUGIN_STRINGS.en.usage100.startsWith("Your credit wallet is used up — ")).toBe(true);
+    expect(PLUGIN_STRINGS.ko.usage100.startsWith("크레딧을 다 썼습니다 — ")).toBe(true);
+    expect(PLUGIN_STRINGS.en.usage100.startsWith("Your credits are used up — ")).toBe(true);
   });
 
   it("옵시디언 쪽 어휘는 그대로다 — 걷는 것은 우리 쪽 내부어뿐이다", () => {
