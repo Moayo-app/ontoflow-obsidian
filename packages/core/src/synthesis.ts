@@ -8,13 +8,18 @@
 // 노트 병합·수정은 기각된 선택지(Q4 ③)라 경로 자체가 없다. 사용자가 마커를 벗긴 파일은
 // 소유가 넘어간 것이라 덮어쓰지 않는다(명시 오류). 마커(frontmatter 최상위)는 #55
 // isMachineAuthored 가 그대로 걸러 재수집 산출 0 이다 (AC3).
+import type { ProblemCode } from "./problem-code.js";
 import { isMachineAuthored } from "./collect.js";
 import { ENGINE_MODEL, assertEngineContract, type Engine, type EngineCall } from "./hub.js";
 import { SYSTEM_META_VERBS } from "./registry.js";
 import { resolveHome, type FileIo, type GraphStore } from "./store.js";
 
 export class SynthesisError extends Error {
-  constructor(readonly problems: string[]) {
+  constructor(
+    readonly problems: string[],
+    /** 화면이 제 언어로 말할 재료 (ISSUE-1793) — 사용자가 고칠 수 있는 오류에만 있다. */
+    readonly codes: readonly ProblemCode[] = [],
+  ) {
     super(`합성 거부:\n- ${problems.join("\n- ")}`);
     this.name = "SynthesisError";
   }
@@ -68,7 +73,7 @@ export function synthesisInputFor(store: GraphStore, sourceId: string): Synthesi
     }),
   );
   if (edges.length === 0) {
-    throw new SynthesisError([`합성할 그래프가 없습니다 — 소스 「${sourceId}」의 수집 산출이 먼저입니다`]);
+    throw new SynthesisError([`합성할 그래프가 없습니다 — 소스 「${sourceId}」의 수집 산출이 먼저입니다`], [{ code: "synthesisNoGraph" }]);
   }
   const nodes = [...new Set(edges.flatMap((e) => [e.s, e.o]))].sort();
   return { sourceId, nodes, edges };
@@ -112,7 +117,7 @@ export function capSynthesisInput(input: SynthesisInput, maxChars = SYNTHESIS_MA
     left -= size(e);
   }
   const edges = input.edges.filter((e) => kept.has(e));
-  if (edges.length === 0) throw new SynthesisError([`합성할 관계가 너무 깁니다 — 소스 「${input.sourceId}」`]);
+  if (edges.length === 0) throw new SynthesisError([`합성할 관계가 너무 깁니다 — 소스 「${input.sourceId}」`], [{ code: "synthesisTooLong" }]);
   return { sourceId: input.sourceId, nodes: [...new Set(edges.flatMap((e) => [e.s, e.o]))].sort(), edges };
 }
 
@@ -253,7 +258,9 @@ function assertVaultRelativeDir(value: string, what: string): void {
     trimmed.includes("..") ||
     /^[A-Za-z]:/.test(trimmed)
   ) {
-    throw new SynthesisError([`${what} 가 vault 밖을 가리킵니다: ${JSON.stringify(value)}`]);
+    throw new SynthesisError([`${what} 가 vault 밖을 가리킵니다: ${JSON.stringify(value)}`], [
+      { code: "stateFileBroken", values: { file: SYNTHESIS_STATE_FILE } },
+    ]);
   }
 }
 
@@ -265,7 +272,7 @@ export async function loadSynthesisState(io: FileIo, vaultDir: string): Promise<
   try {
     parsed = JSON.parse(text);
   } catch (e) {
-    throw new SynthesisError([`${SYNTHESIS_STATE_FILE} 이 JSON 이 아닙니다: ${(e as Error).message}`]);
+    throw new SynthesisError([`${SYNTHESIS_STATE_FILE} 이 JSON 이 아닙니다: ${(e as Error).message}`], [{ code: "stateFileBroken", values: { file: SYNTHESIS_STATE_FILE } }]);
   }
   const state = parsed as SynthesisState;
   if (
@@ -275,7 +282,7 @@ export async function loadSynthesisState(io: FileIo, vaultDir: string): Promise<
     typeof state.notes !== "object" ||
     state.notes === null
   ) {
-    throw new SynthesisError([`${SYNTHESIS_STATE_FILE} 스키마가 맞지 않습니다 (기대 ${SYNTHESIS_SCHEMA_VERSION})`]);
+    throw new SynthesisError([`${SYNTHESIS_STATE_FILE} 스키마가 맞지 않습니다 (기대 ${SYNTHESIS_SCHEMA_VERSION})`], [{ code: "stateFileBroken", values: { file: SYNTHESIS_STATE_FILE } }]);
   }
   // ⚠️ 이 파일은 **vault 안의 신뢰 못 할 입력**이다 (보안 리뷰 P7 ③) — 공유 vault·템플릿·Git
   //    클론·동기화 폴더로 남이 심을 수 있다. 그런데 검사가 위의 꼴 검사뿐이어서, `dir` 에
@@ -287,7 +294,7 @@ export async function loadSynthesisState(io: FileIo, vaultDir: string): Promise<
   for (const [sourceId, entry] of Object.entries(state.notes)) {
     const path = (entry as { path?: unknown } | undefined)?.path;
     if (typeof path !== "string" || path.trim() === "") {
-      throw new SynthesisError([`${SYNTHESIS_STATE_FILE} 의 notes.${sourceId}.path 가 비어 있습니다`]);
+      throw new SynthesisError([`${SYNTHESIS_STATE_FILE} 의 notes.${sourceId}.path 가 비어 있습니다`], [{ code: "stateFileBroken", values: { file: SYNTHESIS_STATE_FILE } }]);
     }
     assertVaultRelativeDir(path, `${SYNTHESIS_STATE_FILE} 의 notes.${sourceId}.path`);
   }
@@ -320,16 +327,18 @@ export async function writeSynthesisNote(
   sourceId: string,
   note: SynthesisNote,
   now: string,
+  /** 새로 만들 파일의 이름이자 frontmatter 의 출처 표시 (ISSUE-1793). 상태 키는 언제나 sourceId 다. */
+  label: string = sourceId,
 ): Promise<{ path: string; state: SynthesisState }> {
-  const path = state.notes[sourceId]?.path ?? `${state.dir}/${sourceId}.md`;
+  const path = state.notes[sourceId]?.path ?? `${state.dir}/${label}.md`;
   const existing = await io.readText(`${vaultDir}/${path}`);
   if (existing !== null && !isMachineAuthored(existing)) {
     throw new SynthesisError([
       `기계 자리의 파일에서 마커가 벗겨져 있습니다 — 사용자 소유로 승격된 파일은 덮어쓰지 않습니다: ${path}`,
-    ]);
+    ], [{ code: "synthesisNoteOwned", values: { path } }]);
   }
   await io.mkdir(`${vaultDir}/${state.dir}`);
-  await io.writeText(`${vaultDir}/${path}`, renderSynthesisNote(sourceId, note, now));
+  await io.writeText(`${vaultDir}/${path}`, renderSynthesisNote(label, note, now));
   return { path, state: { ...state, notes: { ...state.notes, [sourceId]: { path } } } };
 }
 
@@ -342,7 +351,7 @@ export async function designateSynthesisDir(
 ): Promise<SynthesisState> {
   const dir = newDir.trim().replace(/^\/+|\/+$/g, "");
   if (dir === "" || dir.startsWith(".") || dir.includes("..")) {
-    throw new SynthesisError([`합성 자리가 될 수 없는 경로입니다: ${JSON.stringify(newDir)}`]);
+    throw new SynthesisError([`합성 자리가 될 수 없는 경로입니다: ${JSON.stringify(newDir)}`], [{ code: "synthesisDirInvalid" }]);
   }
   await io.mkdir(`${vaultDir}/${dir}`);
   const notes: SynthesisState["notes"] = {};

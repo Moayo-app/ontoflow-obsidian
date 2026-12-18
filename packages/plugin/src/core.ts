@@ -108,10 +108,12 @@ export {
   findGaps,
   isReportDue,
   loadResurfaceState,
+  findingParts,
   renderResurfaceReport,
   saveResurfaceState,
 } from "../../core/src/resurface.js";
-export type { ResurfaceFinding, ResurfaceState } from "../../core/src/resurface.js";
+export type { ResurfaceFinding, ResurfaceReportCopy, ResurfaceState } from "../../core/src/resurface.js";
+export type { ProblemCode, ProblemCodeName } from "../../core/src/problem-code.js";
 
 // 첫 색인 하이라이트 (#89) — 온보딩 완료 화면의 「이게 네 노트에서 나왔다」.
 export { firstIndexHighlights } from "../../core/src/resurface.js";

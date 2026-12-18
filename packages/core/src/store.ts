@@ -4,6 +4,7 @@
 // sql.js(WASM) 를 쓴다: 옵시디언 플러그인은 네이티브 모듈을 못 싣고, 산출 파일은 표준 SQLite
 // 포맷이라 BYOAI 정본 직결(어느 도구로든 직접 연다)이 그대로 성립한다. 디스크 원자성은
 // 임시 파일 + rename 으로 진다.
+import type { ProblemCode } from "./problem-code.js";
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
 import { isDocumentNotePath, isTrackerNotePath, isUnshareableNotePath } from "./tracker-paths.js";
 import { FALLBACK_VERB_ID, SEED_REGISTRY, serializeRegistry, storableVerbs, verbEnum, type Registry } from "./registry.js";
@@ -28,7 +29,11 @@ export interface FileIo {
 }
 
 export class StoreError extends Error {
-  constructor(readonly problems: string[]) {
+  constructor(
+    readonly problems: string[],
+    /** 화면이 제 언어로 말할 재료 (ISSUE-1793) — 사용자가 고칠 수 있는 오류에만 있다. */
+    readonly codes: readonly ProblemCode[] = [],
+  ) {
     super(`정본 적용 실패:\n- ${problems.join("\n- ")}`);
     this.name = "StoreError";
   }
@@ -66,10 +71,10 @@ export async function resolveHome(io: FileIo, vaultDir: string): Promise<GraphHo
   try {
     home = (JSON.parse(text) as { home?: unknown }).home;
   } catch {
-    throw new StoreError([`홈 포인터가 JSON 이 아니다 (${ONTOFLOW_DIR}/${HOME_POINTER_FILE}) — 임의 보정 0`]);
+    throw new StoreError([`홈 포인터가 JSON 이 아니다 (${ONTOFLOW_DIR}/${HOME_POINTER_FILE}) — 임의 보정 0`], [{ code: "stateFileBroken", values: { file: `${ONTOFLOW_DIR}/${HOME_POINTER_FILE}` } }]);
   }
   if (typeof home !== "string" || home.trim() === "") {
-    throw new StoreError([`홈 포인터의 home 이 경로가 아니다 (${ONTOFLOW_DIR}/${HOME_POINTER_FILE}) — 임의 보정 0`]);
+    throw new StoreError([`홈 포인터의 home 이 경로가 아니다 (${ONTOFLOW_DIR}/${HOME_POINTER_FILE}) — 임의 보정 0`], [{ code: "stateFileBroken", values: { file: `${ONTOFLOW_DIR}/${HOME_POINTER_FILE}` } }]);
   }
   const dir = home.replace(/\/+$/, "");
   // AC4 — 지정 홈이 사라졌으면(이동·삭제, 또는 vault 밖을 못 가는 FileIo) 조용히 새 정본을
@@ -77,7 +82,7 @@ export async function resolveHome(io: FileIo, vaultDir: string): Promise<GraphHo
   if ((await io.readText(`${dir}/${REGISTRY_FILE}`)) === null) {
     throw new StoreError([
       `지정 홈이 사라졌다: ${dir} — 새 정본을 임의로 만들지 않는다. 홈을 되돌리거나 다시 지정하라`,
-    ]);
+    ], [{ code: "homeLost", values: { path: dir } }]);
   }
   return { dir, designated: true, rel: vaultRelative(vaultDir, dir) };
 }
@@ -302,7 +307,7 @@ export async function openVault(io: FileIo, vaultDir: string): Promise<GraphStor
     // AC4 의 반쪽 소실 — 지정 홈은 이동으로만 생기므로 정본 없는 지정 홈도 소실이다.
     throw new StoreError([
       `지정 홈에 정본(${DB_FILE})이 없다: ${dir} — 새 정본을 임의로 만들지 않는다`,
-    ]);
+    ], [{ code: "homeLost", values: { path: dir } }]);
   }
   const store: GraphStore = {
     db: bytes ? new SQL.Database(bytes) : newDb(SQL),
@@ -787,6 +792,7 @@ export async function recordAliases(
   pairs: readonly { node: string; alias: string }[],
 ): Promise<void> {
   const problems: string[] = [];
+  const codes: ProblemCode[] = [];
   for (const [i, p] of pairs.entries()) {
     const alias = p.alias.trim();
     const node = p.node.trim();
@@ -799,9 +805,10 @@ export async function recordAliases(
     const aliasOwner = resolveNodeId(store.db, alias);
     if (aliasOwner !== null && aliasOwner !== (nodeId ?? "")) {
       problems.push(`aliases[${i}] 의 표기 「${alias}」 는 이미 다른 노드에 매여 있다`);
+      codes.push({ code: "aliasTaken", values: { alias } });
     }
   }
-  if (problems.length > 0) throw new StoreError(problems);
+  if (problems.length > 0) throw new StoreError(problems, codes);
 
   const db = store.db;
   db.exec("BEGIN");
@@ -861,19 +868,19 @@ export async function markShared(store: GraphStore, kind: ShareKind, ref: string
   } else if (isTrackerNotePath(r)) {
     // ⛔ 트래커 유래 노트는 공유로 나가지 않는다 (ISSUE-1176 — #1167). 원본이 그 사람에게만 보여 준
     //    것이고, 공유는 원본 권한 밖의 멤버에게 닿는 유일한 경로다. 옛 행은 sharedProjection 이 거른다.
-    throw new StoreError([`이슈 트래커에서 가져온 노트는 공유할 수 없다: ${r}`]);
+    throw new StoreError([`이슈 트래커에서 가져온 노트는 공유할 수 없다: ${r}`], [{ code: "shareTracker" }]);
   } else if (isDocumentNotePath(r)) {
     // ⛔ 문서류 유래 노트도 같다 (ISSUE-1188 — #1182 「셋 다 같게」). 본인 연결로 좁힌 범위가 공유 한 번에 풀린다.
-    throw new StoreError([`연결한 문서 소스에서 가져온 노트는 공유할 수 없다: ${r}`]);
+    throw new StoreError([`연결한 문서 소스에서 가져온 노트는 공유할 수 없다: ${r}`], [{ code: "shareDocument" }]);
   } else if (isUnshareableNotePath(r)) {
     // ⛔ Slack 에서 남긴 스레드도 같다 (ISSUE-1764 — #1414): 그 채널을 볼 수 없는 멤버에게 닿는다. 전에는
     //    투영만 걸렀고 표시는 섰다. 트래커 · 문서류는 위에서 걸렸으니 여기 닿는 것은 Slack 하나다.
-    throw new StoreError([`Slack 에서 남긴 스레드는 공유할 수 없다: ${r}`]);
+    throw new StoreError([`Slack 에서 남긴 스레드는 공유할 수 없다: ${r}`], [{ code: "shareSlack" }]);
   } else if (
     !one(store.db, "SELECT 1 AS ok FROM edges WHERE src_note = ?", [r]) &&
     !one(store.db, "SELECT 1 AS ok FROM nodes WHERE path = ?", [r])
   ) {
-    throw new StoreError([`공유할 노트가 그래프에 없다: ${r}`]);
+    throw new StoreError([`공유할 노트가 그래프에 없다: ${r}`], [{ code: "shareNotInGraph", values: { path: r } }]);
   }
   store.db.run("INSERT INTO shares(kind, ref, shared_at) VALUES (?,?,?) ON CONFLICT(kind, ref) DO NOTHING", [
     kind,
@@ -885,7 +892,7 @@ export async function markShared(store: GraphStore, kind: ShareKind, ref: string
 
 export async function retractShare(store: GraphStore, kind: ShareKind, ref: string): Promise<void> {
   if (!one(store.db, "SELECT 1 AS ok FROM shares WHERE kind = ? AND ref = ?", [kind, ref])) {
-    throw new StoreError([`철회할 공유가 없다: ${kind} ${ref}`]);
+    throw new StoreError([`철회할 공유가 없다: ${kind} ${ref}`], [{ code: "shareNotMarked", values: { path: ref } }]);
   }
   store.db.run("DELETE FROM shares WHERE kind = ? AND ref = ?", [kind, ref]);
   await persist(store);

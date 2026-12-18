@@ -1,6 +1,7 @@
 // Bear 로컬 접근 (ISSUE-58) — macOS 데스크톱 전용 게이트와 DB 바이트 읽기. 제1 규율:
 // Bear DB 에는 결코 쓰지 않는다 — 이 모듈의 파일 연산은 readFile 하나뿐이다 (AC2).
 // 다른 플랫폼에서는 기능 자체가 비노출이고(AC4 — 게이트), DB 부재는 무해한 안내다.
+import { PluginError } from "./plugin-error.js";
 import { BEAR_DB_RELATIVE_PATH } from "./core.js";
 import { nodeRequire } from "./node-bridge.js";
 
@@ -39,7 +40,7 @@ export function bearDbPath(homedir: string): string {
 
 export function nodeBearFs(): { fs: BearFs; homedir: string } {
   const req = nodeRequire();
-  if (req === null) throw new Error("Bear 수집은 macOS 데스크톱 전용이다 — 이 기기에는 파일시스템 접근이 없다");
+  if (req === null) throw new PluginError("Bear 수집은 macOS 데스크톱 전용이다 — 이 기기에는 파일시스템 접근이 없다", [{ code: "bearMacOnly" }]);
   const os = req("node:os") as { homedir(): string };
   const fsp = req("node:fs/promises") as { readFile(path: string): Promise<Uint8Array> };
   return { fs: { readFile: (p) => fsp.readFile(p) }, homedir: os.homedir() };

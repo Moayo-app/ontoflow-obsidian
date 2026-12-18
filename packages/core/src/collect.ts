@@ -10,6 +10,7 @@
 //   파일별 스탯 + 수집 입력 본문을 들고,
 //   재시작 시 스탯이 어긋난 파일만 다시 읽는다 — 전 파일 재해시 0. 본문을 들고 있는 값으로
 //   수정 디프가 선다(디프에는 옛 본문이 필요하다).
+import type { ProblemCode } from "./problem-code.js";
 import { createPatch } from "diff";
 import { FALLBACK_VERB_ID } from "./registry.js";
 import { ONTOFLOW_DIR, resolveHome, type EdgeRetract, type EdgeWrite, type FileIo, type NoteDeparture } from "./store.js";
@@ -18,7 +19,11 @@ export const COLLECT_STATE_FILE = "collect.json";
 export const COLLECT_SCHEMA_VERSION = 1;
 
 export class CollectError extends Error {
-  constructor(readonly problems: string[]) {
+  constructor(
+    readonly problems: string[],
+    /** 화면이 제 언어로 말할 재료 (ISSUE-1793) — 사용자가 고칠 수 있는 오류에만 있다. */
+    readonly codes: readonly ProblemCode[] = [],
+  ) {
     super(`수집 실패:\n- ${problems.join("\n- ")}`);
     this.name = "CollectError";
   }
@@ -551,11 +556,11 @@ export async function loadHoldQueue(io: FileIo, vaultDir: string): Promise<HoldQ
   try {
     parsed = JSON.parse(text);
   } catch (e) {
-    throw new CollectError([`${HOLD_FILE} 이 JSON 이 아니다: ${(e as Error).message}`]);
+    throw new CollectError([`${HOLD_FILE} 이 JSON 이 아니다: ${(e as Error).message}`], [{ code: "stateFileBroken", values: { file: HOLD_FILE } }]);
   }
   const queue = parsed as HoldQueue;
   if (queue?.schema !== COLLECT_SCHEMA_VERSION || !Array.isArray(queue.items)) {
-    throw new CollectError([`${HOLD_FILE} 스키마가 맞지 않는다 (기대 ${COLLECT_SCHEMA_VERSION})`]);
+    throw new CollectError([`${HOLD_FILE} 스키마가 맞지 않는다 (기대 ${COLLECT_SCHEMA_VERSION})`], [{ code: "stateFileBroken", values: { file: HOLD_FILE } }]);
   }
   return queue;
 }

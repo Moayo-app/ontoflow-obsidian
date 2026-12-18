@@ -2,6 +2,7 @@
 // 승격·정본 반영 (이슈 #10 · 스펙 AC18·AC24, 문법 정본 = 스펙 #1 「옵시디언 투영」).
 // 파이프라인의 영역은 `written-by: ontoflow` 마커가 선 블록뿐 — 본문과 남의 키는 바이트 불변.
 // 수집(collect.ts stripProjection)과 정확한 거울이다: 투영 → 수집하면 블록은 입력에서 사라진다.
+import type { ProblemCode } from "./problem-code.js";
 import { parse } from "yaml";
 import type { EdgeRetract, EdgeWrite, FileIo, GraphStore } from "./store.js";
 
@@ -9,7 +10,11 @@ export const PROJECTION_SCHEMA_VERSION = 1;
 export const PROJECTION_MARKER = "written-by: ontoflow"; // 재수집 금지 마커 (스펙 AC19)
 
 export class ProjectError extends Error {
-  constructor(readonly problems: string[]) {
+  constructor(
+    readonly problems: string[],
+    /** 화면이 제 언어로 말할 재료 (ISSUE-1793) — 사용자가 고칠 수 있는 오류에만 있다. */
+    readonly codes: readonly ProblemCode[] = [],
+  ) {
     super(`투영 실패:\n- ${problems.join("\n- ")}`);
     this.name = "ProjectError";
   }
@@ -155,7 +160,7 @@ export function projectContent(content: string, data: ProjectionData): string {
   if (span && !span.marked) {
     throw new ProjectError([
       "frontmatter 의 `ontoflow:` 키가 사용자 소유다(마커 없음) — 투영이 덮을 수 없다",
-    ]);
+    ], [{ code: "noteKeyOwned" }]);
   }
   if (span === null && empty) return content; // 거둘 블록도 세울 블록도 없다 — 바이트 그대로
   const kept = span ? [...fmLines.slice(0, span.start), ...fmLines.slice(span.end)] : fmLines;
@@ -174,7 +179,7 @@ export async function projectNote(
   const path = `${vaultDir}/${notePath}`;
   const content = await io.readText(path);
   if (content === null) {
-    throw new ProjectError([`투영 대상 노트가 없다: ${notePath}`]);
+    throw new ProjectError([`투영 대상 노트가 없다: ${notePath}`], [{ code: "noteMissing", values: { path: notePath } }]);
   }
   const next = projectContent(content, data);
   if (next === content) return { changed: false }; // 무변 재투영은 쓰지 않는다 — 수집 비용 0

@@ -66,15 +66,15 @@ export async function designateHome(
 ): Promise<DesignateResult> {
   const cur = await resolveHome(io, vaultDir); // 현 홈 검증 포함 — 소실된 홈 위에서 지정하지 않는다 (AC4)
   const to = newDir.replace(/\/+$/, "");
-  if (to.trim() === "") throw new StoreError(["지정할 홈 경로가 비어 있다"]);
+  if (to.trim() === "") throw new StoreError(["지정할 홈 경로가 비어 있다"], [{ code: "homeEmpty" }]);
   if (to === cur.dir) return { from: cur.dir, to, moved: [] }; // 같은 자리 — 무해한 무연산
   const rel = vaultRelative(vaultDir, to);
-  if (rel === "") throw new StoreError(["vault 루트는 홈이 될 수 없다 — 노트 자리와 섞인다"]);
+  if (rel === "") throw new StoreError(["vault 루트는 홈이 될 수 없다 — 노트 자리와 섞인다"], [{ code: "homeVaultRoot" }]);
   if (rel === null && io.reachesOutsideVault !== true) {
     // AC6 — 옵시디언 모바일의 DataAdapter 등 vault 한정 구현. 처리 0 으로 선다.
     throw new StoreError([
       `이 FileIo 는 vault 밖에 닿지 않는다 — vault 밖 홈 지정 불가: ${to}`,
-    ]);
+    ], [{ code: "homeOutsideVault", values: { path: to } }]);
   }
 
   await io.mkdir(to);
@@ -107,7 +107,7 @@ export async function designateHome(
     throw new StoreError([
       `지정은 완료됐다 (${to}) — 옛 자리 정리가 실패해 사본이 남았다, 수동 삭제 필요:`,
       ...leftovers,
-    ]);
+    ], [{ code: "homeLeftovers", values: { path: to, files: leftovers.join(", ") } }]);
   }
   return { from: cur.dir, to, moved };
 }

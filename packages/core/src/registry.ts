@@ -1,5 +1,6 @@
 // 동사 등록부 (F6) — 닫힌 집합 · 커스텀 동사 제안 수명주기.
 // 데이터 계약의 정본은 스펙(#1 「데이터 계약 — 동사 등록부」), 결의는 moayo-hq#271.
+import type { ProblemCode } from "./problem-code.js";
 import { parse, stringify } from "yaml";
 
 // 상위분류 다섯 — moayo-hq#271 결의 1. 속성은 관계가 아니라 노드 키-값.
@@ -106,7 +107,11 @@ export function storableVerbs(registry: Registry): string[] {
 }
 
 export class RegistryError extends Error {
-  constructor(readonly problems: string[]) {
+  constructor(
+    readonly problems: string[],
+    /** 화면이 제 언어로 말할 재료 (ISSUE-1793) — 사용자가 고칠 수 있는 오류에만 있다. */
+    readonly codes: readonly ProblemCode[] = [],
+  ) {
     super(`등록부 검증 실패:\n- ${problems.join("\n- ")}`);
     this.name = "RegistryError";
   }
@@ -135,7 +140,7 @@ function isSuperclass(value: unknown): value is Superclass {
 function validate(doc: unknown): Registry {
   const problems: string[] = [];
   if (typeof doc !== "object" || doc === null || Array.isArray(doc)) {
-    throw new RegistryError(["등록부 최상위가 매핑이 아니다"]);
+    throw new RegistryError(["등록부 최상위가 매핑이 아니다"], [{ code: "registryBroken" }]);
   }
   const raw = doc as Record<string, unknown>;
 
@@ -218,7 +223,7 @@ function validate(doc: unknown): Registry {
       systemOff = [...new Set((raw.systemOff as string[]).map((r) => r.trim()))];
     }
   }
-  if (problems.length > 0) throw new RegistryError(problems);
+  if (problems.length > 0) throw new RegistryError(problems, [{ code: "registryBroken" }]);
   return systemOff === undefined || systemOff.length === 0
     ? { version: raw.version as number, superclasses: SUPERCLASSES, verbs }
     : { version: raw.version as number, superclasses: SUPERCLASSES, verbs, systemOff };
@@ -230,7 +235,7 @@ export function parseRegistry(yamlText: string): Registry {
   try {
     doc = parse(yamlText);
   } catch (e) {
-    throw new RegistryError([`YAML 오류: ${(e as Error).message}`]);
+    throw new RegistryError([`YAML 오류: ${(e as Error).message}`], [{ code: "registryBroken" }]);
   }
   return validate(doc);
 }
@@ -353,26 +358,28 @@ export function confirmProposal(
   verb: Verb,
 ): { registry: Registry; proposals: Proposal[] } {
   const target = proposals.find((p) => p.verbRaw === verbRaw.trim());
-  if (!target) throw new RegistryError([`제안이 없다: ${verbRaw}`]);
+  if (!target) throw new RegistryError([`제안이 없다: ${verbRaw}`], [{ code: "alreadyDecided" }]);
   if (target.status !== "proposed") {
-    throw new RegistryError([`확정 대상은 proposed 제안뿐이다 (현재: ${target.status})`]);
+    throw new RegistryError([`확정 대상은 proposed 제안뿐이다 (현재: ${target.status})`], [{ code: "alreadyDecided" }]);
   }
   if (registry.verbs.some((v) => v.id === verb.id)) {
-    throw new RegistryError([`이미 등록된 id 다: ${verb.id}`]);
+    throw new RegistryError([`이미 등록된 id 다: ${verb.id}`], [{ code: "verbIdTaken", values: { id: verb.id } }]);
   }
   if (!isSuperclass(verb.superclass)) {
     throw new RegistryError([`미지 상위분류다: ${JSON.stringify(verb.superclass)}`]);
   }
   if (!VERB_ID_SHAPE.test(verb.id)) {
     // AI 제안 확정 경로 포함 (ISSUE-360) — suggestVerbId(라벨→kebab)가 기본값을 깔아 준다.
-    throw new RegistryError([`동사 id 는 kebab 식별자 꼴이어야 한다 (${VERB_ID_SHAPE}): "${verb.id}" — 원문·한글은 label 의 자리다`]);
+    throw new RegistryError([`동사 id 는 kebab 식별자 꼴이어야 한다 (${VERB_ID_SHAPE}): "${verb.id}" — 원문·한글은 label 의 자리다`], [{ code: "verbIdShape" }]);
   }
   if (verb.label.length === 0) {
     throw new RegistryError(["동사 label 은 비어 있을 수 없다"]);
   }
   const owner = verbForRaw(registry, target.verbRaw);
   if (owner !== null) {
-    throw new RegistryError([`원문 "${target.verbRaw}" 은 이미 ${owner.id} 로 확정돼 있다`]);
+    throw new RegistryError([`원문 "${target.verbRaw}" 은 이미 ${owner.id} 로 확정돼 있다`], [
+      { code: "verbRawTaken", values: { raw: target.verbRaw, id: owner.id } },
+    ]);
   }
   // 확정 원문을 박는다 (ISSUE-856) — 이 확정이 이후 수집·재적용에서 재사용되는 「한 판단」이다.
   const raws = [...new Set([...(verb.raws ?? []), target.verbRaw])];
@@ -418,7 +425,7 @@ export function withdrawRaw(registry: Registry, verbRaw: string): Registry {
 
 export function rejectProposal(proposals: readonly Proposal[], verbRaw: string): Proposal[] {
   const target = proposals.find((p) => p.verbRaw === verbRaw.trim());
-  if (!target) throw new RegistryError([`제안이 없다: ${verbRaw}`]);
+  if (!target) throw new RegistryError([`제안이 없다: ${verbRaw}`], [{ code: "alreadyDecided" }]);
   return proposals.map((p) =>
     p.verbRaw === target.verbRaw ? { ...p, status: "rejected" as const } : p,
   );

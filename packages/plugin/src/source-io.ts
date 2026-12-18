@@ -17,6 +17,7 @@
 //    번들은 원격 코드 금지라 파서를 **상주**로 싣게 되는데, 그러면 「만났을 때만 받는다」는
 //    설계가 성립하지 않는다 — 들일지는 번들 비용 판정이 따로 서야 한다 (ISSUE-672 PR 기록).
 //    주입 자리는 열어 두었다: 켜는 것은 인자 하나다.
+import { PluginError } from "./plugin-error.js";
 import { docTextOf, isSourceReadable, sourceFormatOf, type PdfLoader, type SourceReader } from "./core.js";
 
 // node:fs/promises 의 구조적 부분집합 — 테스트는 실제 모듈을 그대로 꽂는다.
@@ -33,7 +34,7 @@ export function nodeFolderFs(): FolderFs {
   const req =
     typeof window === "undefined" ? undefined : (window as unknown as { require?: (m: string) => unknown }).require;
   if (typeof req !== "function") {
-    throw new Error("소스 폴더 수집은 데스크톱 전용이다 — 이 기기에는 파일시스템 접근이 없다");
+    throw new PluginError("소스 폴더 수집은 데스크톱 전용이다 — 이 기기에는 파일시스템 접근이 없다", [{ code: "desktopOnly" }]);
   }
   return req("node:fs/promises") as FolderFs;
 }

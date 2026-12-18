@@ -2,6 +2,8 @@
 // 합성(#59) 트리거도 여기 산다 — 수집 완료 → 소스 단위 합성 갱신.
 // 허브가 안 닿으면 추출 몫만 보류 큐에 쌓인다 — 철회·위키링크 폴백·타이핑 제안은 로컬 즉시다 (#12 AC5).
 import { HubClientError, type Extractor, type HubClient } from "./hub-client.js";
+import { reportCopy } from "./locale-text.js";
+import { PLUGIN_STRINGS, type PluginLocale } from "./strings.js";
 import type { ByoEndpoint } from "./settings.js";
 import { loadRegistryFile, saveRegistryFile } from "./registry-io.js";
 import {
@@ -480,7 +482,7 @@ export async function runSynthesis(
 ): Promise<{ path: string; title: string; md: string }> {
   const onboarding = await loadOnboarding(io, vaultDir);
   if (onboarding.consent === null) {
-    throw new OnboardingError(["`§23` 별도 동의 전이다 — 합성도 추출 처리의 연장이다 (AC5)"]);
+    throw new OnboardingError(["`§23` 별도 동의 전이다 — 합성도 추출 처리의 연장이다 (AC5)"], [{ code: "consentMissing" }]);
   }
   const input = synthesisInputFor(store, sourceId);
   const note = await hub.synthesize(input);
@@ -525,6 +527,9 @@ export interface ResurfaceOutcome {
   queued: number;
 }
 
+/** 한국어가 아닌 화면에서 새로 만드는 주간 리포트의 파일 이름 — 소스 id 로는 쓸 수 없는 꼴(대문자 · 공백)이라 정리된 노트의 파일과 겹치지 않는다. */
+export const REPORT_FILE_NAME_EN = "OntoFlow weekly report";
+
 export async function runResurface(
   io: FileIo,
   vaultDir: string,
@@ -532,6 +537,7 @@ export async function runResurface(
   registry: Registry,
   now: string,
   force: boolean,
+  locale: PluginLocale,
 ): Promise<ResurfaceOutcome | null> {
   const state = await loadResurfaceState(io, vaultDir);
   if (!force && !isReportDue(state, now)) return null;
@@ -552,11 +558,14 @@ export async function runResurface(
     contradictions: contradictions.filter((f) => pending.has(f.fingerprint)),
     gaps: gaps.filter((f) => pending.has(f.fingerprint)),
     newlyQueued: added,
-  });
+  }, reportCopy(locale, registry));
   let reportPath: string | null = null;
   if (md !== null) {
     const synthesis = await loadSynthesisState(io, vaultDir);
-    const written = await writeSynthesisNote(io, vaultDir, synthesis, RESURFACE_NOTE_ID, { title: "OntoFlow 주간 리포트", md }, now);
+    // 파일 이름은 새로 만들 때만 화면 언어를 탄다 (ISSUE-1793) — 이미 선 리포트는 기록된 경로에 이어 쓴다.
+    const label = locale === "ko" ? RESURFACE_NOTE_ID : REPORT_FILE_NAME_EN;
+    const note = { title: PLUGIN_STRINGS[locale].reportTitle, md };
+    const written = await writeSynthesisNote(io, vaultDir, synthesis, RESURFACE_NOTE_ID, note, now, label);
     await saveSynthesisState(io, vaultDir, written.state);
     reportPath = written.path;
   }
@@ -747,7 +756,7 @@ export async function sendToHub(
 ): Promise<HubDispatch> {
   const onboarding = await loadOnboarding(io, vaultDir);
   if (onboarding.consent === null) {
-    throw new OnboardingError(["`§23` 별도 동의 전이다 — 추출 처리 0 (AC2)"]);
+    throw new OnboardingError(["`§23` 별도 동의 전이다 — 추출 처리 0 (AC2)"], [{ code: "consentMissing" }]);
   }
   const diffs = changes
     .filter((c): c is CollectedChange & { diff: string } => c.diff !== null)

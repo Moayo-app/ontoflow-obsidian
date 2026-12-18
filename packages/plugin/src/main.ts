@@ -56,12 +56,15 @@ import { obsidianFetch } from "./net.js";
 // getLanguage 는 @since 1.8.7 — minAppVersion(1.8.7) 플로어 안이다(도입 버전의 정본은 d.ts 의
 // @since, 패치 버전까지 — 1.8.0 선언은 심사 Error 였다). typeof 가드는 바인딩을 안 드는
 // 테스트 더블(모의 obsidian 모듈)의 방어다.
-const P = pluginStrings(typeof getLanguage === "function" ? getLanguage() : "en");
+const LOCALE = detectLocale(typeof getLanguage === "function" ? getLanguage() : "en");
+const P = PLUGIN_STRINGS[LOCALE];
+/** 알림의 {msg} — 오류의 문장을 그대로 싣지 않는다(코어와 서버의 문장은 한국어 한 벌이다 · ISSUE-1793). */
+const why = (e: unknown): string => errorText(LOCALE, e);
 
 // 확신 밴드 (ISSUE-372) — 경계는 추출 게이트의 관례(0.8 고확신)와 0.5 중간선이다.
 /**
  * 버튼·입력이 많은 줄은 그것들을 이름·설명 아래 줄로 내린다 — 한 줄에 두면 이름·설명 칸이
- * 눌려 영어에서는 폭 0 으로 사라졌다(소스 등록 · 온보딩 첫 줄).
+ * 눌려 영어에서는 폭 0 으로 사라졌다(소스 등록 · 온보딩 첫 줄 · 어긋나는 관계).
  */
 function stackControls(setting: Setting): Setting {
   // 스타일은 setCssStyles 로만 — style 속성에 직접 대입하면 포털 심사 Error 다(1.2.1 Review branch 실측).
@@ -72,6 +75,8 @@ function stackControls(setting: Setting): Setting {
 }
 
 const confidenceBand = (v: number): string => (v >= 0.8 ? P.confidenceHigh : v >= 0.5 ? P.confidenceMid : P.confidenceLow);
+import { errorText, findingText, highlightText, superclassName, verbName, verbOption } from "./locale-text.js";
+import { PluginError } from "./plugin-error.js";
 import { configureEmbeddedSqlJs } from "./sql-wasm.js";
 import { desktopVaultPath, mcpConfigSnippet } from "./mcp-config.js";
 import { PLUGIN_VAULT_DIR, obsidianFileIo } from "./obsidian-io.js";
@@ -79,7 +84,7 @@ import { BEAR_DEFAULT_ROOT, bearDbPath, isMacDesktop, nodeBearFs, readBearDbByte
 import { electronFolderPicker } from "./folder-picker.js";
 import { folderSourceReader, nodeFolderFs } from "./source-io.js";
 import { loadRegistryFile } from "./registry-io.js";
-import { fmt, pluginStrings } from "./strings.js";
+import { PLUGIN_STRINGS, detectLocale, fmt } from "./strings.js";
 import {
   retractInferenceAction,
   dismissInferenceAction,
@@ -333,7 +338,7 @@ export default class OntoFlowPlugin extends Plugin {
           .map((f) => ({ path: f.path, mtime: f.stat.mtime, size: f.stat.size })),
       read: async (path) => {
         const file = this.app.vault.getAbstractFileByPath(path);
-        if (!(file instanceof TFile)) throw new Error(`노트가 아니다: ${path}`);
+        if (!(file instanceof TFile)) throw new PluginError(`노트가 아니다: ${path}`, [{ code: "noteMissing", values: { path } }]);
         return this.app.vault.cachedRead(file);
       },
     };
@@ -369,7 +374,7 @@ export default class OntoFlowPlugin extends Plugin {
           const { written } = await drainPgInbox(this.io, PLUGIN_VAULT_DIR, this.hub(), new Date().toISOString());
           if (written.length > 0) new Notice(fmt(P.inboxDrained, { n: written.length }));
         } catch (e) {
-          new Notice(fmt(P.inboxDrainFailed, { msg: (e as Error).message }));
+          new Notice(fmt(P.inboxDrainFailed, { msg: why(e) }));
         }
       }
       // 처음 여는 기기는 vault 가 덜 내려왔을 수 있다 — 묵은 공유 표시의 정리는 다음 시작이 한다.
@@ -389,7 +394,7 @@ export default class OntoFlowPlugin extends Plugin {
       await this.backfillLinks();
     } catch (e) {
       this.store = this.settings.canonical === "pg" ? null : this.store; // 반쪽 연결 0
-      new Notice(fmt(P.startFailed, { msg: (e as Error).message }));
+      new Notice(fmt(P.startFailed, { msg: why(e) }));
     }
     // 시작 중 적체된 이벤트 (#439 ①) — store 가 섰으면 지금 비우고, 못 섰으면 대기 안내가 선다.
     await this.flushEvents();
@@ -481,7 +486,7 @@ export default class OntoFlowPlugin extends Plugin {
     } catch (e) {
       if (e instanceof IndexRunStopped) new Notice(fmt(P.indexStopped, { done: e.done, left: e.total - e.done }), 10000);
       else if (e instanceof IndexRunElsewhere) new Notice(P.indexElsewhere, 10000);
-      else new Notice(e instanceof IndexAllHeldError ? P.indexAllHeld : fmt(P.indexFailed, { msg: (e as Error).message }));
+      else new Notice(e instanceof IndexAllHeldError ? P.indexAllHeld : fmt(P.indexFailed, { msg: why(e) }));
     } finally {
       this.indexing = false;
       this.stopSync = false;
@@ -539,7 +544,7 @@ export default class OntoFlowPlugin extends Plugin {
       this.store = r.store;
       this.canonicalRev = r.rev; // 재적재본의 rev — 고정 rev 로 세션 내내 409 가 되지 않는다 (AC4)
       reloaded = r.reloads > 0;
-      if (r.error !== null) new Notice(fmt(P.dbFlushFailed, { msg: (r.error as Error).message }));
+      if (r.error !== null) new Notice(fmt(P.dbFlushFailed, { msg: why(r.error) }));
     }
     await this.projectToWorkspace();
     return { reloaded };
@@ -562,7 +567,7 @@ export default class OntoFlowPlugin extends Plugin {
       for (const note of retracted) this.workspaceRetracted.delete(note); // 지운 몫이 멤버 스키마에 섰다
     } catch (e) {
       this.workspaceBase = null; // 반쪽 상태 0 — 다음 투영이 멤버 스키마를 새로 적재한다
-      new Notice(fmt(P.workspaceProjectionFailed, { msg: (e as Error).message }));
+      new Notice(fmt(P.workspaceProjectionFailed, { msg: why(e) }));
     }
   }
 
@@ -586,7 +591,7 @@ export default class OntoFlowPlugin extends Plugin {
       await this.persistCanonical({ redo: mark }); // 409 재적재면 새 작업본에 다시 표시한다 (ISSUE-939)
       new Notice(on ? fmt(P.shared, { path: file.path }) : fmt(P.unshared, { path: file.path }));
     } catch (e) {
-      new Notice(fmt(P.shareFailed, { msg: (e as Error).message }));
+      new Notice(fmt(P.shareFailed, { msg: why(e) }));
     }
   }
 
@@ -610,7 +615,7 @@ export default class OntoFlowPlugin extends Plugin {
       info = await this.hub().ingestSources(this.settings.canonical); // 정본 모드 신고 (ISSUE-940)
     } catch (e) {
       // 허브 미연결(주소·키 없음)이면 API 소스도 없다 — 시작 사이클에서는 조용히 쉰다.
-      if (verbose) new Notice(fmt(P.sourceListFailed, { msg: (e as Error).message }));
+      if (verbose) new Notice(fmt(P.sourceListFailed, { msg: why(e) }));
       return;
     }
     for (const kind of info.kinds.filter(isApiSourceKind)) {
@@ -630,7 +635,7 @@ export default class OntoFlowPlugin extends Plugin {
             info.githubPrimary,
             (k, known, anchor) => this.hub().ingestPull(k, known, anchor),
           );
-          for (const p of r.problems) new Notice(fmt(P.apiSourceFailed, { kind, msg: p }));
+          for (const f of r.failures) new Notice(fmt(P.apiSourceFailed, { kind, msg: `${f.anchor}: ${why(f.error)}` }));
           // 접근권을 잃어 지운 저장소 (ISSUE-1175 · #1228) — 허브 당김 화면과 같은 안내. 지운 주행에만 선다.
           for (const anchor of r.accessLost) new Notice(fmt(P.apiSourceAccessLost, { source: `${kind} — ${anchor}` }));
           changes = r.changes;
@@ -648,7 +653,7 @@ export default class OntoFlowPlugin extends Plugin {
         await this.synthesizeSources(touched, false);
       } catch (e) {
         // 한 소스의 실패가 다른 소스를 멈추지 않는다 — 소스별 명시 안내.
-        new Notice(fmt(P.apiSourceFailed, { kind, msg: (e as Error).message }));
+        new Notice(fmt(P.apiSourceFailed, { kind, msg: why(e) }));
       }
     }
   }
@@ -704,7 +709,7 @@ export default class OntoFlowPlugin extends Plugin {
       const changedSources = [...new Set(changes.map((c) => c.note.split(":/")[0] ?? ""))].filter((s) => s !== "");
       await this.synthesizeSources(changedSources, false);
     } catch (e) {
-      new Notice(fmt(P.collectFailed, { msg: (e as Error).message }));
+      new Notice(fmt(P.collectFailed, { msg: why(e) }));
     }
   }
 
@@ -735,7 +740,7 @@ export default class OntoFlowPlugin extends Plugin {
         new Notice(fmt(P.projSyncDone, { dest, n: delta.nodes.length + delta.edges.length, held: (result.held ?? []).length }));
       }
     } catch (e) {
-      new Notice(fmt(P.projSyncFailed, { dest, msg: (e as Error).message }));
+      new Notice(fmt(P.projSyncFailed, { dest, msg: why(e) }));
     }
   }
 
@@ -759,11 +764,11 @@ export default class OntoFlowPlugin extends Plugin {
             await this.hub().synthesizeTo(kind, title, md);
             if (verbose) new Notice(fmt(P.synthDelivered, { dest: kind }));
           } catch (deliverErr) {
-            if (verbose) new Notice(fmt(P.synthDeliverSkipped, { dest: kind, msg: (deliverErr as Error).message }));
+            if (verbose) new Notice(fmt(P.synthDeliverSkipped, { dest: kind, msg: why(deliverErr) }));
           }
         }
       } catch (e) {
-        new Notice(fmt(P.synthesizeFailed, { id: sourceId, msg: (e as Error).message }));
+        new Notice(fmt(P.synthesizeFailed, { id: sourceId, msg: why(e) }));
       }
     }
   }
@@ -830,7 +835,7 @@ export default class OntoFlowPlugin extends Plugin {
       const changes = await collectEvents(this.io, PLUGIN_VAULT_DIR, events, { rewind: this.settings.canonical === "pg" });
       await this.processChanges(changes, observedFromEvents(events));
     } catch (e) {
-      new Notice(fmt(P.collectFailed, { msg: (e as Error).message }));
+      new Notice(fmt(P.collectFailed, { msg: why(e) }));
     } finally {
       this.flushing = false;
     }
@@ -929,12 +934,12 @@ export default class OntoFlowPlugin extends Plugin {
     await this.resurfaceCycle(false); // 재부상 (#80) — 주기가 지났을 때만 돈다 (편승, 크론 0)
   }
 
-  // 보류 표면화 (ISSUE-362) — 402(지갑)는 서버 사유 그대로, 그 밖(오프라인 등)은 짧은 안내.
+  // 보류 표면화 (ISSUE-362) — 402(지갑)는 사유를 함께, 그 밖(오프라인 등)은 짧은 안내.
   // 전에는 catch 가 무언이라 「썼는데 그래프가 안 자란다」가 침묵 속에서 일어났다.
   private surfaceHold(e: unknown, count: number): void {
     const held = fmt(P.heldTail, { n: count });
     if (e instanceof HubClientError && e.status === 402) {
-      new Notice(`${e.problems[0] ?? P.walletClosedFallback}\n${held}`, 10000);
+      new Notice(`${why(e)}\n${held}`, 10000);
       return;
     }
     new Notice(fmt(P.hubUnreachableHeld, { held }));
@@ -957,7 +962,7 @@ export default class OntoFlowPlugin extends Plugin {
     if (this.store === null) return;
     try {
       const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
-      const outcome = await runResurface(this.io, PLUGIN_VAULT_DIR, this.store, registry, new Date().toISOString(), force);
+      const outcome = await runResurface(this.io, PLUGIN_VAULT_DIR, this.store, registry, new Date().toISOString(), force, LOCALE);
       if (outcome === null) {
         if (force) new Notice(P.insightNotDue);
         return;
@@ -968,7 +973,7 @@ export default class OntoFlowPlugin extends Plugin {
         new Notice(P.nothingToSay);
       }
     } catch (e) {
-      new Notice(fmt(P.insightFailed, { msg: (e as Error).message }));
+      new Notice(fmt(P.insightFailed, { msg: why(e) }));
     }
   }
 
@@ -1065,7 +1070,7 @@ export default class OntoFlowPlugin extends Plugin {
       else if (queued === 0) new Notice(P.noBareNotes);
       else await this.retryHeld();
     } catch (e) {
-      new Notice(fmt(P.collectFailed, { msg: (e as Error).message }));
+      new Notice(fmt(P.collectFailed, { msg: why(e) }));
     }
   }
 
@@ -1079,7 +1084,7 @@ export default class OntoFlowPlugin extends Plugin {
       await this.persistCanonical(); // 표식이 그래프와 함께 간다 — 반영이 꺾이면 다음 시작이 다시 채운다
       if (filled.bare > 0) new Notice(fmt(P.bareNotesFound, { n: filled.bare }), 15000);
     } catch (e) {
-      new Notice(fmt(P.collectFailed, { msg: (e as Error).message })); // 보충 실패가 시작을 막지 않는다
+      new Notice(fmt(P.collectFailed, { msg: why(e) })); // 보충 실패가 시작을 막지 않는다
     }
   }
 
@@ -1093,7 +1098,7 @@ export default class OntoFlowPlugin extends Plugin {
       const { changed } = await projectNoteCommand(this.io, PLUGIN_VAULT_DIR, this.store, file.path);
       new Notice(changed ? fmt(P.syncedNote, { path: file.path }) : P.syncUnchanged);
     } catch (e) {
-      new Notice(fmt(P.syncFailed, { msg: (e as Error).message }));
+      new Notice(fmt(P.syncFailed, { msg: why(e) }));
     }
   }
 
@@ -1107,7 +1112,7 @@ export default class OntoFlowPlugin extends Plugin {
       await exportCommand(this.io, PLUGIN_VAULT_DIR, this.store, registry, format);
       new Notice(fmt(P.exported, { file: EXPORT_FILES[format] }));
     } catch (e) {
-      new Notice(fmt(P.exportFailed, { msg: (e as Error).message }));
+      new Notice(fmt(P.exportFailed, { msg: why(e) }));
     }
   }
 }
@@ -1169,7 +1174,7 @@ class OnboardingModal extends Modal {
             try {
               await this.plugin.hub().ping();
             } catch (e) {
-              new Notice(fmt(P.connectionCheckFailed, { msg: (e as Error).message }));
+              new Notice(fmt(P.connectionCheckFailed, { msg: why(e) }));
               return;
             }
             await updateOnboarding(this.plugin.io, PLUGIN_VAULT_DIR, connectHub);
@@ -1204,7 +1209,7 @@ class OnboardingModal extends Modal {
 
     const resumable = (await loadIndexRun(this.plugin.io, PLUGIN_VAULT_DIR)) !== null; // 끝나지 않은 색인 (ISSUE-1514)
     new Setting(contentEl)
-      .setName(fmt(P.stepInitialIndex, { progress: view.progress, done: view.completed ? P.doneSuffix : "" }))
+      .setName(fmt(P.stepInitialIndex, { progress: view.progress ?? P.notStartedProgress, done: view.completed ? P.doneSuffix : "" }))
       .addButton((b) =>
         b
           .setButtonText(resumable ? P.resumeIndexBtn : P.startIndexBtn)
@@ -1225,7 +1230,7 @@ class OnboardingModal extends Modal {
         contentEl.createEl("h3", { text: P.highlightsHeading });
         const label = { contradiction: P.highlightContradiction, gap: P.highlightGap, connection: P.highlightConnection } as const;
         for (const h of highlights) {
-          const row = new Setting(contentEl).setName(label[h.kind]).setDesc(h.summary);
+          const row = new Setting(contentEl).setName(label[h.kind]).setDesc(highlightText(LOCALE, registry, h));
           for (const note of h.notes) {
             row.addButton((b) =>
               b.setButtonText(note).onClick(() => {
@@ -1278,7 +1283,7 @@ class ReviewModal extends Modal {
           },
         });
       } catch (e) {
-        new Notice(fmt(P.reviewFailed, { msg: (e as Error).message }));
+        new Notice(fmt(P.reviewFailed, { msg: why(e) }));
       }
       await this.render();
     })();
@@ -1300,7 +1305,7 @@ class ReviewModal extends Modal {
     contentEl.createEl("h3", { text: fmt(P.mergeHeading, { n: view.merges.length }) });
     for (const m of view.merges) {
       new Setting(contentEl)
-        .setName(`「${m.name}」 → ${m.node}`)
+        .setName(`${fmt(P.quotedName, { name: m.name })} → ${m.node}`)
         .setDesc(fmt(P.confidencePrefix, { band: confidenceBand(m.confidence), v: m.confidence }))
         .addButton((b) =>
           b.setButtonText(P.acceptBtn).onClick(() =>
@@ -1318,7 +1323,7 @@ class ReviewModal extends Modal {
     const verbChoices = registry.verbs.filter((v) => v.id !== FALLBACK_VERB_ID);
     for (const t of view.typings) {
       let picked = verbChoices[0]?.id ?? "";
-      const hint = typingHint(t, registry, P.typingHint); // 추천 줄 (ISSUE-857) — 선택은 비워 둔다
+      const hint = typingHint(t, registry, P.typingHint, (v) => verbName(LOCALE, v)); // 추천 줄 (ISSUE-857) — 선택은 비워 둔다
       new Setting(contentEl)
         .setName(`${t.s} → ${t.o}`)
         .setDesc(
@@ -1327,7 +1332,7 @@ class ReviewModal extends Modal {
             : `${fmt(P.sourceNotePrefix, { note: t.note })} · ${hint}`,
         )
         .addDropdown((d) => {
-          for (const v of verbChoices) d.addOption(v.id, `${v.label} (${v.id})`);
+          for (const v of verbChoices) d.addOption(v.id, verbOption(LOCALE, v));
           d.setValue(picked).onChange((v) => {
             picked = v;
           });
@@ -1348,7 +1353,9 @@ class ReviewModal extends Modal {
 
     contentEl.createEl("h3", { text: fmt(P.insightQueueHeading, { n: view.inferences.length }) });
     for (const inf of view.inferences) {
-      const row = new Setting(contentEl).setName(inf.summary).setDesc(inf.kind === "contradiction" ? P.contradictionDesc : P.gapDesc);
+      const row = (inf.kind === "contradiction" ? stackControls(new Setting(contentEl)) : new Setting(contentEl))
+        .setName(findingText(LOCALE, registry, inf))
+        .setDesc(inf.kind === "contradiction" ? P.contradictionDesc : P.gapDesc);
       if (inf.kind === "contradiction") {
         inf.edges.forEach((e, index) => {
           row.addButton((b) =>
@@ -1372,11 +1379,11 @@ class ReviewModal extends Modal {
       let id = suggestVerbId(p.verbRaw);
       let superclass: Superclass = p.recommendedSuperclass;
       new Setting(contentEl)
-        .setName(`「${p.verbRaw}」`)
-        .setDesc(fmt(P.verbObservedDesc, { n: p.observations.length, superclass: p.recommendedSuperclass }))
+        .setName(fmt(P.quotedName, { name: p.verbRaw }))
+        .setDesc(fmt(P.verbObservedDesc, { n: p.observations.length, superclass: superclassName(LOCALE, p.recommendedSuperclass) }))
         .addText((t) => t.setPlaceholder(P.verbIdPlaceholder).setValue(id).onChange((v) => (id = v.trim())))
         .addDropdown((d) => {
-          for (const s of SUPERCLASSES) d.addOption(s, s);
+          for (const s of SUPERCLASSES) d.addOption(s, superclassName(LOCALE, s));
           d.setValue(superclass).onChange((v) => (superclass = v as Superclass));
         })
         .addButton((b) =>
@@ -1444,7 +1451,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
         last = cand.id;
       } catch (e) {
         keep.push(cand);
-        problems.push((e as Error).message);
+        problems.push(why(e));
       }
     }
     const added = next.length - before.length;
@@ -1454,7 +1461,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
       } catch (e) {
         this.plugin.settings.sources = before;
-        new Notice(fmt(P.sourceRegisterFailed, { msg: (e as Error).message }));
+        new Notice(fmt(P.sourceRegisterFailed, { msg: why(e) }));
         return; // 후보는 하나도 빠지지 않은 채 그대로 남는다
       }
       this.picked = keep;
@@ -1509,7 +1516,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
               this.plugin.store = await openVault(this.plugin.io, PLUGIN_VAULT_DIR);
               new Notice(fmt(P.homeMoved, { n: result.moved.length }));
             } catch (e) {
-              new Notice(fmt(P.homeMoveFailed, { msg: (e as Error).message }));
+              new Notice(fmt(P.homeMoveFailed, { msg: why(e) }));
             }
           })(),
         ),
@@ -1561,7 +1568,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
                 15000,
               );
             } catch (e) {
-              new Notice(fmt(P.workspaceListFailed, { msg: (e as Error).message }));
+              new Notice(fmt(P.workspaceListFailed, { msg: why(e) }));
             }
           })(),
         ),
@@ -1693,7 +1700,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
                 new Notice(fmt(P.sourceUnregistered, { id: s.id }));
                 this.display();
               } catch (e) {
-                new Notice(fmt(P.sourceUnregisterFailed, { msg: (e as Error).message }));
+                new Notice(fmt(P.sourceUnregisterFailed, { msg: why(e) }));
               }
             })(),
           ),
@@ -1763,7 +1770,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
               new Notice(fmt(P.sourceRegistered, { id: srcId }));
               this.display();
             } catch (e) {
-              new Notice(fmt(P.sourceRegisterFailed, { msg: (e as Error).message }));
+              new Notice(fmt(P.sourceRegisterFailed, { msg: why(e) }));
             }
           })(),
         ),
@@ -1797,7 +1804,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
               }
               this.display();
             } catch (e) {
-              new Notice(fmt(P.pickFolderFailed, { msg: (e as Error).message }));
+              new Notice(fmt(P.pickFolderFailed, { msg: why(e) }));
             }
           })(),
         ),
@@ -1819,7 +1826,7 @@ class OntoFlowSettingTab extends PluginSettingTab {
               await saveSynthesisState(this.plugin.io, PLUGIN_VAULT_DIR, moved);
               new Notice(fmt(P.synthesisDirMoved, { dir: moved.dir, n: Object.keys(moved.notes).length }));
             } catch (e) {
-              new Notice(fmt(P.synthesisDirMoveFailed, { msg: (e as Error).message }));
+              new Notice(fmt(P.synthesisDirMoveFailed, { msg: why(e) }));
             }
           })(),
         ),

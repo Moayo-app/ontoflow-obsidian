@@ -562,32 +562,43 @@ describe("재부상 한 판 (#80 AC3·AC4)", () => {
     const { runResurface } = await import("../src/sync.js");
     const { loadReviewQueue, pendingItems } = await import("../src/core.js");
 
-    const outcome = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-01T00:00:00Z", false);
+    const outcome = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-01T00:00:00Z", false, "ko");
     expect(outcome).not.toBeNull();
     expect(outcome?.queued).toBe(1);
     expect(outcome?.reportPath).toBe("ontoflow-notes/주간-리포트.md");
     const body = await io.readText(`${PLUGIN_VAULT_DIR}/${outcome?.reportPath}`);
     expect(body).toContain("written-by: ontoflow"); // 메아리 차단 마커 (#59 의미론)
-    expect(body).toContain("모순");
+    expect(body).toContain("서로 어긋나는 관계");
     expect(pendingItems(await loadReviewQueue(io, PLUGIN_VAULT_DIR)).inferences).toHaveLength(1);
 
     // 같은 날 재실행 — 주기 미도래라 돌지 않는다 (편승 트리거의 분모).
-    expect(await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-02T00:00:00Z", false)).toBeNull();
+    expect(await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-02T00:00:00Z", false, "ko")).toBeNull();
     // 7일 뒤 — 미해소 pending 모순은 리마인드로 다시 실리되 큐 재적재는 0 (재노출 0).
-    const next = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-08T00:00:01Z", false);
+    const next = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-08T00:00:01Z", false, "ko");
     expect(next).toMatchObject({ reportPath: "ontoflow-notes/주간-리포트.md", queued: 0 });
     // 사용자가 「둘 다 유지」 하면 — 그 발견은 리포트에서도 사라진다 (판정 존중 · AC4).
     const { dismissInferenceAction } = await import("../src/screens.js");
     const inf = pendingItems(await loadReviewQueue(io, PLUGIN_VAULT_DIR)).inferences[0]!;
     await dismissInferenceAction(io, PLUGIN_VAULT_DIR, inf.fingerprint);
-    const after = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-15T00:00:02Z", false);
+    const after = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-15T00:00:02Z", false, "ko");
     expect(after).toMatchObject({ reportPath: null, queued: 0 });
+  });
+
+  it("이미 만든 한국어 리포트는 영어로 바꿔도 그 파일에 이어 쓴다 — 파일이 둘이 되지 않는다 (ISSUE-1793)", async () => {
+    const { io, store, registry } = await contradictedVault();
+    const { REPORT_FILE_NAME_EN, runResurface } = await import("../src/sync.js");
+    await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-01T00:00:00Z", false, "ko");
+    const next = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-08T00:00:01Z", false, "en");
+    expect(next?.reportPath).toBe("ontoflow-notes/주간-리포트.md");
+    expect(await io.readText(`${PLUGIN_VAULT_DIR}/${next?.reportPath}`)).toContain("# OntoFlow weekly report");
+    expect(await io.readText(`${PLUGIN_VAULT_DIR}/ontoflow-notes/${REPORT_FILE_NAME_EN}.md`)).toBeNull();
+    expect(REPORT_FILE_NAME_EN).not.toMatch(/^[a-z0-9][a-z0-9-]{0,63}$/); // 소스 id 와 겹치지 않는 꼴
   });
 
   it("빈 그래프는 처음부터 리포트 0 (AC4) — 상태만 전진한다", async () => {
     const { io, store, registry } = await openTestVault();
     const { runResurface } = await import("../src/sync.js");
-    const outcome = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-01T00:00:00Z", false);
+    const outcome = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-01T00:00:00Z", false, "ko");
     expect(outcome).toMatchObject({ reportPath: null, queued: 0 });
     expect(await io.readText(`${PLUGIN_VAULT_DIR}/ontoflow-notes/주간-리포트.md`)).toBeNull();
   });
@@ -598,14 +609,14 @@ describe("재부상 한 판 (#80 AC3·AC4)", () => {
     const { retractInferenceAction } = await import("../src/screens.js");
     const { loadReviewQueue, pendingItems, projectionDataFor } = await import("../src/core.js");
 
-    await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-01T00:00:00Z", false);
+    await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-01T00:00:00Z", false, "ko");
     const inf = pendingItems(await loadReviewQueue(io, PLUGIN_VAULT_DIR)).inferences[0]!;
     const before = projectionDataFor(store, "n.md").edges.length;
     await retractInferenceAction(io, PLUGIN_VAULT_DIR, store, registry, inf.fingerprint, 1);
     expect(projectionDataFor(store, "n.md").edges.length).toBe(before - 1);
 
     // 다음 주기 — 모순이 해소됐고, 해소 전이라도 같은 fingerprint 는 재노출 0.
-    const next = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-08T00:00:01Z", true);
+    const next = await runResurface(io, PLUGIN_VAULT_DIR, store, registry, "2026-11-08T00:00:01Z", true, "ko");
     expect(next?.queued).toBe(0);
   });
 });

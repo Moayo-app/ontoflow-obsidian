@@ -2,13 +2,18 @@
 // (이슈 #12 AC1·AC2). 동의가 처리의 선행 조건이다(스펙 AC40 · moayo-hq#272 결의 9) —
 // 동의 전에는 색인이 시작되지 않는다. 상태의 자리는 그래프 홈 (기본 `.ontoflow/` — 설계 결정 ⓐ, #31 지정 가능).
 // 허브 토큰 값 자체는 여기 저장하지 않는다 — 연결 사실만 든다(토큰 보관은 플러그인 설정 몫).
+import type { ProblemCode } from "./problem-code.js";
 import { resolveHome, type FileIo } from "./store.js";
 
 export const ONBOARDING_FILE = "onboarding.json";
 export const ONBOARDING_SCHEMA_VERSION = 1;
 
 export class OnboardingError extends Error {
-  constructor(readonly problems: string[]) {
+  constructor(
+    readonly problems: string[],
+    /** 화면이 제 언어로 말할 재료 (ISSUE-1793) — 사용자가 고칠 수 있는 오류에만 있다. */
+    readonly codes: readonly ProblemCode[] = [],
+  ) {
     super(`온보딩 실패:\n- ${problems.join("\n- ")}`);
     this.name = "OnboardingError";
   }
@@ -51,15 +56,17 @@ export function grantConsent(state: OnboardingState, grantedAt: string): Onboard
 // 최초 색인의 입구 — 동의 없이는 시작 자체가 없다 (AC2, 스펙 AC40).
 export function startInitialIndex(state: OnboardingState, totalNotes: number): OnboardingState {
   const problems: string[] = [];
+  const codes: ProblemCode[] = [];
   if (!state.hubConnected) problems.push("허브가 연결되지 않았다");
   if (!state.vaultChosen) problems.push("vault 가 선택되지 않았다");
   if (state.consent === null) {
     problems.push("`§23` 별도 동의 전이다 — 동의가 처리의 선행 조건이다");
+    codes.push({ code: "consentMissing" });
   }
   if (!Number.isInteger(totalNotes) || totalNotes < 0) {
     problems.push(`전체 노트 수가 음이 아닌 정수가 아니다: ${totalNotes}`);
   }
-  if (problems.length > 0) throw new OnboardingError(problems);
+  if (problems.length > 0) throw new OnboardingError(problems, codes);
   return { ...state, indexing: { total: totalNotes, processed: 0 } };
 }
 
@@ -106,11 +113,11 @@ export async function loadOnboarding(io: FileIo, vaultDir: string): Promise<Onbo
   try {
     parsed = JSON.parse(text);
   } catch (e) {
-    throw new OnboardingError([`${ONBOARDING_FILE} 이 JSON 이 아니다: ${(e as Error).message}`]);
+    throw new OnboardingError([`${ONBOARDING_FILE} 이 JSON 이 아니다: ${(e as Error).message}`], [{ code: "stateFileBroken", values: { file: ONBOARDING_FILE } }]);
   }
   const state = parsed as OnboardingState;
   if (state?.schema !== ONBOARDING_SCHEMA_VERSION) {
-    throw new OnboardingError([`${ONBOARDING_FILE} 스키마가 맞지 않는다 (기대 ${ONBOARDING_SCHEMA_VERSION})`]);
+    throw new OnboardingError([`${ONBOARDING_FILE} 스키마가 맞지 않는다 (기대 ${ONBOARDING_SCHEMA_VERSION})`], [{ code: "stateFileBroken", values: { file: ONBOARDING_FILE } }]);
   }
   return state;
 }

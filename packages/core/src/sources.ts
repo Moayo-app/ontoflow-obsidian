@@ -7,6 +7,7 @@
 // 서로 import 가 없다 — 수집(읽기)·투영(쓰기)은 별개의 단방향 둘이고, 투영의 되읽기 0 구조 증명
 // (스펙 AC27)은 이 경계가 아무리 자라도 침식되지 않는다. 메아리 차단(AC3)은 collect.ts 의
 // stripProjection(투영 블록)·isMachineAuthored(합성 문서 — #59)가 소스에도 그대로 선다.
+import type { ProblemCode } from "./problem-code.js";
 import {
   emptyCollectState,
   reconcile,
@@ -18,7 +19,11 @@ import { sliceAtCodePoint } from "./capture.js";
 import { resolveHome, type FileIo } from "./store.js";
 
 export class IngestError extends Error {
-  constructor(readonly problems: string[]) {
+  constructor(
+    readonly problems: string[],
+    /** 화면이 제 언어로 말할 재료 (ISSUE-1793) — 사용자가 고칠 수 있는 오류에만 있다. */
+    readonly codes: readonly ProblemCode[] = [],
+  ) {
     super(`수집 소스 거부:\n- ${problems.join("\n- ")}`);
     this.name = "IngestError";
   }
@@ -55,11 +60,21 @@ export const isSourceNotePath = (note: string): boolean => /^[a-z0-9][a-z0-9-]{0
 
 export function registerSource(list: readonly IngestSource[], source: IngestSource): IngestSource[] {
   const problems: string[] = [];
-  if (!ID_SHAPE.test(source.id)) problems.push(`소스 id 는 ${ID_SHAPE} 꼴이어야 한다: "${source.id}"`);
+  const codes: ProblemCode[] = [];
+  if (!ID_SHAPE.test(source.id)) {
+    problems.push(`소스 id 는 ${ID_SHAPE} 꼴이어야 한다: "${source.id}"`);
+    codes.push({ code: "sourceIdShape" });
+  }
   if (!SOURCE_KINDS.includes(source.kind)) problems.push(`모르는 소스 종류다: "${source.kind}"`);
-  if (source.root.trim() === "") problems.push("소스 경로가 비었다");
-  if (list.some((s) => s.id === source.id)) problems.push(`이미 등록된 id 다: "${source.id}"`);
-  if (problems.length > 0) throw new IngestError(problems);
+  if (source.root.trim() === "") {
+    problems.push("소스 경로가 비었다");
+    codes.push({ code: "sourcePathEmpty" });
+  }
+  if (list.some((s) => s.id === source.id)) {
+    problems.push(`이미 등록된 id 다: "${source.id}"`);
+    codes.push({ code: "sourceIdTaken", values: { id: source.id } });
+  }
+  if (problems.length > 0) throw new IngestError(problems, codes);
   return [...list, { id: source.id, kind: source.kind, root: source.root }];
 }
 
@@ -260,11 +275,11 @@ export async function loadSourceStates(io: FileIo, vaultDir: string): Promise<So
   try {
     parsed = JSON.parse(text);
   } catch (e) {
-    throw new IngestError([`${SOURCES_STATE_FILE} 이 JSON 이 아니다: ${(e as Error).message}`]);
+    throw new IngestError([`${SOURCES_STATE_FILE} 이 JSON 이 아니다: ${(e as Error).message}`], [{ code: "stateFileBroken", values: { file: SOURCES_STATE_FILE } }]);
   }
   const states = parsed as SourceStates;
   if (states?.schema !== SOURCES_SCHEMA_VERSION || typeof states.sources !== "object" || states.sources === null) {
-    throw new IngestError([`${SOURCES_STATE_FILE} 스키마가 맞지 않는다 (기대 ${SOURCES_SCHEMA_VERSION})`]);
+    throw new IngestError([`${SOURCES_STATE_FILE} 스키마가 맞지 않는다 (기대 ${SOURCES_SCHEMA_VERSION})`], [{ code: "stateFileBroken", values: { file: SOURCES_STATE_FILE } }]);
   }
   return states;
 }

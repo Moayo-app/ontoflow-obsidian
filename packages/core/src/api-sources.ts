@@ -402,7 +402,15 @@ export async function collectGitHubSources(
   anchors: readonly string[],
   primary: string,
   pull: IngestPull,
-): Promise<{ changes: CollectedChange[]; problems: string[]; accessLost: string[]; notices: string[] }> {
+): Promise<{
+  changes: CollectedChange[];
+  problems: string[];
+  /** 실패한 저장소와 그 오류 — 화면이 제 언어로 말할 재료 (ISSUE-1793). `problems` 와 같은 순서다. */
+  failures: { anchor: string; error: unknown }[];
+  accessLost: string[];
+  notices: string[];
+}> {
+  const failures: { anchor: string; error: unknown }[] = [];
   const notices: string[] = [];
   const changes: CollectedChange[] = [];
   const problems: string[] = [];
@@ -417,7 +425,8 @@ export async function collectGitHubSources(
       for (const n of r.notices ?? []) notices.push(`${instance.anchor}: ${n}`); // ISSUE-1548 — 건너뛴 남의 글 수
     } catch (e) {
       problems.push(`${instance.anchor}: ${(e as Error).message}`);
+      failures.push({ anchor: instance.anchor, error: e });
     }
   }
-  return { changes, problems, accessLost, notices };
+  return { changes, problems, failures, accessLost, notices };
 }

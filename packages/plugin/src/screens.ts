@@ -35,6 +35,7 @@ import {
   type Verb,
 } from "./core.js";
 import { loadRegistryFile, saveRegistryFile } from "./registry-io.js";
+import { fmt } from "./strings.js";
 
 export interface OnboardingView {
   hubConnected: boolean;
@@ -45,7 +46,8 @@ export interface OnboardingView {
   /** AC2 — 동의(와 선행 단계) 전 false: 「색인 시작」 버튼 비활성의 근거. */
   canStartIndex: boolean;
   indexing: boolean;
-  progress: string;
+  /** 처리/전체 — 시작 전이면 null(화면이 로케일 문구로 채운다). */
+  progress: string | null;
   completed: boolean;
 }
 
@@ -58,7 +60,7 @@ export function onboardingView(state: OnboardingState): OnboardingView {
     canStartIndex:
       state.hubConnected && state.vaultChosen && state.consent !== null && state.indexing === null,
     indexing: state.indexing !== null && state.completedAt === null,
-    progress: progressLabel(state),
+    progress: state.indexing === null ? null : progressLabel(state),
     completed: state.completedAt !== null,
   };
 }
@@ -127,15 +129,15 @@ export async function rejectMergeAction(
 
 /**
  * 다듬기 카드의 추천 줄 (ISSUE-857 · Henry 판정 2026-11-28 「힌트 한 줄」) — 기계가 노트의
- * 표현(동사 원문)을 보고 댄 관계를 등록부의 이름(label)으로 보인다. 고르는 칸은 채우지 않는다
+ * 표현(동사 원문)을 보고 댄 관계를 화면 언어의 이름(`verbName`)으로 보인다. 고르는 칸은 채우지 않는다
  * (미리 채움 아님 — #797 cut 유지). 후보가 없거나, 등록부에서 빠졌거나 폴백인 동사면 null —
  * 줄이 서지 않는다(고를 수 없는 것을 권하지 않는다).
  */
-export function typingHint(item: TypingItem, registry: Registry, template: string): string | null {
+export function typingHint(item: TypingItem, registry: Registry, template: string, nameOf: (verb: Verb) => string): string | null {
   if (item.suggestedVerb === undefined || item.verbRaw === undefined) return null;
   const verb = registry.verbs.find((v) => v.id === item.suggestedVerb && v.id !== FALLBACK_VERB_ID);
   if (verb === undefined) return null;
-  return template.replace("{verb}", verb.label).replace("{raw}", item.verbRaw);
+  return fmt(template, { verb: nameOf(verb), raw: item.verbRaw });
 }
 
 // 타이핑 수락 → 폴백 엣지가 사람이 고른 동사로 바뀐다 (by:user — 사용자 편집 항상 승).

@@ -3,6 +3,7 @@
 // 기각은 기록이다: 같은 입력이 재관측돼도 동일 제안은 다시 서지 않는다 (AC6).
 // 큐의 자리는 그래프 홈 (기본 `.ontoflow/` — 설계 결정 ⓐ, #31 지정 가능) — 동사 제안의 수명주기는 registry.ts 가
 // 정의한 것을 그대로 들고, 병합·타이핑 제안이 같은 규율의 작은 수명주기를 더한다.
+import type { ProblemCode } from "./problem-code.js";
 import type { TypingProposal } from "./collect.js";
 import type { MergeProposal } from "./normalize.js";
 import { FALLBACK_VERB_ID, observe, type Observation, type Proposal } from "./registry.js";
@@ -12,7 +13,11 @@ export const REVIEW_FILE = "review-queue.json";
 export const REVIEW_SCHEMA_VERSION = 1;
 
 export class ReviewError extends Error {
-  constructor(readonly problems: string[]) {
+  constructor(
+    readonly problems: string[],
+    /** 화면이 제 언어로 말할 재료 (ISSUE-1793) — 사용자가 고칠 수 있는 오류에만 있다. */
+    readonly codes: readonly ProblemCode[] = [],
+  ) {
     super(`검토 큐 실패:\n- ${problems.join("\n- ")}`);
     this.name = "ReviewError";
   }
@@ -78,7 +83,7 @@ export async function loadReviewQueue(io: FileIo, vaultDir: string): Promise<Rev
   try {
     parsed = JSON.parse(text);
   } catch (e) {
-    throw new ReviewError([`${REVIEW_FILE} 이 JSON 이 아니다: ${(e as Error).message}`]);
+    throw new ReviewError([`${REVIEW_FILE} 이 JSON 이 아니다: ${(e as Error).message}`], [{ code: "stateFileBroken", values: { file: REVIEW_FILE } }]);
   }
   const queue = parsed as ReviewQueue;
   if (
@@ -88,7 +93,7 @@ export async function loadReviewQueue(io: FileIo, vaultDir: string): Promise<Rev
     !Array.isArray(queue.typings) ||
     (queue.inferences !== undefined && !Array.isArray(queue.inferences))
   ) {
-    throw new ReviewError([`${REVIEW_FILE} 스키마가 맞지 않는다 (기대 ${REVIEW_SCHEMA_VERSION})`]);
+    throw new ReviewError([`${REVIEW_FILE} 스키마가 맞지 않는다 (기대 ${REVIEW_SCHEMA_VERSION})`], [{ code: "stateFileBroken", values: { file: REVIEW_FILE } }]);
   }
   return { ...queue, inferences: queue.inferences ?? [] }; // #80 이전 파일 호환 — 필드 부재 = 빈 배열
 }
@@ -204,9 +209,9 @@ export function pendingItems(queue: ReviewQueue): PendingView {
 
 function findMerge(queue: ReviewQueue, name: string, node: string): MergeItem {
   const item = queue.merges.find((m) => m.name === name && m.node === node);
-  if (!item) throw new ReviewError([`병합 제안이 없다: ${name} → ${node}`]);
+  if (!item) throw new ReviewError([`병합 제안이 없다: ${name} → ${node}`], [{ code: "alreadyDecided" }]);
   if (item.status !== "pending") {
-    throw new ReviewError([`이미 확정된 병합 제안이다 (${item.status}): ${name} → ${node}`]);
+    throw new ReviewError([`이미 확정된 병합 제안이다 (${item.status}): ${name} → ${node}`], [{ code: "alreadyDecided" }]);
   }
   return item;
 }
@@ -245,9 +250,9 @@ export function rejectMerge(
 
 function findTyping(queue: ReviewQueue, s: string, o: string, note: string): TypingItem {
   const item = queue.typings.find((t) => t.s === s && t.o === o && t.note === note);
-  if (!item) throw new ReviewError([`타이핑 제안이 없다: ${s} → ${o} (${note})`]);
+  if (!item) throw new ReviewError([`타이핑 제안이 없다: ${s} → ${o} (${note})`], [{ code: "alreadyDecided" }]);
   if (item.status !== "pending") {
-    throw new ReviewError([`이미 확정된 타이핑 제안이다 (${item.status}): ${s} → ${o}`]);
+    throw new ReviewError([`이미 확정된 타이핑 제안이다 (${item.status}): ${s} → ${o}`], [{ code: "alreadyDecided" }]);
   }
   return item;
 }
@@ -313,9 +318,9 @@ export function enqueueInferences(
 
 function findInference(queue: ReviewQueue, fingerprint: string): InferenceItem {
   const item = queue.inferences.find((i) => i.fingerprint === fingerprint);
-  if (!item) throw new ReviewError([`판정 대기 항목이 없다: ${fingerprint}`]);
+  if (!item) throw new ReviewError([`판정 대기 항목이 없다: ${fingerprint}`], [{ code: "alreadyDecided" }]);
   if (item.status !== "pending") {
-    throw new ReviewError([`이미 확정된 항목이다 (${item.status}): ${fingerprint}`]);
+    throw new ReviewError([`이미 확정된 항목이다 (${item.status}): ${fingerprint}`], [{ code: "alreadyDecided" }]);
   }
   return item;
 }

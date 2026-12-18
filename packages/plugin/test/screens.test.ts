@@ -17,8 +17,10 @@ import {
   projectionDataFor,
   saveReviewQueue,
   startInitialIndex,
+  type Verb,
 } from "../src/core.js";
 import { PLUGIN_VAULT_DIR, obsidianFileIo } from "../src/obsidian-io.js";
+import { PLUGIN_STRINGS } from "../src/strings.js";
 import { loadRegistryFile, saveRegistryFile } from "../src/registry-io.js";
 import {
   acceptMergeAction,
@@ -48,6 +50,14 @@ async function openTestVault() {
 }
 
 describe("S1 온보딩 뷰모델 (이슈 #42 AC2)", () => {
+  it("시작 전 진행 표기는 화면 로케일이 채운다 — 영어 화면에 코어의 한국어 「색인 전」이 새지 않는다", () => {
+    const ready = grantConsent(chooseVault(connectHub(emptyOnboarding())), "2026-11-01T00:00:00Z");
+    expect(onboardingView(ready).progress).toBeNull();
+    expect(onboardingView(startInitialIndex(ready, 128)).progress).toBe("0/128");
+    expect(PLUGIN_STRINGS.ko.notStartedProgress).toBe("시작 전");
+    expect(PLUGIN_STRINGS.en.notStartedProgress).not.toMatch(/[\uAC00-\uD7A3]/);
+  });
+
   it("동의 전 「색인 시작」 비활성 — 문안은 `§23` 동의문 그대로다", () => {
     const before = onboardingView(emptyOnboarding());
     expect(before.canStartIndex).toBe(false);
@@ -232,21 +242,22 @@ describe("소스 메타 원문 확정 — 재적용과 카드 닫힘 (ISSUE-856)
 describe("다듬기 추천 줄 (ISSUE-857 · Henry 판정 「힌트 한 줄」)", () => {
   const item = { s: "흡연", o: "폐암", note: "건강.md", status: "pending" as const };
   const template = "추천 「{verb}」 · 노트의 표현 「{raw}」";
+  const label = (v: Verb) => v.label;
 
   it("후보를 등록부 이름(label)으로 보이고 노트의 표현을 곁들인다", () => {
-    expect(typingHint({ ...item, suggestedVerb: "causes", verbRaw: "악화시킨다" }, SEED_REGISTRY, template)).toBe(
+    expect(typingHint({ ...item, suggestedVerb: "causes", verbRaw: "악화시킨다" }, SEED_REGISTRY, template, label)).toBe(
       "추천 「유발한다」 · 노트의 표현 「악화시킨다」",
     );
   });
 
   it("후보가 없거나 근거가 없으면 줄이 서지 않는다 — 위키링크 카드·옛 큐 파일", () => {
-    expect(typingHint(item, SEED_REGISTRY, template)).toBeNull();
-    expect(typingHint({ ...item, suggestedVerb: "causes" }, SEED_REGISTRY, template)).toBeNull();
+    expect(typingHint(item, SEED_REGISTRY, template, label)).toBeNull();
+    expect(typingHint({ ...item, suggestedVerb: "causes" }, SEED_REGISTRY, template, label)).toBeNull();
   });
 
   it("⛔ 고를 수 없는 동사는 권하지 않는다 — 등록부에서 빠진 동사·폴백", () => {
-    expect(typingHint({ ...item, suggestedVerb: "worsens", verbRaw: "악화시킨다" }, SEED_REGISTRY, template)).toBeNull();
-    expect(typingHint({ ...item, suggestedVerb: "related-to", verbRaw: "악화시킨다" }, SEED_REGISTRY, template)).toBeNull();
+    expect(typingHint({ ...item, suggestedVerb: "worsens", verbRaw: "악화시킨다" }, SEED_REGISTRY, template, label)).toBeNull();
+    expect(typingHint({ ...item, suggestedVerb: "related-to", verbRaw: "악화시킨다" }, SEED_REGISTRY, template, label)).toBeNull();
   });
 });
 

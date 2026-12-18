@@ -4,13 +4,18 @@
 // 리뷰 큐(사용자 판정 대기)와 리포트 노트뿐이고, 철회는 사용자 승인 경로만 지난다 (AC2).
 // 분해 진단(insight-breakdown.ts · ISSUE-1017)은 이 모듈의 판정(findContradictions · gapStructure)을
 // 그대로 불러 버킷으로 나눠 센다 — 화면과 진단이 같은 수를 말하는 한 자리다.
+import type { ProblemCode } from "./problem-code.js";
 import { noteName } from "./collect.js";
 import type { Registry } from "./registry.js";
 import { sourceKindOfNote } from "./tracker-paths.js";
 import { idFloorAt, resolveHome, type FileIo, type GraphStore } from "./store.js";
 
 export class ResurfaceError extends Error {
-  constructor(readonly problems: string[]) {
+  constructor(
+    readonly problems: string[],
+    /** 화면이 제 언어로 말할 재료 (ISSUE-1793) — 사용자가 고칠 수 있는 오류에만 있다. */
+    readonly codes: readonly ProblemCode[] = [],
+  ) {
     super(`재부상 판정 실패:\n- ${problems.join("\n- ")}`);
     this.name = "ResurfaceError";
   }
@@ -283,6 +288,45 @@ export function findGaps(store: GraphStore): ResurfaceFinding[] {
   return out; // 신호 순서 그대로 (ISSUE-520) — 지문 가나다 정렬이 순위를 지우던 자리
 }
 
+// ---- 발견의 꼴 (ISSUE-1793) — 화면이 제 언어로 문장을 만들 재료 ----
+
+/**
+ * `summary` 는 한국어 한 벌이고 검토함 큐에 저장된다(저장 형식 무변). 영어 화면은 그 문장을 그대로
+ * 그릴 수 없으므로 저장된 값에서 꼴과 값을 되읽는다 — 이미 큐에 선 항목도 같은 길을 탄다.
+ */
+export type FindingParts =
+  | { form: "reverse"; a: string; b: string; verb: string }
+  | { form: "opposing"; s: string; o: string; verbs: [string, string] }
+  | { form: "cycle"; path: string[] }
+  | { form: "thin"; name: string; degree: number; srcNotes: number }
+  | { form: "island"; names: string };
+
+const THIN = "공백:얇은출처:";
+const ISLAND = "공백:섬:";
+
+/** 위 판정들이 찍는 지문 · 엣지 · 요약의 역이다 — 꼴이 바뀌면 여기도 함께 바뀐다. 모르는 꼴은 null. */
+export function findingParts(f: Pick<ResurfaceFinding, "fingerprint" | "summary" | "edges">): FindingParts | null {
+  const [first, second] = f.edges;
+  if (f.fingerprint.startsWith("모순:역방향:")) {
+    return first === undefined ? null : { form: "reverse", a: first.s, b: first.o, verb: first.v };
+  }
+  if (f.fingerprint.startsWith("모순:상반:")) {
+    if (first === undefined || second === undefined) return null;
+    return { form: "opposing", s: first.s, o: first.o, verbs: [first.v, second.v] };
+  }
+  if (f.fingerprint.startsWith("모순:순환:")) {
+    return first === undefined ? null : { form: "cycle", path: [...f.edges.map((e) => e.s), first.s] };
+  }
+  if (f.fingerprint.startsWith(THIN)) {
+    const name = f.fingerprint.slice(THIN.length);
+    // 이름을 걷은 뒤에 수를 읽는다 — 이름 자체가 「연결이 N개」를 품을 수 있다.
+    const m = /연결이 (\d+)개인데 출처 노트가 (\d+)개/.exec(f.summary.slice(name.length + 2));
+    return m === null ? null : { form: "thin", name, degree: Number(m[1]), srcNotes: Number(m[2]) };
+  }
+  if (f.fingerprint.startsWith(ISLAND)) return { form: "island", names: f.fingerprint.slice(ISLAND.length) };
+  return null;
+}
+
 // ---- 첫 색인 하이라이트 (이슈 #89) — 온보딩의 끝을 「이게 네 노트에서 나왔다」로.
 // 각 갈래 최대 1건(모순·공백·의외의 연결), 산출 0 이면 빈 배열 — 화면은 절 자체를 그리지
 // 않는다(지어내기 0, AC2). 읽기뿐이다 — 정본·큐 쓰기 0 (AC4): 확정은 검토함 몫 그대로 ----
@@ -292,6 +336,10 @@ export interface FirstIndexHighlight {
   summary: string;
   /** 근거 노트 — 화면이 링크로 세운다. 섬 공백처럼 출처가 비면 빈 배열이다. */
   notes: string[];
+  /** 모순 · 공백의 원본 발견 — 화면이 제 언어로 문장을 만든다 (ISSUE-1793). */
+  finding?: ResurfaceFinding;
+  /** 의외의 연결의 개념 이름. */
+  name?: string;
 }
 
 export function firstIndexHighlights(store: GraphStore, registry: Registry): FirstIndexHighlight[] {
@@ -311,7 +359,7 @@ export function firstIndexHighlights(store: GraphStore, registry: Registry): Fir
   const contradiction = findContradictions(store, registry)[0];
   if (contradiction !== undefined) {
     const notes = [...new Set(contradiction.edges.map((e) => e.note).filter((n): n is string => n !== null))].sort();
-    out.push({ kind: "contradiction", summary: contradiction.summary, notes });
+    out.push({ kind: "contradiction", summary: contradiction.summary, notes, finding: contradiction });
   }
 
   const gap = findGaps(store)[0];
@@ -320,7 +368,7 @@ export function firstIndexHighlights(store: GraphStore, registry: Registry): Fir
     // (findGaps): 꼴이 바뀌면 여기도 같이 바뀐다.
     const members = (gap.fingerprint.split(":")[2] ?? "").split("·").filter((m) => m.length > 0);
     const notes = [...new Set(members.flatMap((m) => [...(notesOf.get(m) ?? [])]))].sort();
-    out.push({ kind: "gap", summary: gap.summary, notes });
+    out.push({ kind: "gap", summary: gap.summary, notes, finding: gap });
   }
 
   // 의외의 연결 — 서로 다른 노트를 가장 많이 잇는 노드: 잊은 연결의 재부상이 서는 자리다.
@@ -335,6 +383,7 @@ export function firstIndexHighlights(store: GraphStore, registry: Registry): Fir
       kind: "connection",
       summary: `「${best.name}」 이(가) 노트 ${best.notes.length}개를 잇고 있다 — 서로 다른 자리에 선 같은 개념이다`,
       notes: best.notes,
+      name: best.name,
     });
   }
 
@@ -401,47 +450,39 @@ export const REPORT_LIST_MAX = 20;
 /** 콘솔 열람 응답의 섹션별 상한 (ISSUE-520) — 전량(실측 150KB)을 매 열람에 싣지 않는다. */
 export const RESURFACE_VIEW_MAX = 50;
 
+/** 리포트의 문구 (ISSUE-1793) — 꼴과 상한은 여기서 정하고 문장은 부르는 화면의 카탈로그가 댄다. */
+export interface ResurfaceReportCopy {
+  title: string;
+  period: (from: string | null, to: string) => string;
+  grownHeading: string;
+  grown: (nodes: number, edges: number) => string;
+  grownTop: (names: string) => string;
+  contradictionsHeading: (n: number) => string;
+  gapsHeading: (n: number) => string;
+  more: (n: number) => string;
+  queued: (n: number) => string;
+  finding: (f: ResurfaceFinding) => string;
+}
+
 /** 할 말이 없으면 null — 빈 리포트를 만들지 않는다 (AC4). */
-export function renderResurfaceReport(input: ResurfaceReportInput): string | null {
+export function renderResurfaceReport(input: ResurfaceReportInput, copy: ResurfaceReportCopy): string | null {
   const { delta } = input;
   const nothing =
     delta.nodes === 0 && delta.edges === 0 && input.contradictions.length === 0 && input.gaps.length === 0;
   if (nothing) return null;
   const lines: string[] = [];
-  lines.push("# OntoFlow 주간 리포트");
-  lines.push("");
-  lines.push(`기간: ${input.periodFrom ?? "처음"} → ${input.periodTo}`);
-  lines.push("");
-  lines.push("## 이번 주 자란 것");
-  lines.push("");
-  lines.push(`- 새 개념 ${delta.nodes} · 새 관계 ${delta.edges}`);
-  if (delta.topNodes.length > 0) {
-    lines.push(`- 자란 자리: ${delta.topNodes.map((n) => `[[${n}]]`).join(" · ")}`);
-  }
-  if (input.contradictions.length > 0) {
-    lines.push("");
-    lines.push(`## 모순 — 확인 대기 ${input.contradictions.length}`); // 콘솔 리포트 헤딩과 한 단어 (ISSUE-368)
-    lines.push("");
-    for (const f of input.contradictions.slice(0, REPORT_LIST_MAX)) lines.push(`- ${f.summary}`);
-    if (input.contradictions.length > REPORT_LIST_MAX) {
-      lines.push(`- … 외 ${input.contradictions.length - REPORT_LIST_MAX}건`);
-    }
-  }
-  if (input.gaps.length > 0) {
-    lines.push("");
-    lines.push(`## 비어 있는 자리 ${input.gaps.length}`);
-    lines.push("");
-    for (const f of input.gaps.slice(0, REPORT_LIST_MAX)) lines.push(`- ${f.summary}`);
-    if (input.gaps.length > REPORT_LIST_MAX) {
-      lines.push(`- … 외 ${input.gaps.length - REPORT_LIST_MAX}건`);
-    }
-  }
-  lines.push("");
-  lines.push(
-    input.newlyQueued > 0
-      ? `> 검토함에 새 확인 대기 ${input.newlyQueued}건이 섰습니다 — 해소는 기계가 하지 않습니다, 판정은 당신 몫입니다.`
-      : "> 새 확인 대기는 없습니다.",
-  );
+  const section = (heading: string, findings: readonly ResurfaceFinding[]): void => {
+    if (findings.length === 0) return;
+    lines.push("", `## ${heading}`, "");
+    for (const f of findings.slice(0, REPORT_LIST_MAX)) lines.push(`- ${copy.finding(f)}`);
+    if (findings.length > REPORT_LIST_MAX) lines.push(`- ${copy.more(findings.length - REPORT_LIST_MAX)}`);
+  };
+  lines.push(`# ${copy.title}`, "", copy.period(input.periodFrom, input.periodTo), "", `## ${copy.grownHeading}`, "");
+  lines.push(`- ${copy.grown(delta.nodes, delta.edges)}`);
+  if (delta.topNodes.length > 0) lines.push(`- ${copy.grownTop(delta.topNodes.map((n) => `[[${n}]]`).join(" · "))}`);
+  section(copy.contradictionsHeading(input.contradictions.length), input.contradictions);
+  section(copy.gapsHeading(input.gaps.length), input.gaps);
+  lines.push("", `> ${copy.queued(input.newlyQueued)}`);
   return lines.join("\n");
 }
 
@@ -477,11 +518,11 @@ export async function loadResurfaceState(io: FileIo, vaultDir: string): Promise<
   try {
     parsed = JSON.parse(text);
   } catch (e) {
-    throw new ResurfaceError([`${RESURFACE_STATE_FILE} 이 JSON 이 아니다: ${(e as Error).message}`]);
+    throw new ResurfaceError([`${RESURFACE_STATE_FILE} 이 JSON 이 아니다: ${(e as Error).message}`], [{ code: "stateFileBroken", values: { file: RESURFACE_STATE_FILE } }]);
   }
   const state = parsed as ResurfaceState;
   if (state?.schema !== RESURFACE_SCHEMA_VERSION) {
-    throw new ResurfaceError([`${RESURFACE_STATE_FILE} 스키마가 맞지 않는다 (기대 ${RESURFACE_SCHEMA_VERSION})`]);
+    throw new ResurfaceError([`${RESURFACE_STATE_FILE} 스키마가 맞지 않는다 (기대 ${RESURFACE_SCHEMA_VERSION})`], [{ code: "stateFileBroken", values: { file: RESURFACE_STATE_FILE } }]);
   }
   return state;
 }

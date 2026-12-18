@@ -3,6 +3,7 @@
 // 왜 파일이 아니라 번들인가: 옵시디언 커뮤니티 설치기는 릴리스의 main.js·manifest.json·
 // styles.css 만 내려받는다 — 플러그인 디렉터리에 wasm 파일을 기대하는 코드는 마켓 설치본에서
 // 반드시 깨진다. 원격 당겨오기(CDN)는 개발자 정책의 원격 코드 금지에 걸린다. 남는 길은 내장뿐이다.
+import { PluginError } from "./plugin-error.js";
 import { base64ToArrayBuffer } from "obsidian";
 import { configureSqlJs } from "./core.js";
 
@@ -16,7 +17,7 @@ declare const __ONTOFLOW_SQL_WASM_BASE64__: string;
  */
 export function sqlWasmBinary(): ArrayBuffer {
   if (typeof __ONTOFLOW_SQL_WASM_BASE64__ !== "string" || __ONTOFLOW_SQL_WASM_BASE64__ === "") {
-    throw new Error("sql.js wasm 이 번들에 심기지 않았다 — esbuild.config.mjs 의 define 계약 위반");
+    throw new PluginError("sql.js wasm 이 번들에 심기지 않았다 — esbuild.config.mjs 의 define 계약 위반");
   }
   return base64ToArrayBuffer(__ONTOFLOW_SQL_WASM_BASE64__);
 }

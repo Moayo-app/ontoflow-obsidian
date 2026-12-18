@@ -3,19 +3,19 @@
 // 사본이다(등록부의 자리는 사용자 PG — sync.ts loadPgCanonical · ISSUE-937: 옛 「정본은 이 파일」은 #63 이전의 말).
 import {
   REGISTRY_FILE,
-  StoreError,
   parseRegistry,
   resolveHome,
   serializeRegistry,
   type FileIo,
   type Registry,
 } from "./core.js";
+import { PluginError } from "./plugin-error.js";
 
 export async function loadRegistryFile(io: FileIo, vaultDir: string): Promise<Registry> {
   const home = await resolveHome(io, vaultDir);
   const text = await io.readText(`${home.dir}/${REGISTRY_FILE}`);
   if (text === null) {
-    throw new StoreError([`등록부가 없다: ${home.dir}/${REGISTRY_FILE} — openVault 가 먼저다`]);
+    throw new PluginError(`등록부가 없다: ${home.dir}/${REGISTRY_FILE} — openVault 가 먼저다`, [{ code: "registryMissing" }]);
   }
   return parseRegistry(text);
 }
