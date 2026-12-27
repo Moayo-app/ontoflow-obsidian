@@ -103,3 +103,9 @@ export const PERSONAL_REPO_FORGOTTEN = "이 저장소를 연결에서 빼고 가
 export function othersSkippedNotice(count: number): string {
   return `다른 사람이 쓴 글 ${count}건은 건너뜀`;
 }
+
+/** 위 줄의 역 (ISSUE-1797) — 화면이 제 언어로 말할 건수. 그 줄이 아니면 null. */
+export function othersSkippedCount(notice: string): number | null {
+  const m = /^다른 사람이 쓴 글 (\d+)건은 건너뜀$/.exec(notice);
+  return m === null ? null : Number(m[1]);
+}

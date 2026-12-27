@@ -16,8 +16,9 @@
     "@electric-sql/pglite": "^0.5.16",
     "@types/node": "^26.6.6",
     "@types/sql.js": "^1.4.11",
-    "fast-xml-parser": "^4.5.0",
+    "fast-xml-parser": "^5.12.1",
     "typescript": "^5.7.2",
-    "vitest": "^2.1.8"
+    "vite": "^7.3.8",
+    "vitest": "^4.1.12"
   }
 }

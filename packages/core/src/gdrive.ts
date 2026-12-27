@@ -97,7 +97,8 @@ export interface GDriveIngestClient {
   /** Google Docs 본문 export — markdown 경유. */
   exportDoc(fileId: string): Promise<string>;
   /** md·txt 파일 직수 (alt=media). */
-  downloadText(fileId: string): Promise<string>;
+  /** `null` = 원본이 상한을 넘었다 — 건너뛴 수로 간다. */
+  downloadText(fileId: string): Promise<string | null>;
   /** changes API 커서 발급 — 최초 수집의 기준점. */
   getStartPageToken(): Promise<string>;
   /** 커서 이후 변경 페이지 — 계정 단위 유무 판정에 쓴다. */
@@ -364,7 +365,12 @@ export async function pullGDriveChanges(
           }
           body = text;
         } else {
-          body = kind === "doc" ? await client.exportDoc(entry.id) : await client.downloadText(entry.id);
+          const text = kind === "doc" ? await client.exportDoc(entry.id) : await client.downloadText(entry.id);
+          if (text === null) {
+            skippedBinaries += 1;
+            continue;
+          }
+          body = text;
         }
         if (kind === "doc" && isGdocsMachineExport(body)) {
           // 우리가 쓴 동기화 문서 (ISSUE-1282 AC4) — 머리 문단 마커를 frontmatter 마커로 접어 작성·댓글 합성 없이

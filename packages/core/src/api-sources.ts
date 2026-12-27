@@ -110,7 +110,7 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
     reader: (doc) => oneNotePulledReader(doc as Parameters<typeof oneNotePulledReader>[0]),
   },
   notion: {
-    known: (state, id) => notionKnownStatsOf(state, id),
+    known: (state, id) => sourceKnownStats(state, id),
     reader: (doc, state, id) => notionPulledReader(doc as Parameters<typeof notionPulledReader>[0], state, id),
   },
   evernote: {
@@ -211,6 +211,8 @@ export interface ApiSourceCollectOptions {
   tableChoices?: Record<string, Record<string, unknown>>;
   /** 선택이 바뀌어 이번에 다시 읽을 표의 파일 id (AC3) — 스탯이 같아도 읽는다. */
   tableRefresh?: string[];
+  /** 첫 단계만 읽은 Notion 페이지를 다시 읽는다 (ISSUE-2002) — 그 추출을 무료로 세는 호출자(허브 가져오기)만 켠다. */
+  notionReread?: boolean;
 }
 
 /**
@@ -245,6 +247,8 @@ export async function collectApiSource(
   states.sources[sourceId] = state;
   // 전체 대조 바닥 (ISSUE-1142) — 수정 시각 커서 소스가 지름길로만 연속 N회 닫혔으면 이번은 커서 없이 묻는다.
   if (TIMESTAMP_CURSOR_KINDS.has(kind) && (state.cursorSkips ?? 0) >= CURSOR_FULL_RECONCILE_EVERY) delete state.cursor;
+  // 새로 받은 원문이 있으면 커서 없이 전체를 대조한다 (ISSUE-2008) — 새로 받은 뒤 원본에서 지워진 글은 커서 질의에 잡히지 않는다.
+  if (state.fresh !== undefined) delete state.cursor;
   // 어느 대상의 것인지 모르는 커서는 보내지 않는다 (ISSUE-1372) — 전체 목록을 한 번 걷는다.
   if (CURSOR_KINDS.has(kind) && state.cursorTarget === undefined) delete state.cursor;
   // 걷힌 적이 있는 연결 (ISSUE-1228) — known 에 표지를 얹는다: 당김이 같은 답을 오류가 아니라 빈 전량으로 접는다.
@@ -258,7 +262,7 @@ export async function collectApiSource(
   const tableStatsKnown = { ...(state.tables ?? {}) };
   for (const id of refresh) delete tableStatsKnown[id];
   if (refresh.length > 0) delete state.cursor;
-  const baseStats = adapter.known(state, sourceId);
+  const baseStats = kind === "notion" && options.notionReread === true ? notionKnownStatsOf(state, sourceId) : adapter.known(state, sourceId);
   const knownStats =
     takesTables && typeof baseStats === "object" && baseStats !== null
       ? { ...baseStats, tables: tableStatsKnown, ...(options.tableChoices === undefined ? {} : { tableChoices: options.tableChoices }) }
@@ -274,6 +278,12 @@ export async function collectApiSource(
   const nextCursor = CURSOR_KINDS.has(kind) && typeof target === "string" ? (doc as { cursor?: unknown }).cursor : undefined;
   if (typeof target === "string") state.cursorTarget = target;
   else delete state.cursorTarget;
+  // 사본의 표지 (ISSUE-2006) — 답이 온 당김만 여기 닿는다: 실패한 당김은 옛 표지를 남겨 새 연결이 옛 사본을 읽지 못한다.
+  const copiesOf = (doc as { copiesOf?: unknown }).copiesOf;
+  const remarked = state.copiesOf !== copiesOf;
+  if (typeof copiesOf === "string") state.copiesOf = copiesOf;
+  else delete state.copiesOf;
+  delete state.fresh; // 이번 대조가 더 새것이다 (ISSUE-2008) — 「바뀐 것 없음」도 마지막 가져오기와 같다는 답이다
   // 무변 묶음 (증분의 싼 문 — ISSUE-482 에서 공통화): reader 는 무변을 명시 거부하므로(빈 목록
   // = 전체 삭제 오판 방지) 여기서 변경 0 으로 닫는다 — 파일 상태 무변, reconcile 비진입.
   // 커서는 여기서도 쓴다 (ISSUE-1142): Drive·Dropbox 는 무변 응답이 **새** 커서를 싣고 온다.
@@ -282,8 +292,8 @@ export async function collectApiSource(
     if (CURSOR_KINDS.has(kind)) {
       if (typeof nextCursor === "string") state.cursor = nextCursor;
       state.cursorSkips = (state.cursorSkips ?? 0) + 1;
-      await saveSourceStates(io, vaultDir, states);
     }
+    if (CURSOR_KINDS.has(kind) || remarked) await saveSourceStates(io, vaultDir, states);
     return { changes: [], skipped: 0 };
   }
   // 건너뛴 수는 어댑터가 센 값이다 — 가진 어댑터만(Drive·Dropbox) 싣는다.

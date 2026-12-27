@@ -52,6 +52,17 @@ export interface CollectState {
   /** 커서를 준 대상의 표지 (ISSUE-1372) — 허브가 만든 값을 그대로 돌려준다. 이것이 없는 커서는 쓰지 않는다. */
   cursorTarget?: string;
   /**
+   * 이 사본을 준 **본인 연결**의 표지 (ISSUE-2006) — 허브 가져오기가 적는다. 원격 MCP 의 원문 찾기는 지금 연결의 표지와 같은
+   * 소스만 읽는다. 없으면 관리자 연결로 받았거나 어느 연결의 것인지 모르는 사본이다.
+   */
+  copiesOf?: string;
+  /**
+   * 마지막 가져오기 뒤에 새로 받은 원문 (ISSUE-2008) — `files` 와 다른 것만 든다. ⛔ `files` 에 섞지 않는다: 그것은 「추출까지 끝난
+   * 본문」이라, 거기 적으면 다음 가져오기가 바뀐 것이 없다고 읽어 그래프에 영영 반영되지 않는다. 원문 찾기만 이것을 먼저 읽고,
+   * 소스를 다시 대조한 가져오기가 지운다.
+   */
+  fresh?: FreshCopies;
+  /**
    * 접근권을 잃어 걷힌 연결 (ISSUE-1228) — 원본이 「토큰은 살아 있는데 가져올 대상이 안 보인다」로 답해
    * 그 유래를 걷은 뒤다. 다음 당김의 known 에 실려, 같은 답을 「첫 수집 · 경로 오타」(오류)가 아니라
    * 「여전히 못 들어간다」(빈 전량 · 조용히 넘김)로 가르게 한다. 대상이 다시 보이는 당김이 지운다.
@@ -62,6 +73,20 @@ export interface CollectState {
    * 없으면 「아직 표를 받아 본 적 없는 장부」다 — 첫 당김이 커서 지름길 없이 전체를 걷는다.
    */
   tables?: Record<string, number>;
+  /**
+   * 안쪽 블록까지 읽은 Notion 페이지 — 페이지 id → 그때의 수정 시각. 없거나 시각이 다르면 첫 단계만 읽은 본문이라 한 번 다시 읽는다.
+   * 파일 스탯에 섞지 않는다: 이 칸을 모르는 옛 허브로 되돌려도 수집이 그대로 돈다.
+   */
+  nestedRead?: Record<string, number>;
+  /** 수정되지 않았는데 우리가 다시 읽은 Notion 페이지 — 페이지 id → 수정 시각 (ISSUE-2002). 그 판의 추출은 크레딧이 0 이다. */
+  nestedReread?: Record<string, number>;
+}
+
+/** 새로 받은 글 하나 — 본문이 없으면 `files` 의 것과 같다(고친 시각만 다르다). `gone` 은 원본에서 사라졌거나 더는 볼 수 없는 글이다. */
+export type FreshCopy = { mtime: number; size: number; body?: string } | { gone: true };
+
+export interface FreshCopies extends Pick<CollectState, "cursor" | "cursorSkips" | "cursorTarget"> {
+  files: Record<string, FreshCopy>;
 }
 
 export interface TypingProposal {

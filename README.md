@@ -67,8 +67,8 @@ After you connect, the plugin talks only to:
 | Where | What | When |
 | --- | --- | --- |
 | Moayo hub (the address you enter in settings) | Note content to extract, structured results | During indexing and collection. The hub keeps zero content (zero retention) |
-| Your BYO endpoint (the address you enter) | Note content to extract | Only if you configure BYO. In this mode note content never leaves your machine |
-| Your own PostgreSQL (via the hub) | Your graph database | Only if you choose `pg` as your database |
+| Your BYO endpoint (the address you enter) | Note content to extract | Only if you configure BYO. In this mode note content goes only to this address, not to the OntoFlow server |
+| Your own PostgreSQL or workspace database (via the hub) | Your graph database, including the lines that contain a link (up to 160 characters each) | Only if you choose `pg` as your database or select a workspace |
 
 - **Account**: ontology extraction (indexing and collection) requires a hub
   account. A free plan is available with no time limit. Everything listed under

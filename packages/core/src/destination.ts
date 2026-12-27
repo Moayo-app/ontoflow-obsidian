@@ -28,5 +28,6 @@ export type Destination =
   | "clickup"
   | "teams"
   | "slack"
+  | "webhook"
   | "github"
   | "atlassian";

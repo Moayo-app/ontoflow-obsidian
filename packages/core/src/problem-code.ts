@@ -35,3 +35,45 @@ export interface ProblemCode<Name extends string = ProblemCodeName> {
   code: Name;
   values?: Readonly<Record<string, string>>;
 }
+
+// ---- 서버 거절의 안정 키 (ISSUE-1797) — 응답은 한국어 `problems` 를 그대로 싣고, 그 옆에 키와 값을 더한다. ----
+
+/** 거절 한 줄의 키 — 값이 없으면 낱말 하나, 있으면 문장에 끼울 값(이름 · 개수)을 함께 든다. 빈 문자열은 「키 없음」이다. */
+export type ProblemKey = string | ProblemCode<string>;
+
+/** 응답에 싣는 꼴 — `codes` 와 `values` 는 `problems` 와 같은 길이다. `values` 는 끼울 값이 하나라도 있을 때만 선다. */
+export interface ProblemFields {
+  codes?: string[];
+  values?: (Readonly<Record<string, string>> | null)[];
+}
+
+export function problemFields(keys: unknown): ProblemFields {
+  if (!Array.isArray(keys) || keys.length === 0) return {};
+  const list = keys as ProblemKey[];
+  const codes = list.map((k) => (typeof k === "string" ? k : k.code));
+  if (codes.every((c) => c === "")) return {};
+  const values = list.map((k) => (typeof k === "string" ? null : (k.values ?? null)));
+  return { codes, ...(values.some((v) => v !== null) ? { values } : {}) };
+}
+
+/** 응답의 `codes` · `values` 를 키로 되읽는다 — 되돌이 호출이 키를 잃지 않게. 길이가 어긋나면 키가 없는 것으로 본다. */
+export function problemKeysOf(doc: { problems?: unknown; codes?: unknown; values?: unknown }): ProblemKey[] {
+  const { problems, codes, values } = doc;
+  if (!Array.isArray(problems) || !Array.isArray(codes) || codes.length !== problems.length) return [];
+  return codes.map((code, i) => {
+    const v: unknown = Array.isArray(values) ? values[i] : null;
+    const name = typeof code === "string" ? code : "";
+    return typeof v === "object" && v !== null ? { code: name, values: v as Record<string, string> } : name;
+  });
+}
+
+/** 여러 문제를 모아 한 번에 던지는 자리의 나란한 두 배열. */
+export class ProblemList {
+  readonly problems: string[] = [];
+  readonly codes: ProblemKey[] = [];
+
+  add(text: string, key: ProblemKey = ""): void {
+    this.problems.push(text);
+    this.codes.push(key);
+  }
+}

@@ -13,7 +13,9 @@ import type {
   ProblemCode,
   Registry,
   ReindexNote,
+  ProblemKey,
 } from "./core.js";
+import { problemKeysOf } from "./core.js";
 import type { PluginProblemCode } from "./plugin-error.js";
 import type { CanonicalMode } from "./settings.js";
 
@@ -23,9 +25,10 @@ export class HubClientError extends Error {
     readonly problems: string[],
     /**
      * 화면이 제 언어로 말할 재료 (ISSUE-1793). `codes` 는 서버에 닿기 전에 이 기기가 세운 오류이고,
+     * `serverKeys` 는 서버가 사유 옆에 실은 안정 키이고(ISSUE-1797 — `problems` 와 같은 길이, 옛 서버면 빈 배열),
      * `hold` 는 서버가 실은 「크레딧이 다해 기다린다」 표시다 — 같은 402 라도 결제 문제와 할 일이 다르다.
      */
-    readonly detail: { hold?: boolean; codes?: readonly ProblemCode<PluginProblemCode>[] } = {},
+    readonly detail: { hold?: boolean; codes?: readonly ProblemCode<PluginProblemCode>[]; serverKeys?: readonly ProblemKey[] } = {},
   ) {
     super(`허브 호출 실패 (HTTP ${status}):\n- ${problems.join("\n- ")}`);
     this.name = "HubClientError";
@@ -172,18 +175,20 @@ export function hubClient(
       // 오류는 상태와 problems 만 나른다 — 토큰·응답 원문의 되비침 0 (AC5).
       let problems = [`허브가 ${res.status} 로 거절했다`];
       let hold = false;
+      let serverKeys: readonly ProblemKey[] = [];
       let codes: readonly ProblemCode<PluginProblemCode>[] = [{ code: "serverRefused", values: { status: String(res.status) } }];
       try {
-        const doc = JSON.parse(text) as { problems?: unknown; hold?: unknown };
+        const doc = JSON.parse(text) as { problems?: unknown; hold?: unknown; codes?: unknown; values?: unknown };
         hold = doc.hold === true;
         if (Array.isArray(doc.problems) && doc.problems.every((p): p is string => typeof p === "string")) {
           problems = doc.problems;
+          serverKeys = problemKeysOf(doc);
           codes = []; // 서버가 사유를 말했다 — 화면은 그 사유나 상태로 말한다
         }
       } catch {
         // 본문이 JSON 이 아니면 상태만 — 원문은 싣지 않는다
       }
-      throw new HubClientError(res.status, problems, { hold, codes });
+      throw new HubClientError(res.status, problems, { hold, codes, serverKeys });
     }
     return JSON.parse(text) as T;
   };

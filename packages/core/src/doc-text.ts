@@ -21,6 +21,7 @@
 //    [#679](https://github.com/Moayo-app/OntoFlow/issues/679) 로 갈랐고, 그쪽이 `openZip` 을
 //    그대로 재사용한다(그래서 export 다).
 import { sourceFormatOf, type SourceFormat } from "./formats.js";
+import { decodeTableText } from "./table-source.js";
 
 // ---- zip 읽기 — 외부 라이브러리 0 (#679 가 재사용한다) ----
 
@@ -81,6 +82,14 @@ export function openZip(bytes: Uint8Array): ZipFiles {
     p += 46 + nameLen + extraLen + commentLen;
   }
 
+  // 푼 크기의 상한 — 파일 상한(10 MB)은 **압축된** 크기라 그것만으로는 몇 KB 가 몇 GB 로 풀린다. 항목마다가 아니라
+  // 이 zip 전체가 한 예산을 나눠 쓴다(항목 여럿이 같은 바이트를 가리킬 수 있다). 적힌 크기는 믿지 않는다.
+  let budget = 64 * 1024 * 1024;
+  const spend = (n: number): void => {
+    budget -= n;
+    if (budget < 0) throw new Error("압축을 푼 크기가 너무 큽니다.");
+  };
+
   async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
     const source = new ReadableStream<BufferSource>({
       start(c) {
@@ -97,6 +106,12 @@ export function openZip(bytes: Uint8Array): ZipFiles {
       const next = await reader.read();
       if (next.done) break;
       const chunk = next.value as Uint8Array;
+      try {
+        spend(chunk.length);
+      } catch (e) {
+        await reader.cancel().catch(() => undefined); // 남은 압축분을 더 풀지 않는다
+        throw e;
+      }
       chunks.push(chunk);
       total += chunk.length;
     }
@@ -119,7 +134,10 @@ export function openZip(bytes: Uint8Array): ZipFiles {
       if (u32(lo) !== 0x04034b50) throw new Error("zip 항목 머리가 깨졌습니다.");
       const at = lo + 30 + u16(lo + 26) + u16(lo + 28);
       const raw = bytes.subarray(at, at + rec.csize);
-      if (rec.method === 0) return raw; // stored — 그대로다
+      if (rec.method === 0) {
+        spend(raw.length);
+        return raw; // stored — 그대로다
+      }
       if (rec.method !== 8) throw new Error(`지원하지 않는 zip 압축 방식입니다 (${String(rec.method)}).`);
       return inflateRaw(raw);
     },
@@ -145,25 +163,30 @@ export function xmlParagraphs(xml: string, textTag: string, paraTag: string): st
       if (body === "quot") return '"';
       if (body === "apos") return "'";
       const code = body.charAt(1) === "x" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : whole;
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
     });
 
   const out: string[] = [];
   let buf = "";
   const flush = (): void => {
-    const line = buf.replace(/[ \t]+$/, "");
+    // 정규식(`[ \t]+$`)은 빈칸이 길게 이어지면 길이의 제곱으로 느려진다 — 뒤에서 센다.
+    let end = buf.length;
+    while (end > 0 && (buf[end - 1] === " " || buf[end - 1] === "\t")) end--;
+    const line = buf.slice(0, end);
     if (line.trim() !== "") out.push(line);
     buf = "";
   };
 
-  const tags = /<[^>]*>/g;
+  // `/<[^>]*>/g` 가 아니라 indexOf 다 — 닫히지 않는 `<` 가 이어지면 정규식은 길이의 제곱으로 느려져 허브를 멈춘다.
   let depth = 0;
   let cursor = 0;
-  let m: RegExpExecArray | null;
-  while ((m = tags.exec(xml)) !== null) {
-    if (depth > 0) buf += decode(xml.slice(cursor, m.index));
-    cursor = tags.lastIndex;
-    const tag = m[0];
+  for (;;) {
+    const open = xml.indexOf("<", cursor);
+    const close = open < 0 ? -1 : xml.indexOf(">", open);
+    if (close < 0) break;
+    if (depth > 0) buf += decode(xml.slice(cursor, open));
+    cursor = close + 1;
+    const tag = xml.slice(open, cursor);
     const closing = tag.charAt(1) === "/";
     const name = (tag.slice(closing ? 2 : 1).split(/[\s/>]/)[0] ?? "").trim();
     if (name === textTag) {
@@ -219,13 +242,98 @@ export async function zipDocText(format: SourceFormat, bytes: Uint8Array): Promi
   throw new Error(`zip 문서가 아닙니다 (${format}).`);
 }
 
+// ---- 자막 — vtt · srt (ISSUE-2014) ----
+
+/**
+ * 자막 → 말한 내용. 시각 · 번호 · 꾸밈 표시는 버리고, 말한 사람은 「이름: 내용」으로 남긴다.
+ *
+ * - 같은 사람이 이어서 한 말은 한 문단이다. 길어지면 나누고 이름을 다시 적는다 — 줄 하나가 추출 예산을 넘으면 그 노트는
+ *   영구 보류가 된다(`hub.ts` 의 `splitBody`).
+ * - 이름이 없는 말은 앞사람의 것으로 넘겨짚지 않는다. 이름 없는 문단으로 둔다.
+ * - 두 줄이 겹쳐 흐르는 자동 자막은 앞 자막의 끝줄을 되풀이한다. 이름이 없는 자막에서만 그 줄을 뺀다.
+ *
+ * ⚠️ 콘솔이 이 함수를 글자 그대로 싣는다 — 모듈 스코프 상수를 참조하지 않는다.
+ */
+export function captionText(raw: string): string {
+  const text = raw.replace(/\r\n?/g, "\n");
+  const isVtt = /^\s*WEBVTT/.test(text);
+  const timing = /^\s*(?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3}\s*-->/;
+  const clean = (s: string): string =>
+    s
+      .replace(/<\/?(?:c|i|b|u|v|s|ruby|rt|lang|font)(?:[.\s][^>]*)?>|<\d+:[\d:.]+>|\{\\[^}]*\}/gi, "")
+      .replace(/&nbsp;/g, " ")
+      .replace(/&(?:lrm|rlm);/g, "")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, "&")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  // 자막 하나 = 시각 줄 다음부터 빈 줄까지. 시각 줄 앞의 것(번호 · 이름표 · 머리말)은 버린다.
+  const cues: string[][] = [];
+  for (const block of text.split(/\n{2,}/)) {
+    let cue: string[] | null = null;
+    for (const line of block.split("\n")) {
+      if (timing.test(line)) {
+        // 빈 줄 없이 이어 붙은 srt — 앞 자막 끝에 딸려 온 다음 번호를 뗀다.
+        if (cue !== null && /^\s*\d+\s*$/.test(cue[cue.length - 1] ?? "")) cue.pop();
+        cue = [];
+        cues.push(cue);
+      } else if (cue !== null) cue.push(line);
+    }
+    // srt 의 말 가운데에 빈 줄이 있는 꼴 — 버리지 않고 앞 자막에 잇는다. vtt 에서는 주석과 꾸밈 정의다.
+    if (cue === null && !isVtt) cues[cues.length - 1]?.push(...block.split("\n"));
+  }
+
+  const paragraphs: { who: string; said: string }[] = [];
+  const add = (who: string, said: string): void => {
+    if (said === "") return;
+    const last = paragraphs[paragraphs.length - 1];
+    const full = last !== undefined && last.said.length >= (/[.!?。…]$/.test(last.said) ? 600 : 1200);
+    if (last !== undefined && last.who === who && !full) last.said += ` ${said}`;
+    else paragraphs.push({ who, said });
+  };
+
+  let before: string[] = [];
+  for (const cue of cues) {
+    const joined = cue.join("\n");
+    if (/<v[.\s]/i.test(joined)) {
+      before = [];
+      for (const part of joined.split(/(?=<v[.\s])/i)) {
+        const voice = /^<v(?:\.[^\s>]*)?\s+([^>]+)>/i.exec(part);
+        add(voice === null ? "" : clean(voice[1] ?? ""), clean(part));
+      }
+      continue;
+    }
+    const lines = cue.map(clean).filter((line) => line !== "");
+    const named = /^([^:：]{1,40})[:：]\s+(.+)$/.exec(lines.join(" "));
+    if (named !== null) {
+      before = [];
+      add((named[1] ?? "").trim(), named[2] ?? "");
+      continue;
+    }
+    let repeated = Math.min(before.length, lines.length);
+    while (repeated > 0 && lines.slice(0, repeated).join("\n") !== before.slice(-repeated).join("\n")) repeated--;
+    add("", lines.slice(repeated).join(" "));
+    if (lines.length > 0) before = lines;
+  }
+  return paragraphs.map((p) => (p.who === "" ? p.said : `${p.who}: ${p.said}`)).join("\n\n");
+}
+
 // ---- PDF — 파서는 주입받는다 (코어 의존 0) ----
 
-/** 주입되는 PDF 파서의 최소 표면 — `unpdf` 의 `extractText` 가 이 꼴이다. */
+/** 주입되는 PDF 파서의 최소 표면 — `unpdf` 의 `extractText` 가 이 꼴이다. 쪽마다 따로 받는다 (ISSUE-2004). */
 export interface PdfTextReader {
-  extractText(data: Uint8Array, options: { mergePages: true }): Promise<{ totalPages: number; text: string }>;
+  extractText(data: Uint8Array, options: { mergePages: false }): Promise<{ totalPages: number; text: string[] }>;
 }
 export type PdfLoader = () => Promise<PdfTextReader>;
+/**
+ * 글자가 없는 쪽을 글자 인식으로 읽는 손 (ISSUE-2029) — 쪽 번호(1부터)를 받아 같은 차례로 답한다. 읽지 못한 쪽은 null.
+ * 콘솔만 꽂는다: 사용자가 켰을 때만이고, 서버의 읽는 길(Dropbox · OneDrive)은 지금처럼 쪽 번호만 알린다.
+ */
+export type ScanPages = (bytes: Uint8Array, pages: readonly number[]) => Promise<readonly (string | null)[]>;
 
 /**
  * 왜 건너뛰었나 — 건수를 **이유별로** 세기 위한 값이다(「그냥 안 됐다」로 뭉치지 않는다).
@@ -241,13 +349,20 @@ export type DocTextReason = "ok" | "unsupported" | "no-text" | "no-reader" | "fa
 export interface DocTextResult {
   text: string | null;
   reason: DocTextReason;
+  /**
+   * 글자를 찾지 못한 PDF 쪽 번호(1부터 · ISSUE-2004) — 다른 쪽에 글자가 있어 `ok` 일 때만 싣는다. 스캔한 쪽인지
+   * 빈 쪽인지는 가르지 않는다: 그림을 세는 파서 함수는 이미지 해독기를 함께 불러와 브라우저 번들이 커진다.
+   */
+  emptyPages?: number[];
+  /** 글자 인식으로 읽은 쪽의 수 (ISSUE-2029) — 있을 때만 싣는다. 숫자가 틀릴 수 있어 화면이 대조하라고 알린다. */
+  scannedPages?: number;
 }
 
 /**
  * 파일 하나 → 노트 본문. 이름으로 형식을 가리고(`formats.ts` 한 자리) 형식별로 뽑는다.
  * 던지지 않는다 — 폴더 하나에 수백 개가 들어오는 자리라 한 장의 실패가 전체를 멈추면 안 된다.
  */
-export async function docTextOf(name: string, bytes: Uint8Array, loadPdf?: PdfLoader | null): Promise<DocTextResult> {
+export async function docTextOf(name: string, bytes: Uint8Array, loadPdf?: PdfLoader | null, scanPages?: ScanPages | null): Promise<DocTextResult> {
   const format = sourceFormatOf(name);
   const done = (text: string): DocTextResult => (text.trim() === "" ? { text: null, reason: "no-text" } : { text, reason: "ok" });
   try {
@@ -261,13 +376,83 @@ export async function docTextOf(name: string, bytes: Uint8Array, loadPdf?: PdfLo
     if (format === "pdf") {
       if (loadPdf === undefined || loadPdf === null) return { text: null, reason: "no-reader" };
       const pdf = await loadPdf();
-      const got = await pdf.extractText(bytes, { mergePages: true });
-      // 스캔본은 텍스트 레이어가 없어 빈 문자열이 온다 — 그 길은 `no-text` 다(OCR 비채택).
-      return done(got.text);
+      // 파서가 넘겨받은 바이트를 가져가 비울 수 있다 — 글자 인식이 다시 읽을 사본은 켰을 때만 둔다.
+      const copy = scanPages === undefined || scanPages === null ? null : bytes.slice();
+      const pages = [...(await pdf.extractText(bytes, { mergePages: false })).text];
+      let scannedPages = 0;
+      const blank = pages.flatMap((page, i) => (page.trim() === "" ? [i + 1] : []));
+      if (copy !== null && scanPages !== undefined && scanPages !== null && blank.length > 0) {
+        // 글자 인식이 통째로 실패해도 글자가 있던 쪽은 남긴다 — 읽지 못한 쪽은 `emptyPages` 로 알린다.
+        const read = await scanPages(copy, blank).catch(() => []);
+        for (const [i, page] of blank.entries()) {
+          const text = read[i];
+          if (typeof text !== "string" || text.trim() === "") continue;
+          pages[page - 1] = text;
+          scannedPages++;
+        }
+      }
+      // 쪽을 합치는 법은 `unpdf` 의 `mergePages: true` 와 같다 — 이미 들어온 PDF 노트의 본문이 달라지지 않게.
+      const merged = done(
+        pages.join("\n").replace(/[^\S\n]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{3,}/g, "\n\n"),
+      );
+      // 스캔본은 텍스트 레이어가 없어 빈 문자열이 온다 — 글자 인식을 켜지 않았거나 읽지 못했으면 `no-text` 다.
+      if (merged.text === null) return merged;
+      const emptyPages = pages.flatMap((page, i) => (page.trim() === "" ? [i + 1] : []));
+      return { ...merged, ...(emptyPages.length === 0 ? {} : { emptyPages }), ...(scannedPages === 0 ? {} : { scannedPages }) };
+    }
+    if (format === "caption") {
+      const raw = decodeTableText(bytes); // UTF-8, 아니면 EUC-KR — 한국어 srt 에 아직 흔하다
+      return raw.includes("�") ? { text: null, reason: "failed" } : done(captionText(raw));
     }
     return { text: null, reason: "unsupported" };
   } catch {
     // 이유는 나르지 않는다 — 파일 이름·내용이 로그에 앉지 않게 (저장하지 않음 규율).
     return { text: null, reason: "failed" };
   }
+}
+
+// ---- 글자를 찾지 못한 쪽의 안내 (ISSUE-2004) ----
+
+/** 글자를 찾지 못한 쪽이 있는 PDF 하나. */
+export interface PdfEmptyPages {
+  title: string;
+  pages: readonly number[];
+}
+
+/**
+ * 「계약서 (3, 7–9) · 보고서 (2)」 — 말이 없는 꼴이라 두 언어가 같이 쓴다. 파일 3개 · 파일마다 묶음 5개까지 적고
+ * 넘치면 「…」을 붙인다. ⚠️ 콘솔이 이 함수를 글자 그대로 싣는다 — 모듈 스코프 상수를 참조하지 않는다.
+ */
+export function pdfEmptyPagesList(files: readonly PdfEmptyPages[]): string {
+  const shown = files.slice(0, 3).map((file) => {
+    const runs: [number, number][] = [];
+    for (const page of file.pages) {
+      const last = runs[runs.length - 1];
+      if (last !== undefined && last[1] === page - 1) last[1] = page;
+      else runs.push([page, page]);
+    }
+    const spans = runs.slice(0, 5).map(([from, to]) => (from === to ? String(from) : `${String(from)}–${String(to)}`));
+    if (runs.length > 5) spans.push("…");
+    return `${file.title} (${spans.join(", ")})`;
+  });
+  if (files.length > 3) shown.push("…");
+  return shown.join(" · ");
+}
+
+const EMPTY_PAGES_HEAD = "PDF ";
+const EMPTY_PAGES_MID = "개에 글자를 찾지 못한 페이지가 있습니다. 파일과 페이지 번호: ";
+const EMPTY_PAGES_TAIL =
+  ". 해당 페이지의 내용은 가져오지 못했습니다. 스캔한 페이지라면 글자 인식(OCR)을 거친 PDF로 바꿔 주세요. 빈 페이지라면 그대로 두셔도 됩니다.";
+
+/** 가져오기 결과에 덧붙이는 한 줄 — 소스마다 한 줄이다. 파일이 없으면 부르지 않는다. */
+export function pdfEmptyPagesNotice(files: readonly PdfEmptyPages[]): string {
+  return EMPTY_PAGES_HEAD + String(files.length) + EMPTY_PAGES_MID + pdfEmptyPagesList(files) + EMPTY_PAGES_TAIL;
+}
+
+/** 위 줄의 역 — 영어 화면이 제 말로 할 재료. 그 줄이 아니면 null. */
+export function pdfEmptyPagesOf(notice: string): { n: string; list: string } | null {
+  if (!notice.startsWith(EMPTY_PAGES_HEAD) || !notice.endsWith(EMPTY_PAGES_TAIL)) return null;
+  const body = notice.slice(EMPTY_PAGES_HEAD.length, -EMPTY_PAGES_TAIL.length);
+  const cut = body.indexOf(EMPTY_PAGES_MID);
+  return cut < 0 ? null : { n: body.slice(0, cut), list: body.slice(cut + EMPTY_PAGES_MID.length) };
 }

@@ -4,6 +4,7 @@
 // HTTP 는 허브 어댑터(dropbox-http.ts), 자격증명·스코프 규율은 #60 금고가 진다.
 import type { CollectState, VaultFileStat } from "./collect.js";
 import { sourceEntryPath, sourceKnownStats, type SourceReader } from "./sources.js";
+import { pdfEmptyPagesNotice, type PdfEmptyPages } from "./doc-text.js";
 import { DROPBOX_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 import { isSourceReadable, isSourceText, stripSourceExt } from "./formats.js"; // 형식 판정은 한 자리다 (ISSUE-672)
 
@@ -80,13 +81,15 @@ export interface DropboxIngestClient {
   /** 커서 이후 변경 유무 — 건수와 새 커서만 나른다 (AC4 의 싼 문). */
   listFolderContinue(cursor: string): Promise<{ entryCount: number; cursor: string }>;
   /** md·txt 본문 직수. */
-  downloadText(fileId: string): Promise<string>;
+  /** `null` = 원본이 상한을 넘었다 — 건너뛴 수로 간다. */
+  downloadText(fileId: string): Promise<string | null>;
   /**
    * 변환 가능한 문서(docx·pptx·hwpx·텍스트 레이어 PDF) → 텍스트 (ISSUE-672 ⓑ · Drive 와 같은 꼴).
    * 바이트를 받아 변환하는 것은 어댑터 몫이고(상한·저장하지 않음 스코프), 코어는 결과만 본다.
    * `null` = 읽지 못했다(상한 초과·글자 0·깨짐) → 건너뛴 수. 없으면 그 형식은 건너뛴다.
+   * 글자를 찾지 못한 쪽이 있는 PDF 면 `onEmptyPages` 로 쪽 번호를 알린다 (ISSUE-2004).
    */
-  downloadDocument?(file: { id: string; name: string }): Promise<string | null>;
+  downloadDocument?(file: { id: string; name: string }, onEmptyPages?: (pages: number[]) => void): Promise<string | null>;
   /**
    * Paper 문서 → 마크다운 (ISSUE-1269) — `/files/export`. `format` 은 코어가 `export_options` 에서 고른다
    * (markdown 이 먼저 · 없으면 html 을 어댑터가 풀어 준다). `"retry"` = Dropbox 가 아직 못 냈다(`retry_error`) ·
@@ -151,6 +154,8 @@ export interface DropboxPull {
   skippedBinaries: number;
   /** 닻 폴더를 잃었다 (ISSUE-1211) — 빈 전량 묶음이다: 대조가 이 소스 유래를 전부 걷는다. */
   accessLost?: true;
+  /** 사람에게 한 줄씩 말할 것 (ISSUE-2004) — 글자를 찾지 못한 쪽이 있는 PDF. 없으면 싣지 않는다. */
+  notices?: string[];
 }
 
 export interface DropboxKnown {
@@ -214,6 +219,7 @@ export async function pullDropboxChanges(
   const listed = await listAnchorOrLost(client, rootPath, known);
   if (listed === null) return { cursor: null, unchanged: false, files: [], skippedBinaries: 0, accessLost: true };
   const files: DropboxPulledFile[] = [];
+  const emptyPages: PdfEmptyPages[] = [];
   let skippedBinaries = 0;
   let retried = false; // Paper export 가 「잠시 뒤」로 답했다 — 커서를 넘기면 다음 가져오기가 무변으로 닫혀 다시 묻지 않는다
   for (const entry of listed.entries) {
@@ -237,10 +243,10 @@ export async function pullDropboxChanges(
     let md: string | null = null;
     if (changed) {
       if (kind === "document") {
-        const text = await (client.downloadDocument as NonNullable<DropboxIngestClient["downloadDocument"]>)({
-          id: entry.id,
-          name: entry.name,
-        });
+        const text = await (client.downloadDocument as NonNullable<DropboxIngestClient["downloadDocument"]>)(
+          { id: entry.id, name: entry.name },
+          (pages) => emptyPages.push({ title: dropboxTitle(entry.name), pages }),
+        );
         // 글자를 못 얻으면 목록에서 빼고 건너뛴 수에 더한다 — 빈 노트를 만들지 않는다.
         if (text === null) {
           skippedBinaries += 1;
@@ -267,12 +273,22 @@ export async function pullDropboxChanges(
         md = got.md;
       } else {
         md = await client.downloadText(entry.id);
+        if (md === null) {
+          skippedBinaries += 1;
+          continue;
+        }
       }
     }
     files.push({ id: entry.id, title: dropboxTitle(entry.name), mtime, md });
   }
   // 다시 물을 것이 남았으면 커서를 비운다 — 다음 가져오기가 전량 목록으로 가서 그 문서를 다시 시도한다.
-  return { cursor: retried ? null : listed.cursor, unchanged: false, files, skippedBinaries };
+  return {
+    cursor: retried ? null : listed.cursor,
+    unchanged: false,
+    files,
+    skippedBinaries,
+    ...(emptyPages.length === 0 ? {} : { notices: [pdfEmptyPagesNotice(emptyPages)] }),
+  };
 }
 
 /** 플러그인 면 — #55 수집 상태에서 known 을 만든다 (커서는 CollectState.cursor 자리). */

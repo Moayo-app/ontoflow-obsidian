@@ -28,6 +28,7 @@ import {
   saveReviewQueue,
   settleRewind,
   markShared,
+  noteShareEffect,
   openVault,
   retractShare,
   registerSource,
@@ -45,6 +46,7 @@ import {
   type IngestSource,
   type SourceReader,
   type GraphStore,
+  type NoteShareEffect,
   type SourceKind,
   type Superclass,
   type VaultReader,
@@ -98,6 +100,7 @@ import {
   rejectVerbAction,
   revertActed,
   reviewView,
+  shareConfirmView,
   updateOnboarding,
 } from "./screens.js";
 import { BATCH_NOTES_DEFAULT, DEFAULT_SETTINGS, byoEndpointOf, clampBatchNotes, parseSettings, type PluginSettings } from "./settings.js";
@@ -274,12 +277,12 @@ export default class OntoFlowPlugin extends Plugin {
     this.addCommand({
       id: "share-active-note",
       name: P.cmdShareNote,
-      callback: () => void this.setShare(true),
+      callback: () => this.confirmShare(),
     });
     this.addCommand({
       id: "retract-share-active-note",
       name: P.cmdRetractShare,
-      callback: () => void this.setShare(false),
+      callback: () => this.retractActiveShare(),
     });
 
     // 수집 이벤트는 레이아웃이 선 뒤에 건다 — 시작 시의 일괄 create 이벤트는 따라잡기가 담당한다.
@@ -573,23 +576,43 @@ export default class OntoFlowPlugin extends Plugin {
 
   // 공유 1비트 (ISSUE-365 — #62 표면) — 현재 노트를 워크스페이스 합집합에 올리거나 거둔다.
   // 표시는 로컬 정본(shares)에 살고, 워크스페이스가 보는 것은 투영된 공유 합집합뿐이다 (#53·#214).
-  private async setShare(on: boolean): Promise<void> {
+  private shareTarget(): { note: string; store: GraphStore } | null {
     const file = this.app.workspace.getActiveFile();
     if (!file || this.store === null) {
       new Notice(P.noNoteToShare);
-      return;
+      return null;
     }
     if (this.settings.workspaceId === null) {
       new Notice(P.noWorkspaceSelected);
-      return;
+      return null;
     }
+    return { note: file.path, store: this.store };
+  }
+
+  /** 공유는 되돌려도 이미 본 사람이 있다 — 무엇이 보이는지 먼저 보여 주고 누를 때만 표시한다 (ISSUE-1770). */
+  private confirmShare(): void {
+    const target = this.shareTarget();
+    if (target === null) return;
+    const effect = noteShareEffect(target.store, target.note);
+    // 공유할 수 없는 노트다 — 확인할 것이 없으니 표시를 시도해 그 사유를 알린다(`markShared` 가 거부한다).
+    if (effect === null) void this.setShare(target.note, true);
+    else new ShareConfirmModal(this.app, target.note, effect, () => void this.setShare(target.note, true)).open();
+  }
+
+  private retractActiveShare(): void {
+    const target = this.shareTarget();
+    if (target !== null) void this.setShare(target.note, false);
+  }
+
+  private async setShare(note: string, on: boolean): Promise<void> {
+    if (this.store === null) return;
     try {
       const at = new Date().toISOString();
       const mark = (store: GraphStore) =>
-        on ? markShared(store, "note", file.path, at) : retractShare(store, "note", file.path);
+        on ? markShared(store, "note", note, at) : retractShare(store, "note", note);
       await mark(this.store);
       await this.persistCanonical({ redo: mark }); // 409 재적재면 새 작업본에 다시 표시한다 (ISSUE-939)
-      new Notice(on ? fmt(P.shared, { path: file.path }) : fmt(P.unshared, { path: file.path }));
+      new Notice(fmt(on ? P.shared : P.unshared, { path: note }));
     } catch (e) {
       new Notice(fmt(P.shareFailed, { msg: why(e) }));
     }
@@ -1251,6 +1274,57 @@ class OnboardingModal extends Modal {
 }
 
 // ---- S2 — 검토함 모달: 병합·타이핑·동사 제안의 수락·기각. 전부 사람의 호출 하나씩이다 (AC6) ----
+
+class ShareConfirmModal extends Modal {
+  constructor(
+    app: App,
+    private readonly note: string,
+    private readonly effect: NoteShareEffect,
+    private readonly share: () => void,
+  ) {
+    super(app);
+  }
+
+  override onOpen(): void {
+    const { contentEl } = this;
+    const view = shareConfirmView(this.note, this.effect, P);
+    this.setTitle(P.shareConfirmTitle);
+    contentEl.setCssStyles({ wordBreak: "keep-all", overflowWrap: "anywhere" });
+    contentEl.createEl("p", { text: view.title }).setCssStyles({ fontWeight: "var(--font-semibold)" });
+    contentEl.createEl("p", { text: view.adds }).setCssStyles({ fontVariantNumeric: "tabular-nums" });
+    if (view.words.length > 0) {
+      const list = contentEl.createEl("ul");
+      list.setCssStyles({ display: "flex", flexWrap: "wrap", gap: "6px", listStyle: "none", margin: "0", padding: "0" });
+      for (const word of view.words) {
+        list.createEl("li", { text: word }).setCssStyles({
+          margin: "0",
+          padding: "2px 8px",
+          borderRadius: "var(--radius-s)",
+          background: "var(--background-modifier-hover)",
+          fontSize: "var(--font-ui-small)",
+        });
+      }
+    }
+    for (const text of [P.shareScope, P.shareRetract]) {
+      contentEl.createEl("p", { text }).setCssStyles({ color: "var(--text-muted)", fontSize: "var(--font-ui-small)" });
+    }
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText(P.shareCancelBtn).onClick(() => this.close()))
+      .addButton((b) =>
+        b
+          .setButtonText(P.shareGoBtn)
+          .setCta()
+          .onClick(() => {
+            this.close();
+            this.share();
+          }),
+      );
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+  }
+}
 
 class ReviewModal extends Modal {
   constructor(

@@ -882,7 +882,7 @@ export async function markShared(store: GraphStore, kind: ShareKind, ref: string
   ) {
     throw new StoreError([`공유할 노트가 그래프에 없다: ${r}`], [{ code: "shareNotInGraph", values: { path: r } }]);
   }
-  store.db.run("INSERT INTO shares(kind, ref, shared_at) VALUES (?,?,?) ON CONFLICT(kind, ref) DO NOTHING", [
+  store.db.run("INSERT INTO shares(kind, ref, shared_at) VALUES (?,?,?) ON CONFLICT(kind, ref) DO UPDATE SET shared_at = excluded.shared_at", [
     kind,
     r,
     now,

@@ -5,6 +5,7 @@
 // 아니라 계정·상태·건수뿐이다 (보관 0 과 양립). 영속 어댑터는 경계 밖, 여기는 판정만 산다.
 // 잎 타입 모듈에서 직접 문다 (#326) — 금고·검증 모듈을 타입으로 물면 공개 미러의 전이
 // 폐쇄가 서버 모듈을 끌고 온다.
+import type { ProblemKey } from "./problem-code.js";
 import type { Destination } from "./destination.js";
 import type { HubApiKey, McpKey, SlackLink } from "./api-keys.js";
 import type { Passkey } from "./passkey.js";
@@ -13,11 +14,13 @@ import {
   FREE_MONTHLY_CREDITS as FREE_CREDITS,
   FREE_PLAN,
   assertSubscribable,
+  priceIsSet,
   creditsForChars,
   planOf,
   PLANS_COHORT,
   quotaOf,
   rankOf,
+  teamPoolOf,
   priceUsdOf,
   type BillingInterval,
   type Plan,
@@ -33,6 +36,8 @@ export class BillingError extends Error {
   constructor(
     readonly status: number,
     readonly problems: string[],
+    /** 안정 키 (ISSUE-1797) — `problems` 와 같은 길이. */
+    readonly codes?: readonly ProblemKey[],
   ) {
     super(`과금 거부 (${status}):\n- ${problems.join("\n- ")}`);
     this.name = "BillingError";
@@ -53,6 +58,25 @@ export interface AuthProvider {
   provider: string;
   /** 그 공급자가 준 안정 식별자 (Firebase uid). */
   subject: string;
+  /**
+   * 회사 SSO(GCIP) 테넌트 — 그 사용자는 이 테넌트로 물어야만 조회되고 지워진다. 일반 로그인 수단에는 칸이 없다.
+   * 수단의 정체(`provider` + `subject`)에는 들지 않는다.
+   */
+  tenant?: string;
+}
+
+/** 웹훅의 상태 (ISSUE-2026) — 어디로 보내는지는 호스트 이름만 둔다. */
+export interface AccountWebhook {
+  /** 서명 비밀값의 재료 — 주소를 새로 저장하면 바뀐다. */
+  id: string;
+  host: string;
+  createdAt: string;
+  /** 이어서 실패한 횟수 — 성공하면 0. */
+  failures: number;
+  lastAt?: string;
+  lastOk?: boolean;
+  /** 받는 쪽이 그만 보내라고 했거나(410) 계속 실패해 멈췄다. */
+  stopped?: true;
 }
 
 export interface Account {
@@ -90,6 +114,10 @@ export interface Account {
   apiKeys?: readonly HubApiKey[];
   /** AI 연결 키 (ISSUE-1311) — 원격 MCP 만 연다. `apiKeys` 와 섞지 않는다(`mcp-keys.ts`). */
   mcpKeys?: readonly McpKey[];
+  /** 웹훅 (ISSUE-2026) — 계정당 하나. 주소는 금고(`webhook`)에 산다. */
+  webhook?: AccountWebhook;
+  /** 올리기 키 (ISSUE-2016) — 노트 올리기만 연다. `apiKeys` 와 섞지 않는다(`api-keys.ts`). */
+  uploadKeys?: readonly HubApiKey[];
   /** Slack 연결 — 계정당 하나. 토큰은 금고(`slack`)에 산다. */
   slackLink?: SlackLink;
   createdAt: string;
@@ -107,8 +135,10 @@ export interface Account {
    * 가입 의식의 필수 체크 둘(이용약관 동의 · 처리방침 확인)이 지나간 시각이다 — §23 민감정보
    * 동의(sensitiveConsent)와는 **다른 축**이라 섞지 않는다. 칸 부재 = 구 가입(기록 전) 또는
    * 미완성이고, 기록은 더하기만 한다(철회 함수 없음 — 약관 동의 철회는 탈퇴다).
+   * `regionConfirmed` — 제공하는 국가에 산다고 확인했다 (ISSUE-2032). 고른 국가는 적지 않는다. 칸 부재 = 묻지 않았다.
+   * `companyOnly` — 회사 워크스페이스에 참여하려고 가입했다: 거주 국가를 묻지 않았고 개인 요금제는 닫혀 있다. 거주 국가를 확인하면 걷힌다.
    */
-  termsConsent?: { grantedAt: string } | null;
+  termsConsent?: { grantedAt: string; regionConfirmed?: true; companyOnly?: true } | null;
   /**
    * 자리 제공 표식 (ISSUE-305 · moayo-hq#302 판정) — 모아요가 제공한 개인 DB 자리를 쓰는
    * 계정. 칸 부재 = 자리 없음(자기 PG 또는 로컬 — 닫힌 기본). 소유 기준으로 **사용자
@@ -141,6 +171,8 @@ export interface Account {
   /** 자동 가져오기가 마지막으로 **시작**된 시각 (ISSUE-516) — 일 1회 판정의 기준점. 완료가
    * 아니라 시작에 찍는다: 실패해도 다음 날이다(재시도 폭주 없음 — 수동 당김이 늘 출구다). */
   autoPullAt?: string;
+  /** 가져온 글의 원문을 마지막으로 새로 받기 시작한 시각 (ISSUE-2008) — `autoPullAt` 처럼 시작에 찍는다. */
+  noteRefreshAt?: string;
   /**
    * 주간 리포트 메일 끔 표식 (ISSUE-944 — #936 판정 ④) — 기본이 켬이라 **끈 사실만** 기록한다:
    * 칸 부재·false = 켬. 자동 가져오기 끔(`autoPullOff`)과 같은 결 — 마이그레이션 0.
@@ -194,6 +226,11 @@ export interface Account {
    * 계정(마이그레이션 0). 판은 낮아지지 않는다 — 기록은 더 높은 판으로만 바뀐다.
    */
   whatsNewSeen?: { version: string; at: string };
+  /**
+   * 콘솔에서 마지막으로 보던 워크스페이스 (ISSUE-1810) — 다음 로그인이 여기로 들어온다. 칸 부재 = 개인.
+   * 지금 값 하나뿐이다: 언제 · 몇 번 바꿨는지는 남기지 않는다.
+   */
+  lastWorkspace?: string;
 }
 
 /**
@@ -270,15 +307,13 @@ export function createAccount(
 
 /** 공급자 중복 제거 — `auth.ts` 의 공급자 동기화도 같은 꼴을 써야 순서가 갈리지 않는다. */
 export function dedupeProviders(providers: readonly AuthProvider[]): readonly AuthProvider[] {
-  const seen = new Set<string>();
-  const kept: AuthProvider[] = [];
+  const kept = new Map<string, AuthProvider>();
   for (const p of providers) {
     const key = `${p.provider}\u0000${p.subject}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    kept.push({ provider: p.provider, subject: p.subject });
+    const tenant = kept.get(key)?.tenant ?? p.tenant; // 테넌트 칸이 없던 옛 수단은 다음 로그인이 채운다
+    kept.set(key, { provider: p.provider, subject: p.subject, ...(tenant === undefined ? {} : { tenant }) });
   }
-  return kept;
+  return [...kept.values()];
 }
 
 /**
@@ -287,7 +322,12 @@ export function dedupeProviders(providers: readonly AuthProvider[]): readonly Au
  */
 export function linkAuthProvider(account: Account, ...providers: readonly AuthProvider[]): Account {
   const merged = dedupeProviders([...account.authProviders, ...providers]);
-  if (merged.length === account.authProviders.length) return account;
+  if (
+    merged.length === account.authProviders.length &&
+    merged.every((p, i) => p.tenant === account.authProviders[i]?.tenant)
+  ) {
+    return account;
+  }
   return { ...account, authProviders: merged };
 }
 
@@ -310,12 +350,12 @@ export function hasAuthProvider(account: Account, provider: string): boolean {
 export function unlinkAuthProvider(account: Account, provider: string): Account {
   const kept = account.authProviders.filter((p) => p.provider !== provider);
   if (kept.length === account.authProviders.length) {
-    throw new BillingError(404, [`${provider} 는 이 계정에 붙어 있지 않습니다`]);
+    throw new BillingError(404, [`${provider} 는 이 계정에 붙어 있지 않습니다`], ["signin-method-missing"]);
   }
   if (kept.length === 0) {
     throw new BillingError(409, [
       "마지막 로그인 수단은 뗄 수 없습니다 — 떼면 들어올 문이 0 이 됩니다. 다른 수단을 먼저 붙여 주세요",
-    ]);
+    ], ["signin-last-method"]);
   }
   return { ...account, authProviders: kept };
 }
@@ -350,9 +390,16 @@ export function grantMarketingConsent(account: Account, method: string, now: str
  * 약관·처리방침 동의 기록 (ISSUE-245) — 가입 의식의 체크 둘이 지나간 뒤 호출된다. 멱등:
  * 이미 기록이 있으면 **처음 시각을 지킨다**(재호출이 증적을 덮어쓰지 않는다).
  */
-export function grantTermsConsent(account: Account, now: string): Account {
+export function grantTermsConsent(account: Account, now: string, country?: "residence" | "company"): Account {
   if (account.termsConsent != null) return account;
-  return { ...account, termsConsent: { grantedAt: now } };
+  return {
+    ...account,
+    termsConsent: {
+      grantedAt: now,
+      ...(country === "residence" ? { regionConfirmed: true as const } : {}),
+      ...(country === "company" ? { companyOnly: true as const } : {}),
+    },
+  };
 }
 
 /** 철회 — 즉시 미동의로 돌아간다. 거래 고지는 영향 없다 (MARKETING_TRANSACTIONAL_BASIS). */
@@ -391,7 +438,7 @@ export interface BillingAuth {
 
 function assertAccountOwner({ authAccountId, accountId }: BillingAuth): void {
   if (authAccountId !== accountId) {
-    throw new BillingError(403, ["다른 사람의 계정입니다 — 구독·처리·연결 정보는 소유자만 쓸 수 있습니다"]);
+    throw new BillingError(403, ["다른 사람의 계정입니다 — 구독·처리·연결 정보는 소유자만 쓸 수 있습니다"], ["account-not-yours"]);
   }
 }
 
@@ -476,6 +523,99 @@ export interface Subscription {
    * (워크스페이스 멤버 단가 동일 적용 — #211 Q6). 칸 부재 = 출시 코호트(cohortOf).
    */
   cohort?: string;
+  /**
+   * 기간 중에 올린 기록 (ISSUE-1924 · Henry 2026-12-21 「남은 기간만큼만」) — 같은 결제 기간 안에서 월 크레딧이 더 많은
+   * 요금제로 바로 바꾼 순간이다. 이번 달 한도는 올린 날부터 기간 끝(또는 달 끝)까지만 높은 요금제로 센다
+   * (`creditAllowance`). 기간 끝 직전에 올렸다가 내림을 예약해 적은 돈으로 높은 한도를 쓰는 틈을 닫는다.
+   * 새 기간이 시작되면(갱신 · 주기가 바뀌는 올림) 기록을 버린다 — 그 기간은 새 요금제로 전부 낸 것이다.
+   * 내림 예약과 예약 취소는 기록을 건드리지 않는다(지금 요금제는 여전히 높은 쪽이다).
+   */
+  raise?: PlanRaise;
+  /**
+   * 갱신 안내 메일을 보낸 기간의 끝 (ISSUE-1933) — 같은 기간에 두 번 보내지 않는다. 같은 구독의 웹훅은 옮기고,
+   * 안내 뒤에 요금제를 바꾸거나 예약을 거두면 지운다: 안내한 금액이 달라져 고친 안내가 한 번 더 가야 한다.
+   */
+  renewalNoticeFor?: string;
+}
+
+/**
+ * 기간 중 올린 기록의 꼴 (ISSUE-1924). `from` 은 그 기간에 처음 올리기 전의 요금제이고, `steps` 는 올린 순서다 — 같은
+ * 기간에 두 번 올리면(Starter → Standard → Pro) 걸음마다 그날부터의 몫만 더한다.
+ */
+export interface PlanRaise {
+  from: PlanId;
+  steps: { to: PlanId; at: string }[];
+  /** 올릴 때의 기간 끝 — 모르면 null(그때는 달 끝까지로 센다). */
+  periodEnd: string | null;
+}
+
+/**
+ * 새 구독 기록에 올린 기록을 접는다 (ISSUE-1924) — 웹훅 · 동기화 · 바로 바꾸기가 모두 이 함수를 지난다. 같은 구독이고
+ * 기간이 그대로인데 월 크레딧이 늘었으면 올린 것이다. 새 구독(재구독)이거나 새 기간이면 기록을 버린다.
+ */
+export function withPlanRaise(previous: Subscription | null, next: Subscription, at: string): Subscription {
+  const { raise: _drop, ...bare } = next;
+  if (previous === null || previous.polarId !== next.polarId || next.status === "canceled") return bare;
+  const newPeriod =
+    (previous.interval ?? "month") !== (next.interval ?? "month") ||
+    // 시각으로 비교한다 — 바로 바꾸기는 Polar 응답의 값을, 뒤따르는 웹훅은 본문의 값을 적어 표기(소수 초)가 다를 수 있다.
+    (previous.currentPeriodEnd !== undefined &&
+      next.currentPeriodEnd !== undefined &&
+      Date.parse(previous.currentPeriodEnd) !== Date.parse(next.currentPeriodEnd));
+  if (newPeriod) return bare;
+  const kept = previous.raise;
+  const credits = (id: PlanId | undefined): number | null => (id === undefined ? null : planOf(id).monthlyCredits);
+  const [before, after] = [credits(previous.plan), credits(next.plan)];
+  if (previous.plan !== undefined && next.plan !== undefined && before !== null && after !== null && after > before) {
+    const continues = kept !== undefined && kept.steps[kept.steps.length - 1]?.to === previous.plan;
+    return {
+      ...bare,
+      raise: {
+        from: continues ? kept.from : previous.plan,
+        steps: [...(continues ? kept.steps : []), { to: next.plan, at }],
+        periodEnd: next.currentPeriodEnd ?? previous.currentPeriodEnd ?? null,
+      },
+    };
+  }
+  return kept === undefined ? bare : { ...bare, raise: kept };
+}
+
+/** KST 달의 시작과 끝(다음 달 시작) — ms. */
+function kstMonthBounds(now: string): [number, number] {
+  const [y, m] = monthOf(now).split("-").map(Number) as [number, number];
+  return [Date.UTC(y, m - 1, 1) - KST_OFFSET_MS, Date.UTC(y, m, 1) - KST_OFFSET_MS];
+}
+
+/**
+ * 이번 달 크레딧 한도 (ISSUE-1924) — 기간 중에 올렸으면 올리기 전 요금제의 한도에, 걸음마다 「더 늘어난 몫 × 올린 날부터
+ * 기간 끝(또는 달 끝)까지 ÷ 그 달」을 더한다. 소수점은 버린다. 올린 기록이 없거나, 지금 요금제가 올린 요금제가 아니거나,
+ * 기간이 끝났으면 지금 요금제의 한도 그대로다. `seats` 를 주면 워크스페이스 풀(멤버당 × 멤버 수)로 센다.
+ * 예: 31일 달의 3일 남은 날 Standard → Pro(개인) = 2,000 + 4,000 × 3/31 = 2,387.
+ */
+export function creditAllowance(plan: Plan, subscription: Subscription | null, now: string, seats?: number): number | null {
+  const full = seats === undefined ? quotaOf(plan) : teamPoolOf(plan, seats);
+  const raise = subscription?.raise;
+  const last = raise?.steps[raise.steps.length - 1];
+  if (raise === undefined || last === undefined || full === null || last.to !== plan.id) return full;
+  const nowMs = Date.parse(now);
+  if (raise.periodEnd !== null && nowMs >= Date.parse(raise.periodEnd)) return full;
+  const per = (id: PlanId): number | null => planOf(id).monthlyCredits;
+  const unit = seats ?? 1;
+  const base = per(raise.from);
+  if (base === null) return full;
+  const [start, end] = kstMonthBounds(now);
+  const stop = Math.min(raise.periodEnd === null ? end : Date.parse(raise.periodEnd), end);
+  let total = base * unit;
+  let prev = base;
+  for (const step of raise.steps) {
+    const credits = per(step.to);
+    if (credits === null) return full;
+    const from = Math.max(Date.parse(step.at), start);
+    const share = stop > from ? (stop - from) / (end - start) : 0;
+    total += (credits - prev) * unit * share;
+    prev = credits;
+  }
+  return Math.min(full, Math.floor(total));
 }
 
 /** 코호트 읽기 — 옛 레코드(칸 부재)는 출시 코호트다: 추측이 아니라 「그때 판이 지금 판」인 시기의 기록이다. */
@@ -490,6 +630,16 @@ export function cohortOf(subscription: Subscription): string {
  * **그래도 무료 층**이다: 역매핑이 실패한 구독에 상위 혜택을 추측해 주면, 설정 오류가
  * 「공짜로 프로」로 굳는다. 반대 방향의 틀림(돈 받고 무료 혜택)은 운영자가 보면 고칠 수 있다.
  */
+/** 요금제 · 주기 · 예약이 같은가 (ISSUE-1933) — 다르면 이미 보낸 갱신 안내의 금액이 틀린 것이 된다. */
+export function sameTerms(a: Subscription, b: Subscription): boolean {
+  return (
+    a.plan === b.plan &&
+    intervalOfSubscription(a) === intervalOfSubscription(b) &&
+    a.pendingPlan === b.pendingPlan &&
+    a.pendingInterval === b.pendingInterval
+  );
+}
+
 /** 이 구독의 결제 주기 — 없으면 월이다 (#132: 연 결제 이전 레코드). */
 export function intervalOfSubscription(subscription: Subscription | null): BillingInterval {
   return subscription?.interval ?? "month";
@@ -535,36 +685,18 @@ export const DUNNING_NOTICES: Record<DunningStage, string> = {
     "구독이 정지됐습니다 — 처리가 멈춥니다. 데이터는 삭제되지 않으며 내보내기는 계속 동작합니다. 결제되면 바로 다시 시작됩니다.",
 };
 
+/** 같은 고지의 안정 키 (ISSUE-1797) — 화면이 제 언어의 문장을 고른다. */
+export const DUNNING_CODES: Record<DunningStage, string> = {
+  grace: "billing-grace",
+  "read-only": "billing-read-only",
+  suspended: "billing-suspended",
+};
+
 /** 처리(추출·수집 — 쓰기성)의 문 — 읽기 전용·정지 단계는 402 로 선다. 내보내기는 부르지 않는다. */
 export function assertDunningAllowsProcessing(subscription: Subscription | null, now: string): void {
   const stage = dunningStageOf(subscription, now);
   if (stage === "read-only" || stage === "suspended") {
-    throw new BillingError(402, [DUNNING_NOTICES[stage]]);
-  }
-}
-
-// ---- 이관·해지 창 (ISSUE-242 AC7 · #211 Q3) — 자리 제공 해지 후 30일 내보내기 → 닫힘 ----
-//
-// ⚠️ **자리 제공(hosted) 조직에만** 선다 — 자기 PG 조직의 데이터는 그들의 것이고, Starter
-// 무료 층은 기한 없이 서는 바닥(#197)이라 닫히지 않는다. 호출자(조직 라우트)가 hosted 를
-// 보고 부른다. 개인 구독 해지도 이 창과 무관하다(무료 층 복귀 — 제8조②).
-
-export const TERMINATION_EXPORT_WINDOW_DAYS = 30;
-
-export type TerminationAccess = "open" | "export-window" | "closed";
-
-export function terminationAccessOf(subscription: Subscription | null, now: string): TerminationAccess {
-  if (subscription === null || subscription.status !== "canceled") return "open";
-  const days = (Date.parse(now) - Date.parse(subscription.updatedAt)) / (24 * 60 * 60 * 1000);
-  return days < TERMINATION_EXPORT_WINDOW_DAYS ? "export-window" : "closed";
-}
-
-/** 창 종료 뒤 접근 — 403 하나로 닫힌다 (⛔ AC7: 31일째엔 내보내기 포함 전부). 삭제 집행은 허브 정소 몫. */
-export function assertTerminationOpen(subscription: Subscription | null, now: string): void {
-  if (terminationAccessOf(subscription, now) === "closed") {
-    throw new BillingError(403, [
-      `해지 후 데이터를 옮길 수 있는 기간(${String(TERMINATION_EXPORT_WINDOW_DAYS)}일)이 끝나 접근이 닫혔습니다 — 제공 데이터베이스의 데이터는 이 기간이 끝나면 삭제 대상입니다`,
-    ]);
+    throw new BillingError(402, [DUNNING_NOTICES[stage]], [DUNNING_CODES[stage]]);
   }
 }
 
@@ -670,6 +802,8 @@ export interface PolarEvent {
      * 없다: 없으면 기존 값을 보존한다(`cancel_at_period_end` 의 그 규율).
      */
     current_period_end?: string | null;
+    /** 다음 결제일에 적용할 변경 (ISSUE-1907) — 없으면 null 이다. `product_id` 가 null 이면 멤버 수만 바뀐다. */
+    pending_update?: { product_id?: string | null } | null;
     /**
      * 주문이 **결제됐는가** (보안 리뷰 P8a ①) — Polar `Order` 의 **필수 필드**다
      * (실측: OpenAPI `Order.required` 에 `status`·`paid` 가 둘 다 있다).
@@ -686,8 +820,8 @@ export interface PolarEvent {
 
 /**
  * 이벤트가 말하는 실전이 시각 (ISSUE-432) — `updatedAt` 에 **전달 시각(now)이 아니라 이
- * 시각**을 찍는다: 장부 TTL 밖의 중복 전달이 레코드를 다시 스탬프하면 체납 유예·해지 30일
- * 이관 창의 시계가 민다. 시각이 안 실린 이벤트만 전달 시각으로 폴백한다(과거 동작 그대로).
+ * 시각**을 찍는다: 장부 TTL 밖의 중복 전달이 레코드를 다시 스탬프하면 체납 유예의
+ * 시계가 밀린다. 시각이 안 실린 이벤트만 전달 시각으로 폴백한다(과거 동작 그대로).
  */
 function eventTimeOf(data: PolarEvent["data"], now: string): string {
   const at = data.modified_at ?? data.created_at;
@@ -819,6 +953,8 @@ export function applySubscriptionEvent(
   now: string,
   /** 요금제 역매핑 (#130) — 미설정(빈 맵)이면 요금제를 묻지 않는다: 단일 상품 시절과 같다. */
   products: Readonly<Record<string, PlanId>> = {},
+  /** 상품 → 결제 주기 (ISSUE-1907) — 예약된 변경은 상품 번호만 말해서 주기를 여기서 되찾는다. */
+  intervals: Readonly<Record<string, BillingInterval>> = {},
 ): WebhookOutcome {
   if (!event.type.startsWith("subscription.")) return { applied: false, subscription: current };
   // 타입은 data 필수지만 파서(parsePolarEvent)는 type 만 검증한다 — 런타임 부재의 방어가 이
@@ -857,7 +993,11 @@ export function applySubscriptionEvent(
   if (sameSub && Date.parse(evAt) < Date.parse(current.updatedAt)) {
     return { applied: false, subscription: current };
   }
-  if (event.type === "subscription.canceled" || event.type === "subscription.revoked") {
+  // ⚠️ `subscription.canceled` 는 기간 말 해지를 **예약한 순간**에도 온다 — 그때 상태는 아직 active · past_due 이고 혜택은
+  //    기간 끝까지다(Polar: 「Customers might still have access until the end of the current period」). 살아 있는 상태가
+  //    실려 오면 닫지 않고 아래 갱신 길로 보낸다: 예약 표식만 선다. 닫는 것은 기간 끝의 canceled · revoked 다.
+  const live = data.status === "active" || data.status === "past_due";
+  if (event.type === "subscription.revoked" || (event.type === "subscription.canceled" && !live)) {
     if (current !== null && !sameSub) {
       // 다른 구독의 해지 — 재구독 역순 전달의 전형이다: 죽은 구독이 산 레코드를 밀어내지 못한다.
       return { applied: false, subscription: current };
@@ -893,15 +1033,28 @@ export function applySubscriptionEvent(
   // ⭐ 보류(pendingPlan/Interval)는 **예약의 기록**이다 (ISSUE-432) — 치우는 것은 요금제·주기가
   //    **실제로 바뀐** 이벤트뿐이다: Polar 가 `next_period` 변경을 적용하면 새 값이 실려 오고,
   //    그때 「다음 주기」가 「지금」이 된 것이다. 그 밖의 웹훅(갱신·상태 전이)은 예약을 보존한다.
-  const pendingKept =
-    inherited !== null &&
-    (plan ?? null) === (inherited.plan ?? null) &&
-    (interval ?? "month") === (inherited.interval ?? "month")
-      ? {
-          ...(inherited.pendingPlan === undefined ? {} : { pendingPlan: inherited.pendingPlan }),
-          ...(inherited.pendingInterval === undefined ? {} : { pendingInterval: inherited.pendingInterval }),
-        }
-      : {};
+  //    ⭐ 본문이 예약을 말하면(`pending_update`) 그 말이 정본이다 (ISSUE-1907) — 우리 요청이 시간 초과였거나, 고객이
+  //    Polar 화면에서 예약을 거뒀거나, Polar 가 스스로 버린 경우를 여기서 맞춘다. 모르는 상품이면 기록을 건드리지 않는다.
+  //    한계: 예약 직전의 웹훅이 뒤늦게 같은 수정 시각으로 오면 예약 표시가 잠시 틀릴 수 있다. 화면 표시에만 쓰이고
+  //    요금제 · 청구는 Polar 가 정하며, 다음 웹훅이 맞춘다.
+  const told = data.pending_update;
+  const toldProduct = told?.product_id ?? null;
+  const pendingKept: Pick<Subscription, "pendingPlan" | "pendingInterval"> =
+    told !== undefined && toldProduct === null
+      ? {}
+      : toldProduct !== null && products[toldProduct] !== undefined
+        ? {
+            pendingPlan: products[toldProduct],
+            ...(intervals[toldProduct] === undefined ? {} : { pendingInterval: intervals[toldProduct] }),
+          }
+        : inherited !== null &&
+            (plan ?? null) === (inherited.plan ?? null) &&
+            (interval ?? "month") === (inherited.interval ?? "month")
+          ? {
+              ...(inherited.pendingPlan === undefined ? {} : { pendingPlan: inherited.pendingPlan }),
+              ...(inherited.pendingInterval === undefined ? {} : { pendingInterval: inherited.pendingInterval }),
+            }
+          : {};
   // 기간 말 해지 표식 — 에코가 명시하면 그 말이 정본이고(참·거짓 모두), 말하지 않으면 보존한다.
   const cancelAtPeriodEnd =
     data.cancel_at_period_end ?? (inherited?.cancelAtPeriodEnd === true ? true : undefined);
@@ -912,25 +1065,26 @@ export function applySubscriptionEvent(
       : typeof data.current_period_end === "string" && data.current_period_end !== ""
         ? data.current_period_end
         : undefined;
-  return {
-    applied: true,
-    subscription: {
-      accountId,
-      polarId: id,
-      status,
-      updatedAt: evAt,
-      // 코호트 (ISSUE-242 AC9 — 제8조⑦): 생성 시의 가격판이 찍히고 같은 구독의 갱신이 보존한다
-      // — 상태·요금제가 바뀌어도 「언제 산 구독인가」는 바뀌지 않는다. ⚠️ ISSUE-432 전엔 이
-      // 보존이 죽은 코드였다(웹훅이 current=null 로 불렀다): 가격 개정 뒤 갱신 한 번에 코호트가
-      // 새 판으로 덮이는 제8조⑦ 위반 경로였다.
-      cohort: inherited?.cohort ?? PLANS_COHORT,
-      ...(plan === undefined ? {} : { plan }),
-      ...(interval === undefined ? {} : { interval }),
-      ...pendingKept,
-      ...(cancelAtPeriodEnd === true ? { cancelAtPeriodEnd: true } : {}),
-      ...(currentPeriodEnd === undefined ? {} : { currentPeriodEnd }),
-    },
-  };
+  // 기간 중 올림 (ISSUE-1924) — 웹훅이 기록을 칸마다 다시 지으므로 여기서 잇거나 새로 적는다.
+  const next = withPlanRaise(inherited, {
+    accountId,
+    polarId: id,
+    status,
+    updatedAt: evAt,
+    // 코호트 (ISSUE-242 AC9 — 제8조⑦): 생성 시의 가격판이 찍히고 같은 구독의 갱신이 보존한다
+    // — 상태·요금제가 바뀌어도 「언제 산 구독인가」는 바뀌지 않는다. ⚠️ ISSUE-432 전엔 이
+    // 보존이 죽은 코드였다(웹훅이 current=null 로 불렀다): 가격 개정 뒤 갱신 한 번에 코호트가
+    // 새 판으로 덮이는 제8조⑦ 위반 경로였다.
+    cohort: inherited?.cohort ?? PLANS_COHORT,
+    ...(plan === undefined ? {} : { plan }),
+    ...(interval === undefined ? {} : { interval }),
+    ...pendingKept,
+    ...(cancelAtPeriodEnd === true ? { cancelAtPeriodEnd: true } : {}),
+    ...(currentPeriodEnd === undefined ? {} : { currentPeriodEnd }),
+  }, evAt);
+  // 갱신 안내의 표식 (ISSUE-1933) — 안내한 조건이 그대로일 때만 잇는다.
+  if (inherited?.renewalNoticeFor !== undefined && sameTerms(inherited, next)) next.renewalNoticeFor = inherited.renewalNoticeFor;
+  return { applied: true, subscription: next };
 }
 
 // API5 웹훅 입구 — 서명이 맞지 않으면 상태 변경 0 으로 선다 (AC10). 검증을 지나야만
@@ -969,6 +1123,7 @@ export async function handlePolarWebhook(
   now: string,
   /** 요금제 역매핑 (#130) — 상품 맵. 빈 맵이면 요금제를 묻지 않는다. */
   products: Readonly<Record<string, PlanId>> = {},
+  intervals: Readonly<Record<string, BillingInterval>> = {},
 ): Promise<WebhookOutcome> {
   const event = await verifiedWebhookEvent(secret, headers, payload, now);
   // 조회는 구독 축에만 — 서명을 지난 본문의 accountId 로만 저장소에 닿는다 (위조 조회 0).
@@ -976,7 +1131,7 @@ export async function handlePolarWebhook(
     ? accountIdOf(event.data ?? { id: "" })
     : null;
   const current = accountId === null ? null : await lookup(accountId);
-  return { ...applySubscriptionEvent(current, event, now, products), previous: current };
+  return { ...applySubscriptionEvent(current, event, now, products, intervals), previous: current };
 }
 
 // ---- 팩 구매·환불의 Polar 왕복 (#193 B4 · ISSUE-233 AC7·AC8) ----
@@ -1080,13 +1235,13 @@ export function requestPackRefund(
 ): CreditPack {
   assertAccountOwner(auth);
   const pack = packs.find((p) => p.id === packId);
-  if (pack === undefined) throw new BillingError(404, ["그 팩이 없습니다"]);
+  if (pack === undefined) throw new BillingError(404, ["그 팩이 없습니다"], ["pack-missing"]);
   if (!packRefundable(pack, now)) {
     throw new BillingError(422, [
       pack.remaining < pack.credits
         ? "이미 사용한 팩은 환불할 수 없습니다 — 환불은 미사용 전액뿐입니다"
         : `환불 창(구매 후 ${CREDIT_PACK.refundDays}일)이 지났습니다`,
-    ]);
+    ], [pack.remaining < pack.credits ? "pack-used" : { code: "pack-refund-late", values: { n: String(CREDIT_PACK.refundDays) } }]);
   }
   return pack;
 }
@@ -1101,10 +1256,10 @@ export function cancelSubscription(
   now: string,
 ): Subscription {
   assertAccountOwner(auth);
-  if (subscription === null) throw new BillingError(404, ["해지할 구독이 없습니다"]);
+  if (subscription === null) throw new BillingError(404, ["해지할 구독이 없습니다"], ["subscription-none-cancel"]);
   // 기간 말 해지 (ISSUE-432) — Polar 엔 `cancel_at_period_end` 를 보내면서 로컬만 즉시
-  // canceled 로 꺾으면 넷이 틀린다: 지불한 잔여 기간의 유료 혜택 상실 · hosted 30일 이관 창
-  // 조기 개시 · Polar 의 updated(active) 에코와 상태 왕복 · paid-zero 서빙 신호 조기 발화.
+  // canceled 로 꺾으면 셋이 틀린다: 지불한 잔여 기간의 유료 혜택 상실 ·
+  // Polar 의 updated(active) 에코와 상태 왕복 · paid-zero 서빙 신호 조기 발화.
   // 상태를 canceled 로 닫는 것은 **기간 말의 해지 웹훅**이고, 여기는 접수 표식만 선다.
   if (subscription.cancelAtPeriodEnd === true) return subscription; // 재접수 — 시계 재스탬프 0
   return { ...subscription, cancelAtPeriodEnd: true, updatedAt: now };
@@ -1395,6 +1550,8 @@ export interface BilledNote {
    *    장부를 비워 평문이 자연히 사라지므로, 이 칸은 그때 지워도 되는 **한 달짜리**다.
    */
   legacyId?: string;
+  /** 우리 쪽 사정으로 다시 처리하는 노트 — 차감 0 (ISSUE-2002). 허브가 붙인다: 요청 본문의 값은 읽지 않는다. */
+  free?: true;
 }
 
 /** 유지권 조회 — 해시 키 우선, 없으면 옛 평문 키(이행 창). 쓰기는 언제나 해시다. */
@@ -1594,6 +1751,8 @@ export type ExtractionDecision =
       allowed: false;
       status: number;
       reason: string;
+      /** 안정 키 (ISSUE-1797) — `reason` 은 한국어 한 벌이라 화면이 이 키로 제 언어의 문장을 고른다. */
+      code: ProblemKey;
       upgrade: boolean;
       hold?: boolean;
       usage?: UsageRecord;
@@ -1640,7 +1799,7 @@ export function decideCreditSpend(
   const seen = new Set<string>(); // 한 요청 안 같은 id 도 한 번만 — 장부(nextCharged)와 같은 규칙 (#441)
   for (const note of request.notes) {
     // 같은 달 같은 노트는 무소비 — 「그 달 그 노트의 최신 유지권」 (#193).
-    if (freeAll || seen.has(note.id) || firstIndexFree.has(note.id) || chargedFor(charged, note) > 0) continue;
+    if (freeAll || note.free === true || seen.has(note.id) || firstIndexFree.has(note.id) || chargedFor(charged, note) > 0) continue;
     seen.add(note.id);
     cost += creditsForChars(note.chars);
   }
@@ -1656,6 +1815,7 @@ export function decideCreditSpend(
         quota === null
           ? "크레딧이 부족합니다 — 처리는 대기로 쌓입니다(유실 0), 팩을 충전해 주세요"
           : `${plan.name} 월 ${quota}크레딧 지갑 소진 — 처리는 대기로 쌓이고(유실 0), 팩 충전·업그레이드·주기 갱신 뒤 처리됩니다`,
+      code: quota === null ? "credits-out" : { code: "credits-out-plan", values: { plan: plan.name, n: String(quota) } },
       upgrade: rankOf(plan.id) < rankOf(plan.seatBased ? "team-pro" : "pro"),
       hold: true, // #193 AC5 — 실패가 아니라 대기다
       usage: stamped.usage,
@@ -1708,6 +1868,7 @@ export function decideExtraction(
       allowed: false,
       status: 403,
       reason: "`§23` 민감정보 별도 동의 전입니다 — 동의가 처리의 선행 조건입니다",
+      code: "consent-needed",
       upgrade: false,
     };
   }
@@ -1716,7 +1877,7 @@ export function decideExtraction(
   // ⭐ 「어느 요금제냐」가 축이다 (#130→#193). 개인 지갑 — 워크스페이스 풀은 org.ts 경로다.
   // now 동반 — 체납 유예 7일은 혜택이 유지된다 (AC8 「유예」의 뜻).
   const plan = planOfSubscription(subscription, now);
-  return decideCreditSpend(plan, quotaOf(plan), usage, packs, request, now);
+  return decideCreditSpend(plan, creditAllowance(plan, subscription, now), usage, packs, request, now);
 }
 
 // ---- 요금제 변경 (#130) — ⚠️ `assertPlanChangeEnforceable` 과 **다른 경로**다 ----
@@ -1775,7 +1936,7 @@ export function decidePlanSwitch(
 ): PlanSwitch {
   assertAccountOwner(auth);
   if (subscription === null) {
-    throw new BillingError(404, ["구독이 없습니다 — 먼저 구독해 주세요(체크아웃)"]);
+    throw new BillingError(404, ["구독이 없습니다 — 먼저 구독해 주세요(체크아웃)"], ["subscription-none"]);
   }
   if (subscription.accountId !== auth.accountId) {
     throw new BillingError(403, ["남의 구독입니다 — 변경 0"]);
@@ -1785,26 +1946,36 @@ export function decidePlanSwitch(
     // ⭐ 「무료로 내려가기」는 변경이 아니라 **해지**다. 한 호출로 완결되는 해지 도구가
     //    이미 있으므로(AC2 · 공정위 고시) 거기로 돌려세운다 — 두 경로가 같은 일을 하면
     //    「해지는 했는데 구독이 남은」 상태가 생긴다.
-    throw new BillingError(422, ["무료 요금제로 내려가는 것은 해지입니다 — 해지를 눌러 주세요 (약관 제8조 ②)"]);
+    throw new BillingError(422, ["무료 요금제로 내려가는 것은 해지입니다 — 해지를 눌러 주세요 (약관 제8조 ②)"], ["plan-free-is-cancel"]);
   }
-  assertSubscribable(target); // 좌석 축 · 가격 미확정을 여기서 함께 거른다
+  // 워크스페이스의 구독은 팀 요금제 안에서만 움직인다 (ISSUE-1910) — 개인 요금제와 섞지 않고, Team Starter 로 가는 것은 해지다.
+  if (subscription.plan !== undefined && planOf(subscription.plan).seatBased) {
+    if (target.id === "team-starter") {
+      throw new BillingError(422, ["무료 요금제로 내려가는 것은 해지입니다 — 해지를 눌러 주세요 (약관 제8조 ②)"], ["plan-free-is-cancel"]);
+    }
+    if (!target.seatBased || !priceIsSet(target)) {
+      throw new BillingError(422, ["워크스페이스는 Team Standard 와 Team Pro 로만 바꿀 수 있습니다"], ["plan-team-only"]);
+    }
+  } else {
+    assertSubscribable(target); // 좌석 축 · 가격 미확정을 여기서 함께 거른다
+  }
   if (subscription.status !== "active") {
     throw new BillingError(409, [
       subscription.status === "past_due"
         ? "결제가 밀린 구독입니다 — 결제가 선 뒤에 바꿔 주세요 (밀린 채 올리면 미수금이 늡니다)"
         : "해지된 구독입니다 — 다시 구독해 주세요",
-    ]);
+    ], [subscription.status === "past_due" ? "subscription-past-due" : "subscription-ended"]);
   }
   // 기간 말 해지 접수분 (ISSUE-432) — Polar 쪽이 이미 기간 말 해지로 가는 구독이라 변경
   // PATCH 가 그 접수와 충돌한다. 혜택은 기간 말까지 유지되고, 그 뒤 새 구독으로 고르면 된다.
   if (subscription.cancelAtPeriodEnd === true) {
-    throw new BillingError(409, ["해지가 접수된 구독입니다 — 남은 기간이 끝나면 닫힙니다. 그 뒤 다시 구독해 주세요."]);
+    throw new BillingError(409, ["해지가 접수된 구독입니다 — 남은 기간이 끝나면 닫힙니다. 그 뒤 다시 구독해 주세요."], ["subscription-cancelling"]);
   }
   const from = planOfSubscription(subscription).id;
   const fromInterval = intervalOfSubscription(subscription);
   const nextInterval = toInterval ?? fromInterval;
   if (from === target.id && fromInterval === nextInterval) {
-    throw new BillingError(422, [`이미 ${target.name}${fromInterval === "year" ? " 연 결제" : ""}입니다`]);
+    throw new BillingError(422, [`이미 ${target.name}${fromInterval === "year" ? " 연 결제" : ""}입니다`], [{ code: "plan-same", values: { plan: target.name } }]);
   }
   // ⭐ 방향은 **연 환산 지출**로 가린다 — 티어와 주기가 한 자에서 비교된다 (#132).
   const direction =
@@ -1815,26 +1986,76 @@ export function decidePlanSwitch(
     fromInterval,
     toInterval: nextInterval,
     direction,
-    timing: direction === "upgrade" ? "immediate" : "next-period",
+    // ⛔ 연 → 월은 금액과 무관하게 다음 결제일이다 (ISSUE-1907) — 지금 바꾸면 남은 연 결제 금액이 현금이 아니라 Polar
+    //    고객 잔액으로 묶이고, 월 구독이 되어 연 결제 중도해지 환급(약관 제9조)도 받지 못한다.
+    timing: direction === "upgrade" && !(fromInterval === "year" && nextInterval === "month") ? "immediate" : "next-period",
   };
 }
 
-/** 판정을 구독 레코드에 접는다 — 즉시면 `plan`, 다음 주기면 `pendingPlan` 이 바뀐다. */
-export function applyPlanSwitch(subscription: Subscription, switched: PlanSwitch, now: string): Subscription {
+/** 요금제를 바꾸기 전에 Polar 에서 읽은 지금 구독 (ISSUE-1910) — 금액은 통화의 최소 단위다. */
+export interface PlanSwitchBasis {
+  currency: string;
+  /** 한 기간에 내는 금액(할인 뒤). */
+  amount: number;
+  discounted: boolean;
+  /** 청구 수량 — 개인은 1. */
+  units: number;
+  periodStart: string;
+  periodEnd: string;
+}
+
+/**
+ * 바로 바꿀 때 지금 결제할 금액의 어림 (ISSUE-1910) — 세전 · 센트. Polar 의 계산과 같은 꼴이다: 지금 요금제의 남은 몫을
+ * 빼고 새 요금제의 남은 몫을 더한다. 주기가 바뀌면 새 기간이 지금 시작하므로 새 금액은 전액이다.
+ * 할인 중이거나 지금 내는 금액이 우리 가격표와 다르면 `null` 이다 — 틀린 금액을 보이지 않는다.
+ */
+export function planSwitchCharge(basis: PlanSwitchBasis, switched: PlanSwitch, now: string): number | null {
+  if (switched.timing === "next-period") return 0;
+  const before = priceUsdOf(planOf(switched.from), switched.fromInterval);
+  const after = priceUsdOf(planOf(switched.to), switched.toInterval);
+  if (before === null || after === null) return null;
+  const [old, next] = [before * 100 * basis.units, after * 100 * basis.units];
+  const start = Date.parse(basis.periodStart);
+  const end = Date.parse(basis.periodEnd);
+  if (basis.discounted || basis.currency !== "usd" || basis.amount !== old || !(end > start)) return null;
+  const left = Math.min(1, Math.max(0, (end - Date.parse(now)) / (end - start)));
+  return Math.round(next * (switched.fromInterval === switched.toInterval ? left : 1)) - Math.round(old * left);
+}
+
+/** 예약한 요금제 변경을 거둔 기록 (ISSUE-1910) — 예약처럼 시각을 찍지 않는다. */
+export function withoutPendingSwitch(subscription: Subscription): Subscription {
+  return { ...subscription, pendingPlan: undefined, pendingInterval: undefined, renewalNoticeFor: undefined };
+}
+
+/** 예약한 해지를 되돌릴 수 있는가 (ISSUE-1910) — 끝나지 않은 구독에 해지가 걸려 있을 때만. */
+export function resumable(subscription: Subscription | null): boolean {
+  return subscription !== null && subscription.status !== "canceled" && subscription.cancelAtPeriodEnd === true;
+}
+
+/**
+ * 판정을 구독 레코드에 접는다 — 즉시면 `plan`, 다음 주기면 `pendingPlan` 이 바뀐다.
+ *
+ * 즉시 변경으로 주기가 바뀌면 기간도 지금부터 새로 시작하므로 Polar 가 답한 기간 끝을 함께 적는다 (ISSUE-1907 — 옛 월
+ * 기간 끝이 남으면 탈퇴 대기가 그날 집행된다). 예약은 시각을 찍지 않는다: Polar 는 예약만으로 구독의 수정 시각을
+ * 올리지 않을 수 있어, 여기서 올리면 예약 · 예약 취소의 웹훅이 옛것으로 버려진다.
+ */
+export function applyPlanSwitch(subscription: Subscription, switched: PlanSwitch, now: string, periodEnd: string | null = null): Subscription {
   return switched.timing === "immediate"
-    ? {
+    ? withPlanRaise(subscription, {
         ...subscription,
         plan: switched.to,
         interval: switched.toInterval,
         pendingPlan: undefined,
         pendingInterval: undefined,
-        updatedAt: now,
-      }
+        renewalNoticeFor: undefined,
+        ...(periodEnd === null ? {} : { currentPeriodEnd: periodEnd }),
+        updatedAt: Date.parse(subscription.updatedAt) > Date.parse(now) ? subscription.updatedAt : now, // 먼저 온 웹훅의 시각을 되돌리지 않는다
+      }, now)
     : {
         ...subscription,
         pendingPlan: switched.to,
         pendingInterval: switched.toInterval,
-        updatedAt: now,
+        renewalNoticeFor: undefined,
       };
 }
 
@@ -1848,7 +2069,7 @@ export function applyPlanSwitch(subscription: Subscription, switched: PlanSwitch
 // 처리를 위탁하는 곳이 아니다. 고지는 `§23` 확대 문안(수집 명시)이 진다 — privacy-clauses.md.
 export const PROCESSORS = [
   { name: "Polar", role: "결제 (Merchant of Record)" },
-  { name: "AWS", role: "AI 처리 인프라", region: "서울 (ap-northeast-2)" },
+  { name: "AWS", role: "AI 처리 인프라, 이메일 발송", region: "서울 (ap-northeast-2)" },
   { name: "Google", role: "회원 인증 (Firebase Authentication)", scope: "인증 계정 정보 한정 — 국외 처리" },
 ] as const;
 
@@ -1918,7 +2139,7 @@ export function consoleView(
   assertAccountOwner(auth);
   const live = subscription !== null && subscription.status !== "canceled";
   const plan = planOfSubscription(subscription);
-  const quota = quotaOf(plan);
+  const quota = creditAllowance(plan, subscription, now);
   const dunningStage = dunningStageOf(subscription, now);
   return {
     accountId: auth.accountId,

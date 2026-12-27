@@ -14,7 +14,7 @@
 //    남는다. 상수를 참조하면 번들러의 이름 변경이 **번들에서만** 터진다.
 
 /** `none` = 분모 밖(이미지·바이너리·확장자 없음) — 이름도 내용도 나르지 않고 건수만 센다. */
-export type SourceFormat = "text" | "docx" | "pptx" | "hwpx" | "pdf" | "sheet" | "none";
+export type SourceFormat = "text" | "docx" | "pptx" | "hwpx" | "pdf" | "sheet" | "caption" | "none";
 
 /**
  * 파일 이름·경로의 형식 — **판정의 분모**다. 여기 없는 확장자는 읽지 않는다 (닫힌 기본).
@@ -25,6 +25,7 @@ export type SourceFormat = "text" | "docx" | "pptx" | "hwpx" | "pdf" | "sheet" |
  * - `sheet` — xlsx·csv·tsv. **표는 문장이 아니다**: 글자로 읽어 추출에 먹이지 않고 노드+속성
  *   으로 매핑한다([#679](https://github.com/Moayo-app/OntoFlow/issues/679) ② · `table-source.ts`).
  *   그래서 `isSourceText`·`isSourceReadable` 둘 다 거짓이다 — 노트의 길이 아니라 표의 길이다.
+ * - `caption` — vtt·srt (ISSUE-2014). 콘솔 업로드만 읽는다(`isUploadReadable`).
  *
  * ⭐ 표가 **함수 안에** 사는 이유: 이 함수는 콘솔 셸에 `toString()` 으로 실려 브라우저에서도
  *    돈다. 모듈 스코프 상수를 참조하면 번들러가 이름을 바꾸는 순간(동명 충돌) **번들에서만**
@@ -44,6 +45,8 @@ export function sourceFormatOf(name: string): SourceFormat {
     xlsx: "sheet",
     csv: "sheet",
     tsv: "sheet",
+    vtt: "caption",
+    srt: "caption",
   };
   const base = name.split("/").pop() ?? name;
   const dot = base.lastIndexOf(".");
@@ -65,6 +68,14 @@ export function isSourceText(name: string): boolean {
 export function isSourceReadable(name: string): boolean {
   const f = sourceFormatOf(name);
   return f === "text" || f === "docx" || f === "pptx" || f === "hwpx" || f === "pdf";
+}
+
+/**
+ * 콘솔 「폴더에서 올리기」가 읽는가 (ISSUE-2014) — 자막(vtt·srt)은 여기서만 참이다. 클라우드 폴더와 플러그인 폴더에는
+ * 영상 옆의 자막이 흔해, 거기서까지 읽으면 사용자가 고르지 않은 글이 들어와 크레딧을 쓴다.
+ */
+export function isUploadReadable(name: string): boolean {
+  return isSourceReadable(name) || sourceFormatOf(name) === "caption";
 }
 
 /**

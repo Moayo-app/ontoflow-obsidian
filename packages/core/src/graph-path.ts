@@ -16,6 +16,7 @@
 //    걸음 쌍의 일이라, 걷기의 자리가 노드가 아니라 「노드 + 분류로만 들어왔는가」다. 분류를 골라 물으면(`families` 에
 //    분류) 묻는 사람이 분류의 길을 원하는 것이라 막지 않는다.
 // 읽기 전용이다 — 쓰기 SQL 이 없다.
+import { peerIds } from "./graph-query.js";
 import { isLinkHubNode, LINK_HUB_MIN_SOURCES } from "./map-shape.js";
 import { SYSTEM_META_VERBS, type Registry, type Superclass } from "./registry.js";
 import type { GraphStore } from "./store.js";
@@ -67,6 +68,8 @@ export interface PathStep {
   srcLost: boolean;
   /** 같은 두 노드 사이에 걸을 수 있는 다른 관계 수 — 실린 것은 그중 하나다. */
   others: number;
+  /** 동료가 공유한 관계 (ISSUE-1840) — 내 것에는 칸이 없다. */
+  theirs?: true;
 }
 
 export interface GraphPath {
@@ -351,6 +354,7 @@ export interface PathFullEdge {
   confidence: number;
   excerpt: string | null;
   srcLost: boolean;
+  theirs?: boolean;
 }
 
 /** 뽑힌 경로를 응답의 꼴로 — 이름 · 온 칸 · 상위분류를 붙인다. */
@@ -378,6 +382,7 @@ export function shapePaths(
         excerpt: full?.excerpt ?? null,
         srcLost: full?.srcLost ?? false,
         others: index.between(e.s, e.o).length - 1,
+        ...(full?.theirs === true ? { theirs: true as const } : {}),
       };
     }),
   }));
@@ -436,9 +441,10 @@ export function pathsBetween(
   const nameOf = (id: string): string => nodes.get(id)?.name ?? id;
   const picked = pickPaths(index, dag, from.id, to.id, nameOf);
   const full = new Map<string, PathFullEdge>();
+  const peers = peerIds(store);
   for (const id of new Set(picked.flatMap((p) => p.edges.map((e) => e.id)))) {
     const r = all(store, "SELECT confidence, excerpt, src_lost FROM edges WHERE id = ?", [id])[0];
-    if (r !== undefined) full.set(id, { confidence: r.confidence as number, excerpt: (r.excerpt as string | null) ?? null, srcLost: r.src_lost === 1 });
+    if (r !== undefined) full.set(id, { confidence: r.confidence as number, excerpt: (r.excerpt as string | null) ?? null, srcLost: r.src_lost === 1, theirs: peers.has(id) });
   }
   return { from: from.name, to: to.name, maxHops, paths: shapePaths(index, picked, nameOf, (id) => full.get(id), familyOf), reason: null };
 }

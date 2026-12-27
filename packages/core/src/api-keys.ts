@@ -120,6 +120,18 @@ export function apiKeyAllowedPath(method: string, path: string): boolean {
   );
 }
 
+// ---- 올리기 키 (ISSUE-2016) — 자동화 도구에 넣는 키 ----
+//
+// 노트 올리기 한 경로만 연다. 일반 키와 **다른 목록 · 다른 접두**다(AI 연결 키와 같은 이유): `apiKeys` 에 권한 칸을
+// 더하면, 그 칸을 모르는 옛 허브로 되돌렸을 때 이 키가 전체 권한이 된다. 목록이 갈려 있으면 401 이다.
+export const UPLOAD_KEY_PREFIX = `${API_KEY_PREFIX}up_`;
+
+export const mintUploadKeyPlain = (): string => `${UPLOAD_KEY_PREFIX}${mintApiKeyPlain().slice(API_KEY_PREFIX.length)}`;
+
+export function uploadKeyAllowedPath(method: string, path: string): boolean {
+  return method === "POST" && path === "/v1/ingest/upload";
+}
+
 /** 회수 — 없는 키면 null: 호출자가 404 로 세운다. */
 export function revokeApiKey<T extends { apiKeys?: readonly HubApiKey[] }>(account: T, keyId: string): T | null {
   const keys = account.apiKeys ?? [];

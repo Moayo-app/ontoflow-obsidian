@@ -160,6 +160,12 @@ describe("오류 문장", () => {
     if (status !== 502) expect(text).not.toMatch(/try again/i); // 기다려서 풀리는 일이 아니다
   });
 
+  it("428 이라도 거주 국가를 확인해야 하는 계정에는 데이터베이스를 고르라고 하지 않는다 (ISSUE-2032)", async () => {
+    const text = errorText("en", await refuse(428, { problems: ["서버 사유"], codes: ["personal-country"] }));
+    expect(text).toMatch(/Confirm the country you live in/);
+    expect(text).not.toMatch(HANGUL);
+  });
+
   it("직접 고치는 파일이 깨지면 한국어 화면은 어디가 틀렸는지 덧붙인다", () => {
     const e = caught(() => parseRegistry("[]"));
     expect(errorText("ko", e)).toMatch(/registry\.yml.*\(.+\)$/);

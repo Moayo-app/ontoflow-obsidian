@@ -164,8 +164,7 @@ export interface PropEntry {
 /**
  * 여러 출처의 속성을 표시 줄로 접는다 (조직 합집합 #214·#53 — 멤버마다 자기 그래프의 값을
  * 들고 온다). 같은 키·같은 값은 한 줄로 합쳐지고, **값이 갈리면 두 줄로 선다** — 합의는
- * 접고 불일치는 숨기지 않는다. `unionMapOf` 가 병존을 수(members)로 접고 「상세는 노드 쪽
- * 몫」이라 둔 그 상세가 여기다. 순서는 키 → 값 사전순(결정적).
+ * 접고 불일치는 숨기지 않는다. 지도의 노드 상세가 이 목록을 쓴다(ISSUE-1840). 순서는 키 → 값 사전순(결정적).
  */
 export function foldProps(sources: readonly string[]): PropEntry[] {
   const seen = new Map<string, PropEntry>();

@@ -37,7 +37,36 @@ export class HubError extends Error {
   }
 }
 
+/**
+ * 잘린 답 (ISSUE-1821) — 엔진이 길이 한도에서 끊었다(`finish_reason: length`). 스키마 위반과 다른 실패다:
+ * 같은 요청을 그대로 다시 보내면 또 한도까지 쓴다 — 추출은 본문을 나눈다(되풀이는 그 전에 한 번 알리고 되묻는다 · ISSUE-1841).
+ * 나눌 수 없으면 엔진 기각(422)이다.
+ */
+export class OutputTruncatedError extends HubError {
+  /** `repeated` = 길이 한도가 아니라 같은 항목의 되풀이를 보고 우리가 끊었다. */
+  constructor(readonly repeated = false) {
+    super(422, [repeated ? "AI 답이 같은 내용만 되풀이해 중간에 끊었습니다" : "AI 답이 길이 한도에서 잘렸습니다"]);
+    this.name = "OutputTruncatedError";
+  }
+}
+
 // ---- 엔진 계약 (AC7) ----
+
+/**
+ * 추출 답의 길이 한도 (ISSUE-1821) — 토큰. 한도가 없으면 끝내지 못하는 답이 문맥 한도(8,192)까지 쓴다.
+ * 운영 실측(2026-12-19): 2,000 을 넘긴 답 392개 중 390개가 잘린 답이었고, 그 390개가 엔진 처리 시간의 66~86% 를 썼다.
+ */
+export const EXTRACT_MAX_OUTPUT_TOKENS = 2000;
+
+/**
+ * 새 항목 없이 이미 낸 항목만 이만큼 이어지면 답을 끊는다 (ISSUE-1821) — 길이 한도까지 기다리지 않는다.
+ * 실측(2026-12-20 · 회사 문서와 시험 노트): 한도에서 잘린 답 22개가 전부 같은 항목의 되풀이였고 15 면 전부 걸려 그 토큰의
+ * 58% 를 아낀다. 끝까지 간 답 505개에서 가장 긴 되풀이는 9 였다 — 잘못 끊으면 나눌 수 없는 노트가 보류되므로 여유를 둔다.
+ */
+export const REPEATED_ITEMS_LIMIT = 15;
+
+/** 본문 조각 하나가 쓸 수 있는 잘린 답의 수 (ISSUE-1821) — 다 쓰면 그 노트를 보류한다. 되풀이를 보고 일찍 끊은 답은 절반으로 센다(값이 절반 아래다). */
+export const MAX_TRUNCATED_CALLS = 3;
 
 export interface EngineCall {
   model: string;
@@ -45,10 +74,17 @@ export interface EngineCall {
   temperature: 0;
   prompt: string;
   schema: Record<string, unknown>; // output json_schema — 동사 enum 포함
+  /** 답 길이 한도 (ISSUE-1821) — 실린 호출은 잘린 답을 `OutputTruncatedError` 로 받는다. 전송 여부는 엔진 설정이 정한다. */
+  maxTokens?: number;
 }
 
 export interface Engine {
   complete(call: EngineCall): Promise<string>;
+  /**
+   * 이 노트의 추출에 쓸 엔진 (ISSUE-1917) — 없으면 자기 자신이다. 추출만 부른다: 정규화 · 승격 같은 다른 호출은
+   * 늘 `complete` 로 바로 간다. 우리 서빙의 어댑터만 구현한다 — 사용자 엔드포인트(BYO)에는 없다.
+   */
+  forNote?(note: string): Engine;
 }
 
 // 싱킹 off 가 계약이다 — 미명시·true 는 거부한다 (AC7).
@@ -125,6 +161,7 @@ export function buildEngineCall(prompt: string, registry: Registry): EngineCall 
     temperature: 0,
     prompt,
     schema: engineOutputSchema(registry),
+    maxTokens: EXTRACT_MAX_OUTPUT_TOKENS,
   };
 }
 
@@ -646,6 +683,22 @@ export const PROMPT_CANDIDATES: readonly PromptCandidate[] = [
     ],
     verbs: [],
   },
+  // 셋째 판 (지도 #1616 · 수단 고르기 #1626) — 영어 개인 노트 5차분 개발 분할의 못 맞춘 45건 중 약 16건이 「관계는
+  // 찾았는데 끝점이 길다」였다(#1787 측정). 그 두 꼴을 따로 겨냥한다. 옛 `modifier`(때 · 횟수를 꾸미는 말)와 다른 문장이다.
+  {
+    id: "thing",
+    rules: [
+      "끝점은 사물·사람·개념의 이름이다 — 일어난 일이나 동작을 풀어 쓴 구(「~하기」·「~되는 것」, 영어의 동명사구·동사구)는 끝점이 될 수 없고, 그 구 안의 이름만 끝점으로 쓴다: 「switching to oat flour」의 끝점은 「oat flour」이고 「varnish cracking early」의 끝점은 「varnish」다. 이 규칙은 끝점 표기만 바꾼다 — 이 규칙을 이유로 새 엣지를 만들지 않는다.",
+    ],
+    verbs: [],
+  },
+  {
+    id: "bare",
+    rules: [
+      "끝점 이름은 본문의 낱말 그대로 쓰되 가장 짧은 이름이다 — 앞에 붙은 관사·소유격·수량과 크기·상태·인상을 말하는 꾸밈말은 뗀다: 「my wobbly rented tripod」의 끝점은 「tripod」다. 종류를 가르는 말(「oat flour」의 「oat」)은 남긴다. 이 규칙은 끝점 표기만 바꾼다 — 이 규칙을 이유로 새 엣지를 만들지 않는다.",
+    ],
+    verbs: [],
+  },
 ];
 
 /** 후보 id 들 → 후보. 모르는 id · 겹친 id 는 선다 — 오타 난 후보가 조용히 p3 로 재어지면 안 된다. */
@@ -810,6 +863,12 @@ export function buildRetryPrompt(prompt: string, problems: readonly string[]): s
   return `${prompt}\n\n직전 출력은 아래 계약을 어겨 버려졌다. 같은 입력에서 이 위반만 고쳐 다시 출력한다.\n${feedback}`;
 }
 
+/**
+ * 되풀이해 끊은 답을 한 번 되물을 때 붙이는 말 (ISSUE-1841) — 첫 요청의 지시문은 그대로다.
+ * 나눠 물으면 본문 앞뒤에 걸친 관계를 잃을 수 있다(실측 한 노트: 정답 16건 중 되묻기 9 · 나누기 3).
+ */
+export const REPEATED_FEEDBACK = "같은 관계를 되풀이해 답이 끝나지 않았다 — 관계마다 한 번만 쓰고, 본문에 더 없으면 배열을 닫고 끝낸다";
+
 // 스키마 위반 출력은 기각·재시도, 소진되면 호출 측이 그 노트만 보류한다 (AC8·AC11).
 async function callEngine(engine: Engine, prompt: string, registry: Registry): Promise<EngineOutput> {
   const problems: string[] = [];
@@ -827,6 +886,75 @@ async function callEngine(engine: Engine, prompt: string, registry: Registry): P
     }
   }
   throw new HubError(422, problems);
+}
+
+/** 조각을 둘 이상으로 나눈다 (ISSUE-1821). 나눌 수 없으면 빈 목록이다. */
+type Bisect = (chunk: string) => string[];
+
+// 반에서 시작해 조금씩 크게 나눠 본다 — 문단 하나가 절반을 넘으면 반으로는 나눌 수 없지만 그 문단을 떼어 낼 수는 있다.
+function bisectBy(split: (text: string, budget: number) => string[], chunk: string): string[] {
+  for (const share of [1 / 2, 2 / 3, 4 / 5]) {
+    try {
+      const parts = split(chunk, Math.ceil(estimateTokens(chunk) * share));
+      if (parts.length > 1) return parts;
+    } catch (e) {
+      if (!(e instanceof SplitError)) throw e;
+    }
+  }
+  return [];
+}
+
+const bisectBody: Bisect = (chunk) => bisectBy(splitBody, chunk);
+
+// 디프는 헝크 사이에서 먼저 나눈다. 지운 줄이 있는 헝크는 나누지 않는다 — 고친 문장의 옛 줄과 새 줄이 다른 조각에 가면
+// 앞 조각이 멀쩡한 관계를 철회하고, 뒤 조각의 같은 관계는 「이미 있는 관계」로 걸러져 사라진다.
+const bisectDiff: Bisect = (chunk) => {
+  const lines = chunk.split("\n");
+  const starts = lines.flatMap((l, i) => (/^@@ -\d/.test(l) ? [i] : []));
+  const first = starts[0];
+  if (first === undefined) return bisectBody(chunk); // 수신함 캡처 본문 — 디프가 아니다
+  const middle = starts[Math.ceil(starts.length / 2)];
+  if (middle !== undefined) {
+    return [lines.slice(0, middle).join("\n"), [...lines.slice(0, first), ...lines.slice(middle)].join("\n")];
+  }
+  return lines.slice(first).some((l) => l.startsWith("-")) ? [] : bisectBy(splitDiff, chunk);
+};
+
+/**
+ * 본문 조각 하나의 추출 (ISSUE-1821) — 답이 잘리면 조각을 나눠 원래 순서로 다시 묻는다.
+ * 첫 답이 되풀이로 끊겼으면 나누기 전에 같은 본문을 한 번 되묻는다 (ISSUE-1841). 그 답도 못 쓰면(되풀이 · 잘림 · 위반)
+ * 그다음은 되묻지 않았을 때와 같다 — 되물은 답은 아래 횟수에 세지 않는다. 세면 나눠서 살던 노트가 새로 보류된다.
+ * 잘린 답은 조각 하나에 `MAX_TRUNCATED_CALLS` 번까지다(일찍 끊은 답은 두 배까지): 그 하나가 정상 답 여러 개의 값이라, 다 쓰면 남은 조각을 묻지 않고 노트를 보류한다.
+ */
+async function extractChunk(
+  engine: Engine,
+  registry: Registry,
+  chunk: string,
+  promptOf: (chunk: string) => string,
+  bisect: Bisect,
+): Promise<EngineOutput[]> {
+  let truncated = 0;
+  const ask = async (part: string): Promise<EngineOutput[]> => {
+    try {
+      return [await callEngine(engine, promptOf(part), registry)];
+    } catch (e) {
+      if (!(e instanceof OutputTruncatedError)) throw e;
+      if (e.repeated && part === chunk) {
+        try {
+          return [await callEngine(engine, buildRetryPrompt(promptOf(part), [REPEATED_FEEDBACK]), registry)];
+        } catch (again) {
+          if (!(again instanceof HubError && again.status === 422)) throw again; // 전송 실패는 지금처럼 노트를 보류한다
+        }
+      }
+      truncated += e.repeated ? 0.5 : 1;
+      const parts = truncated >= MAX_TRUNCATED_CALLS ? [] : bisect(part);
+      if (parts.length < 2) throw e; // 일시 보류다 — 분할 실패(영구)로 바꾸지 않는다
+      const outputs: EngineOutput[] = [];
+      for (const p of parts) outputs.push(...(await ask(p)));
+      return outputs;
+    }
+  };
+  return ask(chunk);
 }
 
 const edgeKey = (e: { s: string; v: string; o: string }) => `${e.s}\u0000${e.v}\u0000${e.o}`;
@@ -880,6 +1008,28 @@ export async function mapNotePool<T, R>(
   return results;
 }
 
+/**
+ * 다른 엔진으로 가는 노트를 뒤로 미뤄 돌린다 (ISSUE-1919) — 결과의 순서는 입력 그대로다.
+ * 엔진 둘이 GPU 한 장에서 번갈아 뜨므로, 섞인 순서대로 돌리면 노트마다 엔진을 바꾼다(한 번에 6분). `forNote` 가 없는
+ * 엔진(사용자 엔드포인트 · 스위치가 꺼진 우리 서빙)은 입력 순서 그대로다.
+ */
+async function mapNotesByEngine<T, R>(
+  engine: Engine,
+  items: readonly T[],
+  noteOf: (item: T) => string,
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const forNote = engine.forNote?.bind(engine);
+  if (forNote === undefined) return mapNotePool(items, concurrency, fn);
+  const indexed = items.map((item, i) => ({ item, i, later: forNote(noteOf(item)) !== engine }));
+  const order = [...indexed.filter((x) => !x.later), ...indexed.filter((x) => x.later)];
+  const done = await mapNotePool(order, concurrency, (x) => fn(x.item));
+  const results = new Array<R>(items.length);
+  order.forEach((x, k) => (results[x.i] = done[k] as R));
+  return results;
+}
+
 export async function extractIncremental(
   engine: Engine,
   request: IncrementalRequest,
@@ -916,16 +1066,14 @@ export async function extractIncremental(
     const outputs: EngineOutput[] = [];
     try {
       for (const chunk of chunks) {
-        outputs.push(
-          dropSplitCauses(
-            restoreOutputBrackets(
-              await callEngine(engine, buildIncrementalPrompt(change.note, chunk, context, request.registry), request.registry),
-              change.diff,
-            ),
-            change.diff,
-            change.note,
-          ),
+        const outs = await extractChunk(
+          engine.forNote?.(change.note) ?? engine,
+          request.registry,
+          chunk,
+          (part) => buildIncrementalPrompt(change.note, part, context, request.registry),
+          bisectDiff,
         );
+        for (const out of outs) outputs.push(dropSplitCauses(restoreOutputBrackets(out, change.diff), change.diff, change.note));
       }
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
@@ -935,7 +1083,7 @@ export async function extractIncremental(
     return { outputs, context };
   };
 
-  const results = await mapNotePool(changes, clampExtractConcurrency(concurrency, 1), async (change) => {
+  const results = await mapNotesByEngine(engine, changes, (c) => c.note, clampExtractConcurrency(concurrency, 1), async (change) => {
     const result = await extractNote(change);
     tick(); // 닫힘(진행 보고)은 완료 순 — 병합은 아래에서 입력 순으로 수렴한다
     return result;
@@ -1081,13 +1229,14 @@ export async function extractReindex(
     const outputs: EngineOutput[] = [];
     try {
       for (const chunk of chunks) {
-        outputs.push(
-          dropSplitCauses(
-            restoreOutputBrackets(await callEngine(engine, buildReindexPrompt(note, chunk, request.registry, candidateRules), request.registry), body),
-            body,
-            note,
-          ),
+        const outs = await extractChunk(
+          engine.forNote?.(note) ?? engine,
+          request.registry,
+          chunk,
+          (part) => buildReindexPrompt(note, part, request.registry, candidateRules),
+          bisectBody,
         );
+        for (const out of outs) outputs.push(dropSplitCauses(restoreOutputBrackets(out, body), body, note));
       }
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
@@ -1096,7 +1245,7 @@ export async function extractReindex(
     return { outputs };
   };
 
-  const results = await mapNotePool(notes, clampExtractConcurrency(concurrency, 1), async (noteInput) => {
+  const results = await mapNotesByEngine(engine, notes, (n) => n.note, clampExtractConcurrency(concurrency, 1), async (noteInput) => {
     const result = await extractNote(noteInput);
     tick(); // 닫힘(진행 보고)은 완료 순 — 병합은 아래에서 입력 순으로 수렴한다
     return result;

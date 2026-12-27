@@ -12,7 +12,7 @@ Every finding is grounded in your own notes. One contradiction, one gap, one une
 - **Grounded answers** — every finding links straight to its source notes.
 - **Whichever LLM you use, the side that knows you is yours** — external AIs like Claude or GPT ride on top of your knowledge through MCP. You are not tied to any vendor.
 - **You own it** — your database lives in your place: SQLite inside the vault (default) or a PostgreSQL you own. Export everything as JSON-LD or GraphML at any time, locally, for free.
-- **Privacy options** — the default is hosted processing with zero retention (no content is stored). If you prefer, bring your own endpoint: process only with a local model on your machine (Ollama, vLLM, LM Studio) so note content never leaves the device.
+- **Privacy options** — the default is hosted processing with zero retention (no content is stored). If you prefer, bring your own endpoint: process with a local model on your machine (Ollama, vLLM, LM Studio) so note content does not go to the OntoFlow server.
 
 The engine behind all of this is a knowledge graph of closed verbs — notes connect by meaning (supports, refutes, is part of, causes…), not just links, and every machine suggestion waits for your confirmation in the review inbox. The graph is the engine, not the storefront: what you see are findings, not a picture.
 
@@ -42,8 +42,8 @@ After you connect, it talks to these places only:
 | Where | What | When |
 | --- | --- | --- |
 | OntoFlow server (the address you enter in settings) | Note content to extract, structured results | During indexing and import. The server **keeps no content** (zero retention) |
-| BYO endpoint (the address you enter) | Note content to extract | When you configure BYO. In that case content **never leaves your machine** |
-| Your own PostgreSQL (via the server) | Your graph database | When you choose `pg` as your database |
+| BYO endpoint (the address you enter) | Note content to extract | When you configure BYO. In that case note content goes **only to this address**, not to the OntoFlow server |
+| Your own PostgreSQL or workspace database (via the server) | Your graph database, including the lines that contain a link (up to 160 characters each) | When you choose `pg` as your database or select a workspace |
 
 - **Stays on your device**: the API key and BYO API key exist only in this plugin's settings store (`data.json`) and flow only as call headers — never in note content, logs, or error messages.
 - **External source connections** (OneNote, Evernote, Dropbox) finish their OAuth in the OntoFlow console — tokens go straight to the server's encrypted credential store and **this plugin never sees them**. The settings-tab buttons just open that page in your browser.

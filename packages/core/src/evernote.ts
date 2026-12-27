@@ -79,9 +79,16 @@ const ENTITIES: Record<string, string> = {
   "&apos;": "'",
 };
 
+/** 줄 끝 빈칸 걷기 — 정규식(`[ \t]+$`)은 빈칸이 길게 이어지면 길이의 제곱으로 느려져 허브를 멈춘다. */
+function trimLineEnd(line: string): string {
+  let end = line.length;
+  while (end > 0 && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
+  return line.slice(0, end);
+}
+
 function decodeEntities(text: string): string {
   return text
-    .replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code)))
+    .replace(/&#(\d+);/g, (whole, code: string) => (Number(code) <= 0x10ffff ? String.fromCodePoint(Number(code)) : whole))
     .replace(/&(nbsp|lt|gt|quot|#39|apos);/g, (m) => ENTITIES[m] ?? m)
     .replace(/&amp;/g, "&"); // 마지막 — 이중 디코드 방지
 }
@@ -107,7 +114,7 @@ export function enmlToMd(enml: string): string {
     .replace(/<[^>]+>/g, "");
   text = decodeEntities(text)
     .split("\n")
-    .map((l) => l.replace(/[ \t]+$/, ""))
+    .map(trimLineEnd)
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

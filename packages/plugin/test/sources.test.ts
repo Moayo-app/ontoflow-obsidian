@@ -125,7 +125,7 @@ describe("폴더 리더가 읽는 형식 (#672)", () => {
     expect((await folderSourceReader(root, fs).list()).length).toBe(0);
 
     const reader = folderSourceReader(root, fs, () =>
-      Promise.resolve({ extractText: async () => ({ totalPages: 1, text: "초록\n\n본문" }) }),
+      Promise.resolve({ extractText: async () => ({ totalPages: 1, text: ["초록\n\n본문"] }) }),
     );
     expect((await reader.list()).map((f) => f.path)).toEqual(["논문.pdf.md"]);
     expect(await reader.read("논문.pdf.md")).toBe("초록\n\n본문");

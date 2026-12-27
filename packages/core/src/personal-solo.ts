@@ -60,6 +60,8 @@ export class PersonalSoloStopped extends Error {
   constructor(
     readonly anchor: string,
     readonly refusal: PersonalSoloRefusal,
+    /** 확인하지 못한 까닭 — 오류 이름과 상태뿐이다(로그의 `errorName`). */
+    readonly why: string | null = null,
   ) {
     super(`혼자 쓰는 도구 가져오기를 멈췄습니다 (${anchor}): ${PERSONAL_SOLO_PROBLEMS[refusal]}`);
     this.name = "PersonalSoloStopped";
@@ -69,24 +71,32 @@ export class PersonalSoloStopped extends Error {
 /** 사실을 묻는 손 — 수집 클라이언트의 선택 구현이다. 없거나 던지면 「확인하지 못했다」다. */
 export type PersonalSoloFactsOf = (anchor: string) => Promise<PersonalSoloFacts>;
 
+/** 오류의 이름과 HTTP 상태만 뽑는다 — 문장은 싣지 않는다(이름 · 글이 섞일 수 있다). */
+export function soloFailureName(e: unknown): string {
+  const name = e instanceof Error && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(e.name) ? e.name : "Error";
+  const status = (e as { status?: unknown } | null)?.status;
+  return typeof status === "number" && Number.isInteger(status) ? `${name}.${String(status)}` : name;
+}
+
 /** 사실을 물어 거절 이유를 낸다 — 손이 없거나 · 던지거나 · 늦으면 「확인하지 못했다」다. 연결과 가져오기가 같은 판정을 쓴다. */
 export async function personalSoloCheck(
   factsOf: PersonalSoloFactsOf | undefined,
   anchor: string,
   ownerAttested = false,
-): Promise<{ refusal: PersonalSoloRefusal | null; viewerId: string | null }> {
-  if (factsOf === undefined) return { refusal: "unverified", viewerId: null };
+): Promise<{ refusal: PersonalSoloRefusal | null; viewerId: string | null; cause: string | null }> {
+  if (factsOf === undefined) return { refusal: "unverified", viewerId: null, cause: "no-check" };
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const facts = await Promise.race([
       factsOf(anchor),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("timeout")), PERSONAL_REPO_CHECK_TIMEOUT_MS);
+        timer = setTimeout(() => reject(Object.assign(new Error("timeout"), { name: "timeout" })), PERSONAL_REPO_CHECK_TIMEOUT_MS);
       }),
     ]);
-    return { refusal: personalSoloRefusal(facts, ownerAttested), viewerId: facts.viewerId };
-  } catch {
-    return { refusal: "unverified", viewerId: null };
+    const refusal = personalSoloRefusal(facts, ownerAttested);
+    return { refusal, viewerId: facts.viewerId, cause: refusal === "unverified" ? "facts-incomplete" : null };
+  } catch (e) {
+    return { refusal: "unverified", viewerId: null, cause: soloFailureName(e) };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -94,7 +104,7 @@ export async function personalSoloCheck(
 
 /** 가져오기의 첫 문 — 통과하면 나의 id 를 준다. 본문 요청보다 먼저 돈다. */
 export async function assertPersonalSolo(factsOf: PersonalSoloFactsOf | undefined, anchor: string, ownerAttested = false): Promise<string> {
-  const { refusal, viewerId } = await personalSoloCheck(factsOf, anchor, ownerAttested);
-  if (refusal !== null || viewerId === null) throw new PersonalSoloStopped(anchor, refusal ?? "unverified");
+  const { refusal, viewerId, cause } = await personalSoloCheck(factsOf, anchor, ownerAttested);
+  if (refusal !== null || viewerId === null) throw new PersonalSoloStopped(anchor, refusal ?? "unverified", cause);
   return viewerId;
 }

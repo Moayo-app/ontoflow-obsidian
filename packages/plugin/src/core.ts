@@ -113,7 +113,9 @@ export {
   saveResurfaceState,
 } from "../../core/src/resurface.js";
 export type { ResurfaceFinding, ResurfaceReportCopy, ResurfaceState } from "../../core/src/resurface.js";
-export type { ProblemCode, ProblemCodeName } from "../../core/src/problem-code.js";
+export { problemKeysOf } from "../../core/src/problem-code.js";
+export type { ProblemCode, ProblemCodeName, ProblemKey } from "../../core/src/problem-code.js";
+export { SERVER_PROBLEMS_EN } from "../../core/src/server-problems-en.js";
 
 // 첫 색인 하이라이트 (#89) — 온보딩 완료 화면의 「이게 네 노트에서 나왔다」.
 export { firstIndexHighlights } from "../../core/src/resurface.js";
@@ -229,3 +231,7 @@ export { SENSITIVE_CONSENT_TEXT, SENSITIVE_CONSENT_TEXT_EN } from "../../core/sr
 
 export type { MergeProposal } from "../../core/src/normalize.js";
 export type { PromotionCandidate } from "../../core/src/promote.js";
+
+// 공유 확인창의 수 (ISSUE-1770).
+export { noteShareEffect } from "../../core/src/share-effect.js";
+export type { NoteShareEffect } from "../../core/src/share-effect.js";

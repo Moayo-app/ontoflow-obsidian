@@ -24,6 +24,7 @@ import {
 import { judgePromotions, promotionTargets, type PromotionCandidate, type PromotionTarget } from "./promote.js";
 import type { Observation, Registry } from "./registry.js";
 import type { EdgeRetract, EdgeWrite, NormalizationDictionary } from "./store.js";
+import { workEngineModelFor } from "./work-engine.js";
 
 // 정규화가 응답에 더하는 것 — 둘 다 정본 면의 입력 재료다.
 export interface NormalizedExtras {
@@ -50,6 +51,8 @@ export interface PromotionExtras {
 export interface ProcessOptions {
   /** 승격 판정을 미룬다 — 엔진 호출 없이 대상만 돌려준다. */
   deferPromotion?: boolean;
+  /** 정규화 단이 미리 묻는 이름 수 (ISSUE-1822) — 기본 1(하나씩). 품질 기록은 넘기지 않는다. */
+  nameLookahead?: number;
 }
 
 async function promotionOf(
@@ -109,12 +112,29 @@ function dedupeBy<T>(items: readonly T[], key: (item: T) => string): T[] {
   });
 }
 
+/**
+ * 업무 글에만 나온 이름 (ISSUE-1952) — 새 이름이면 엔진에 묻지 않고 따로 둔다. 업무 글 85장으로 재니(#1947) 엔진이 합친
+ * 쌍의 약 절반이 서로 다른 것이었고, 합친 뒤 정답과 맞는 관계가 는 회가 없었다. 개인 노트에도 나온 이름은 전처럼 묻는다.
+ * 업무 글만 가져올 때 r2 로 되돌리는 약 6분도 없어진다 — 이 판정이 늘 r2 를 부르기 때문이다(#1940).
+ */
+function namesOnlyInWorkNotes(items: readonly { s: string; o: string; note: string | null }[]): Set<string> {
+  const work = new Set<string>();
+  const others = new Set<string>();
+  for (const { s, o, note } of items) {
+    const into = note !== null && workEngineModelFor(note) !== null ? work : others;
+    into.add(s.trim()).add(o.trim());
+  }
+  for (const name of others) work.delete(name);
+  return work;
+}
+
 async function normalizeOutputs(
   engine: Engine,
   dictionary: NormalizationDictionary,
   add: EdgeWrite[],
   retract: EdgeRetract[],
   onName?: (done: number, total: number) => void,
+  nameLookahead?: number,
 ): Promise<{ add: EdgeWrite[]; retract: EdgeRetract[]; resolutions: NameResolution[] } & NormalizedExtras> {
   // 지시어 해소 (ISSUE-519) — 「이 티켓」이 이름으로 판정대에 오르기 전에 출처 노트 제목으로
   // 풀린다. 결정 연산(엔진 0)이라 이 단의 비용은 0 이고, 지시어 없는 입력은 그대로 지난다.
@@ -127,7 +147,11 @@ async function normalizeOutputs(
   }
   // 판정 실패는 normalize.ts 의 보수 기본(미병합 통과·기록)이 삼킨다 (#9 AC4) — 여기서
   // 추출 산출이 유실되는 경로는 없다.
-  const result = await normalizeEntities(engine, { names, dictionary, linked }, onName);
+  const unasked = namesOnlyInWorkNotes([
+    ...addResolved.map((e) => ({ s: e.s, o: e.o, note: e.src.note })),
+    ...retractResolved.map((e) => ({ s: e.s, o: e.o, note: e.note })),
+  ]);
+  const result = await normalizeEntities(engine, { names, dictionary, linked, unasked }, onName, nameLookahead);
   return {
     add: dedupeBy(
       applyResolutionsToWrites(addResolved, result.resolutions),
@@ -154,7 +178,7 @@ export async function processIncremental(
   onName?: (done: number, total: number) => void,
   /**
    * 노트 동시성 (ISSUE-855) — 추출 단과 승격 단(ISSUE-857 — 판정끼리 독립)에 전달한다.
-   * 정규화 단은 사전 순서 의존이라 비범위.
+   * 정규화 단은 사전 순서 의존이라 따로 정한다(`ProcessOptions.nameLookahead`).
    */
   concurrency?: number,
   options?: ProcessOptions,
@@ -164,7 +188,7 @@ export async function processIncremental(
     request.dictionary ?? emptyDictionary(),
     (request.context ?? []).flatMap((e) => [e.s, e.o]),
   );
-  const normalized = await normalizeOutputs(engine, dictionary, extracted.add, extracted.retract, onName);
+  const normalized = await normalizeOutputs(engine, dictionary, extracted.add, extracted.retract, onName, options?.nameLookahead);
   // 승격 판정은 정규화가 끝난 엣지 위에 선다 — 후보의 (s, o, note) 가 정본에 박힐 그 엣지라,
   // 수락 패치(폴백 철회 + 사람이 고른 동사)가 엇나갈 자리가 없다. 실패는 후보 0 으로 접힌다.
   const promoted = await promotionOf(engine, request.registry, normalized.add, extracted.proposals, normalized.resolutions, concurrency, options);
@@ -195,8 +219,9 @@ export async function normalizeReindexEdges(
   edges: readonly EdgeWrite[],
   dictionary?: NormalizationDictionary,
   onName?: (done: number, total: number) => void,
+  nameLookahead?: number,
 ): Promise<ReindexNormalization> {
-  const normalized = await normalizeOutputs(engine, dictionary ?? emptyDictionary(), [...edges], [], onName);
+  const normalized = await normalizeOutputs(engine, dictionary ?? emptyDictionary(), [...edges], [], onName, nameLookahead);
   return {
     edges: normalized.add,
     aliases: normalized.aliases,
@@ -214,13 +239,13 @@ export async function processReindex(
   onName?: (done: number, total: number) => void,
   /**
    * 노트 동시성 (ISSUE-855) — 추출 단과 승격 단(ISSUE-857)에 전달한다. 정규화 단은 사전 순서
-   * 의존이라 비범위.
+   * 의존이라 따로 정한다(`ProcessOptions.nameLookahead`).
    */
   concurrency?: number,
   options?: ProcessOptions,
 ): Promise<PipelineReindexResponse> {
   const extracted = await extractReindex(engine, request, onNote, concurrency);
-  const normalized = await normalizeReindexEdges(engine, extracted.edges, request.dictionary, onName);
+  const normalized = await normalizeReindexEdges(engine, extracted.edges, request.dictionary, onName, options?.nameLookahead);
   const promoted = await promotionOf(engine, request.registry, normalized.edges, extracted.proposals, normalized.resolutions, concurrency, options);
   return {
     edges: normalized.edges,

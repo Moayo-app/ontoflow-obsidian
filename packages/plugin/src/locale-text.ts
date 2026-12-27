@@ -3,9 +3,11 @@
 // 그래서 이미 저장된 항목도, 옵시디언 언어를 바꾼 사람도 같은 길을 탄다.
 import {
   SEED_REGISTRY,
+  SERVER_PROBLEMS_EN,
   findingParts,
   type FirstIndexHighlight,
   type ProblemCode,
+  type ProblemKey,
   type Registry,
   type ResurfaceFinding,
   type ResurfaceReportCopy,
@@ -144,7 +146,22 @@ const codesText = (P: PluginStrings, codes: readonly ProblemCode<PluginProblemCo
   [...new Set(codes.map((c) => fmt(P[ERROR_KEYS[c.code]], c.values ?? {})))].join(" ");
 
 /**
- * 서버가 거절한 이유를 상태로 말한다 — 서버의 사유는 한국어 한 벌이라 영어 화면이 그대로 못 쓴다.
+ * 서버의 안정 키 → 영어 문장 (ISSUE-1797) — 문장은 콘솔과 같은 목록에서 고른다. 모르는 키나 값이 빠진 키가
+ * 하나라도 있으면 null 이다: 이유 일부만 말하면 나머지가 없는 것처럼 읽힌다.
+ */
+function serverKeyText(keys: readonly ProblemKey[]): string | null {
+  const lines: string[] = [];
+  for (const key of keys) {
+    const { code, values } = typeof key === "string" ? { code: key, values: undefined } : key;
+    const tpl = SERVER_PROBLEMS_EN[code];
+    if (tpl === undefined || (tpl.match(/\{\w+\}/g) ?? []).some((m) => values?.[m.slice(1, -1)] === undefined)) return null;
+    lines.push(tpl.replace(/\{(\w+)\}/g, (_m, k: string) => values?.[k] ?? ""));
+  }
+  return lines.length === 0 ? null : [...new Set(lines)].join(" ");
+}
+
+/**
+ * 서버가 거절한 이유를 상태로 말한다 — 키가 없는 사유는 한국어 한 벌이라 영어 화면이 그대로 못 쓴다.
  * ⚠️ 한 상태가 여러 뜻을 진다: 409 는 연결 만료 · 대상 밖 · 조건이 깨진 연결이고(저장 겹침은 sync.ts 가
  * 먼저 처리한다), 403 은 권한 말고도 동의 전 · 이메일 인증 전이다. 그래서 하나로 단정하지 않고 볼 곳을 말한다.
  */
@@ -171,10 +188,18 @@ export function errorText(locale: PluginLocale, e: unknown): string {
   if (e instanceof HubClientError) {
     const codes = e.detail.codes ?? [];
     if (codes.length > 0 && codes[0]?.code !== "serverRefused") return codesText(P, codes);
-    return locale === "ko" && codes.length === 0 && e.problems.length > 0 ? e.problems.join(" · ") : statusText(P, e);
+    if (locale === "ko") return codes.length === 0 && e.problems.length > 0 ? e.problems.join(" · ") : statusText(P, e);
+    return serverKeyText(e.detail.serverKeys ?? []) ?? statusText(P, e);
   }
   if (!(e instanceof Error)) return String(e);
-  const { codes, problems } = e as { codes?: readonly ProblemCode<PluginProblemCode>[]; problems?: readonly string[] };
+  const { codes: keys, problems } = e as { codes?: readonly ProblemKey[]; problems?: readonly string[] };
+  // 정본을 읽고 쓰는 오류는 서버와 같은 키를 든다 (ISSUE-1797) — 이 기기의 문구 목록에 없는 키다.
+  const own = (k: ProblemKey): k is ProblemCode<PluginProblemCode> => typeof k !== "string" && k.code in ERROR_KEYS;
+  const codes = keys?.every(own) === true ? keys.filter(own) : undefined;
+  if (locale !== "ko" && keys !== undefined && codes === undefined) {
+    const said = serverKeyText(keys);
+    if (said !== null) return said;
+  }
   if (codes !== undefined && codes.length > 0) {
     const text = codesText(P, codes);
     // 사용자가 손으로 고치는 파일이다 — 어느 줄이 틀렸는지가 곧 할 일이라 한국어 화면은 사유를 덧붙인다.

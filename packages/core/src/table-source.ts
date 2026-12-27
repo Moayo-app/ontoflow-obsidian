@@ -130,8 +130,32 @@ export async function readXlsx(bytes: Uint8Array): Promise<TableDoc> {
       if (body === "quot") return '"';
       if (body === "apos") return "'";
       const code = body.charAt(1) === "x" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : whole;
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
     });
+
+  // ⚠️ 여기의 XML 은 남이 만든 파일이다 — 여는 표지에서 끝까지 훑는 정규식(`<row[^>]*>([\s\S]*?)</row>`)은 닫히지 않는
+  //    표지가 이어지면 길이의 제곱으로 느려져 허브를 멈춘다. indexOf 로 앞으로만 걷고, 닫는 표지가 없으면 거기서 끝낸다.
+  const inner = (xml: string, open: string, close: string, bare: boolean): string[] => {
+    const out: string[] = [];
+    let from = 0;
+    for (;;) {
+      const start = xml.indexOf(open, from);
+      if (start < 0) return out;
+      // `<t` 는 `<t>` · `<t ` 만이다 — `<tableParts>` 같은 다른 표지를 삼키지 않는다.
+      if (!bare && !/[\s>]/.test(xml.charAt(start + open.length))) {
+        from = start + open.length;
+        continue;
+      }
+      const gt = xml.indexOf(">", start);
+      const end = gt < 0 ? -1 : xml.indexOf(close, gt + 1);
+      if (end < 0) return out;
+      out.push(xml.slice(gt + 1, end));
+      from = end + close.length;
+    }
+  };
+  const textsIn = (xml: string): string => inner(xml, "<t", "</t>", false).map(unescape).join("");
+  /** `<이름` 으로 시작하는 태그들 — 다음 `<` 앞까지를 한 조각으로 본다. */
+  const tagsOf = (xml: string, name: string): string[] => xml.split("<").filter((piece) => piece.startsWith(name));
 
   // 공유 문자열 — `<si>` 하나가 서식 조각(`<r><t>`) 여럿으로 쪼개져 있을 수 있어 **이어 붙인다**.
   const shared: string[] = [];
@@ -139,9 +163,7 @@ export async function readXlsx(bytes: Uint8Array): Promise<TableDoc> {
     const xml = await textOf("xl/sharedStrings.xml");
     for (const si of xml.split("<si>").slice(1)) {
       const body = si.slice(0, si.indexOf("</si>") < 0 ? si.length : si.indexOf("</si>"));
-      let joined = "";
-      for (const m of body.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)) joined += unescape(m[1] ?? "");
-      shared.push(joined);
+      shared.push(textsIn(body));
     }
   }
 
@@ -150,14 +172,18 @@ export async function readXlsx(bytes: Uint8Array): Promise<TableDoc> {
   if (has("xl/styles.xml")) {
     const xml = await textOf("xl/styles.xml");
     const custom = new Map<number, string>();
-    for (const m of xml.matchAll(/<numFmt[^>]*numFmtId="(\d+)"[^>]*formatCode="([^"]*)"/g)) {
-      custom.set(Number(m[1]), unescape(m[2] ?? ""));
+    for (const tag of tagsOf(xml, "numFmt")) {
+      const id = /numFmtId="(\d+)"/.exec(tag)?.[1];
+      const code = /formatCode="([^"]*)"/.exec(tag)?.[1];
+      if (id !== undefined && code !== undefined) custom.set(Number(id), unescape(code).slice(0, 1000));
     }
     const builtin = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47]);
     const block = xml.slice(xml.indexOf("<cellXfs"));
     let index = 0;
-    for (const m of block.matchAll(/<xf[^>]*numFmtId="(\d+)"[^>]*>/g)) {
-      const id = Number(m[1]);
+    for (const tag of tagsOf(block, "xf")) {
+      const found = /numFmtId="(\d+)"/.exec(tag)?.[1];
+      if (found === undefined) continue;
+      const id = Number(found);
       const code = custom.get(id);
       const looksDate = code !== undefined && /[ymdhs]/.test(code.replace(/\[[^\]]*\]/g, "").replace(/"[^"]*"/g, ""));
       if (builtin.has(id) || looksDate) dateStyles.add(index);
@@ -187,14 +213,16 @@ export async function readXlsx(bytes: Uint8Array): Promise<TableDoc> {
   // 첫 시트라는 보장이 없다). rels 가 없으면 번호 순서로 떨어진다.
   const rels = new Map<string, string>();
   if (has("xl/_rels/workbook.xml.rels")) {
-    for (const m of (await textOf("xl/_rels/workbook.xml.rels")).matchAll(/Id="([^"]+)"[^>]*Target="([^"]+)"/g)) {
-      rels.set(m[1] ?? "", (m[2] ?? "").replace(/^\/?xl\//, "").replace(/^\.\//, ""));
+    for (const tag of tagsOf(await textOf("xl/_rels/workbook.xml.rels"), "Relationship")) {
+      const id = /Id="([^"]+)"/.exec(tag)?.[1];
+      const target = /Target="([^"]+)"/.exec(tag)?.[1];
+      if (id !== undefined && target !== undefined) rels.set(id, target.replace(/^\/?xl\//, "").replace(/^\.\//, ""));
     }
   }
   const planned: { name: string; entry: string }[] = [];
   if (has("xl/workbook.xml")) {
-    for (const m of (await textOf("xl/workbook.xml")).matchAll(/<sheet\s[^>]*\/?>/g)) {
-      const tag = m[0];
+    for (const tag of tagsOf(await textOf("xl/workbook.xml"), "sheet")) {
+      if (!/\s/.test(tag.charAt(5))) continue; // `<sheets>` · `<sheetPr>` 는 시트가 아니다
       const sheetName = unescape(/name="([^"]*)"/.exec(tag)?.[1] ?? "");
       const target = rels.get(/r:id="([^"]+)"/.exec(tag)?.[1] ?? "");
       const entry = target === undefined ? null : `xl/${target}`;
@@ -220,22 +248,37 @@ export async function readXlsx(bytes: Uint8Array): Promise<TableDoc> {
   };
 
   const sheets: TableSheet[] = [];
+  // 칸 번호는 파일이 적은 대로다 — `ZZZZZZ1` 한 칸이면 빈 칸 3억 개를 메우게 된다. Excel 의 마지막 열(XFD) 밖은
+  // 버리고, 메운 칸까지 합쳐 상한을 둔다(마지막 열만 쓴 행을 수없이 적는 꼴).
+  let room = 5_000_000;
   for (const sheet of planned) {
     const xml = await textOf(sheet.entry);
     const rows: string[][] = [];
-    for (const rowMatch of xml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)) {
+    for (const row of inner(xml, "<row", "</row>", true)) {
       const cells: string[] = [];
-      for (const cellMatch of (rowMatch[1] ?? "").matchAll(/<c\s([^>]*?)\/?>([\s\S]*?)(?:<\/c>|$)/g)) {
-        const attrs = cellMatch[1] ?? "";
-        const body = cellMatch[2] ?? "";
+      let from = 0;
+      for (;;) {
+        const start = row.indexOf("<c", from);
+        const gt = start < 0 ? -1 : row.indexOf(">", start);
+        if (gt < 0) break;
+        if (!/\s/.test(row.charAt(start + 2))) {
+          from = start + 2;
+          continue;
+        }
+        const attrs = row.slice(start + 3, gt);
+        const end = row.indexOf("</c>", gt + 1);
+        const body = row.slice(gt + 1, end < 0 ? row.length : end);
+        from = end < 0 ? row.length : end + 4;
         const at = colOf(/r="([A-Z]+)/.exec(attrs)?.[1] ?? "");
+        if (at >= 16384) continue;
         const type = /t="([^"]*)"/.exec(attrs)?.[1] ?? "";
-        const raw = /<v>([\s\S]*?)<\/v>/.exec(body)?.[1] ?? "";
+        const vAt = body.indexOf("<v>");
+        const vEnd = vAt < 0 ? -1 : body.indexOf("</v>", vAt + 3);
+        const raw = vEnd < 0 ? "" : body.slice(vAt + 3, vEnd);
         let value = "";
         if (type === "s") value = shared[Number(raw)] ?? "";
-        else if (type === "inlineStr") {
-          for (const t of body.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)) value += unescape(t[1] ?? "");
-        } else if (type === "b") value = raw === "1" ? "true" : "false";
+        else if (type === "inlineStr") value = textsIn(body);
+        else if (type === "b") value = raw === "1" ? "true" : "false";
         else if (type === "e") value = ""; // 수식 오류(#REF! 등) — 값이 아니라 빈 칸이다
         else if (raw !== "") {
           const style = Number(/s="(\d+)"/.exec(attrs)?.[1] ?? -1);
@@ -245,6 +288,8 @@ export async function readXlsx(bytes: Uint8Array): Promise<TableDoc> {
         while (cells.length < at) cells.push(""); // 빈 칸은 `<c>` 가 아예 없다 — 자리를 메운다
         cells[at] = value;
       }
+      room -= cells.length + 1;
+      if (room < 0) throw new Error("표가 너무 큽니다.");
       rows.push(cells); // 빈 행도 자리를 지킨다 (#684) — 블록 경계의 유일한 신호다
     }
     sheets.push({ name: sheet.name, rows: trimBlankEdges(rows) });

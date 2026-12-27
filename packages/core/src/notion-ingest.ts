@@ -6,7 +6,7 @@
 // 으로 분리돼 서로 import 가 없다 (#55 AC2 규율 그대로) — 자격증명도 별개 kind(`notion-ingest`)
 // 라 교차 사용이 꼴부터 막힌다. 투영의 되읽기 0 증명(스펙 AC27)과 쌍대로, 수집 쪽에는 쓰기
 // 연산 자체가 없다.
-import type { CollectState, VaultFileStat } from "./collect.js";
+import { PENDING_STAT, type CollectState, type VaultFileStat } from "./collect.js";
 import { participationOf, viewerIdOf, type Participation } from "./tracker-participation.js";
 import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
 
@@ -82,6 +82,12 @@ export interface NotionIngestBlock {
   language?: string;
   /** 이 블록에서 멘션된 사용자 id (ISSUE-1189) — rich_text 의 user 멘션. 본문에는 평문 이름만 간다. */
   mentionedUserIds?: string[];
+  /** table_row 블록만 — 칸마다 평문. */
+  cells?: string[];
+  /** table 블록만 — 첫 행이 머리글인가. */
+  headerRow?: boolean;
+  /** 안쪽 블록 — 토글 · 표의 행 · 다단 · 들여쓴 글. 하위 페이지와 데이터베이스는 목록이 따로 주므로 싣지 않는다. */
+  children?: NotionIngestBlock[];
 }
 
 // 읽기 연산 셋뿐이다 — 통합에 공유된 페이지 목록(search 는 공유분만 돌려준다 — AC1 의
@@ -103,7 +109,24 @@ export interface NotionIngestClient {
 
 const HEADING_DEPTH: Record<string, number> = { heading_1: 1, heading_2: 2, heading_3: 3 };
 
-export function notionBlocksToMd(blocks: readonly NotionIngestBlock[]): string {
+const LIST_TYPES: ReadonlySet<string> = new Set(["bulleted_list_item", "numbered_list_item", "to_do"]);
+
+const tableRowMd = (cells: readonly string[]): string => `| ${cells.map((c) => c.replace(/\s*\n\s*/g, " ").replace(/\|/g, "\\|")).join(" | ")} |`;
+
+/** 안쪽 블록의 줄 — 목록 아래는 들여 쓰고, 인용 아래는 인용으로, 나머지(토글 · 다단 · 동기화 블록)는 같은 깊이로 편다. */
+function childLines(block: NotionIngestBlock): string[] {
+  const children = block.children ?? [];
+  if (children.length === 0) return [];
+  const lines = blockLines(children).flatMap((l) => l.split("\n"));
+  if (LIST_TYPES.has(block.type)) return lines.map((l) => `  ${l}`);
+  if (block.type === "quote" || block.type === "callout") return lines.map((l) => `> ${l}`);
+  if (block.type === "table" && block.headerRow === true) {
+    lines.splice(1, 0, `|${" --- |".repeat(children[0]?.cells?.length ?? 1)}`);
+  }
+  return lines;
+}
+
+function blockLines(blocks: readonly NotionIngestBlock[]): string[] {
   const lines: string[] = [];
   for (const block of blocks) {
     const depth = HEADING_DEPTH[block.type];
@@ -121,12 +144,19 @@ export function notionBlocksToMd(blocks: readonly NotionIngestBlock[]): string {
       lines.push(`\`\`\`${block.language ?? ""}\n${block.text}\n\`\`\``);
     } else if (block.type === "divider") {
       lines.push("---");
+    } else if (block.type === "table_row") {
+      lines.push(tableRowMd(block.cells ?? []));
     } else {
       // paragraph 포함 나머지 — 평문 그대로. 모르는 블록도 텍스트가 실렸으면 버리지 않는다.
       lines.push(block.text);
     }
+    lines.push(...childLines(block));
   }
-  const text = lines
+  return lines;
+}
+
+export function notionBlocksToMd(blocks: readonly NotionIngestBlock[]): string {
+  const text = blockLines(blocks)
     .join("\n")
     .split("\n")
     .map((l) => l.replace(/[ \t]+$/, ""))
@@ -135,6 +165,10 @@ export function notionBlocksToMd(blocks: readonly NotionIngestBlock[]): string {
     .trim();
   return text === "" ? "" : `${text}\n`;
 }
+
+/** 안쪽 블록까지 — 멘션된 사용자 id 전부. */
+const mentionedIn = (blocks: readonly NotionIngestBlock[]): string[] =>
+  blocks.flatMap((b) => [...(b.mentionedUserIds ?? []), ...mentionedIn(b.children ?? [])]);
 
 // ---- 증분 수집 (AC2) — 변경 페이지만 본문을 읽고, 기계 DB 페이지는 통째 뺀다 (AC3) ----
 
@@ -163,6 +197,8 @@ export interface NotionPull {
    * 부재(개인 문맥 · 구 허브)는 종전대로 남긴다. 판정은 허브 한 곳이고 읽는 쪽은 이 표지만 따른다.
    */
   dropUnlisted?: boolean;
+  /** 안쪽 블록까지 읽은 묶음이다. 부재 = 옛 허브(첫 단계만) — 받는 쪽이 「읽었다」고 적지 않는다. */
+  nested?: true;
 }
 
 /**
@@ -198,7 +234,7 @@ export async function pullNotionPages(
       const comments = client.listComments === undefined ? [] : await client.listComments(stat.id);
       const blocks = await client.getPageBlocks(stat.id);
       md = sourceIssueMd({ author: stat.createdBy, body: notionBlocksToMd(blocks) }, comments);
-      strong.push(...blocks.flatMap((b) => b.mentionedUserIds ?? []));
+      strong.push(...mentionedIn(blocks));
       commenters = comments.map((c) => c.authorId);
     }
     const participation = participationOf(me, strong, commenters);
@@ -210,12 +246,31 @@ export async function pullNotionPages(
       ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { pages, viewerKnown: me !== null };
+  return { pages, viewerKnown: me !== null, nested: true };
 }
 
-/** 플러그인 면 — #55 수집 상태에서 known 맵을 만든다 (API 소스 공통 꼴 — sources.ts). */
+/** 다시 읽은 페이지의 노트 — 추출이 무료다. 보류되거나 끊겨 다음 가져오기로 넘어가도, 사용자가 고치기 전까지는 그대로 무료다. */
+export function notionRereadNotes(state: CollectState): string[] {
+  return Object.keys(state.files).filter((note) => state.nestedReread?.[note.split(":/")[1]?.split("/")[0] ?? ""] !== undefined);
+}
+
+/**
+ * 한 번에 다시 읽는 옛 페이지 수 — 첫 단계만 읽은 페이지는 수정되지 않아도 한 번 다시 읽는다. 호출이 초당 3회라 나눠 읽는다.
+ */
+export const NOTION_REREAD_PER_PULL = 100;
+
+/**
+ * 다시 읽기를 켠 known 맵 — 첫 단계만 읽은 페이지를 최근 것부터 정한 수만큼 뺀다(= 다시 읽는다).
+ * ⚠️ 허브 가져오기만 쓴다: 다시 읽은 페이지의 추출이 무료인 길이 거기뿐이다(`notionRereadNotes`). 플러그인은 수정된 페이지만 읽는다.
+ */
 export function notionKnownStatsOf(state: CollectState, sourceId: string): Record<string, number> {
-  return sourceKnownStats(state, sourceId);
+  const known = sourceKnownStats(state, sourceId);
+  const shallow = Object.entries(known)
+    .filter(([id, mtime]) => mtime >= 0 && state.nestedRead?.[id] !== mtime)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, NOTION_REREAD_PER_PULL);
+  for (const [id] of shallow) delete known[id];
+  return known;
 }
 
 /**
@@ -245,6 +300,23 @@ export function notionPulledReader(pull: NotionPull, state: CollectState, source
     const id = rel.split("/")[0];
     if (id === undefined || id === "" || pulledIds.has(id)) continue;
     ghosts.push({ path: rel, mtime: f.mtime, size: f.size });
+  }
+  if (pull.nested === true) {
+    // 수정 시각이 그대로인데 본문이 온 페이지(다시 읽기)는 대기 표지로 바꿔 대조가 읽게 한다. 차이는 옛 본문과 낸다.
+    const reread = pull.pages.filter((p) => state.nestedReread?.[p.id] === p.mtime).map((p) => [p.id, p.mtime] as const);
+    for (const [rel, page] of byPath) {
+      const f = state.files[`${prefix}${rel}`];
+      if (page.md !== null && f !== undefined && f.mtime === page.mtime) {
+        state.files[`${prefix}${rel}`] = { mtime: PENDING_STAT, size: PENDING_STAT, body: f.body };
+        reread.push([page.id, page.mtime]);
+      }
+    }
+    state.nestedReread = Object.fromEntries(reread);
+    const kept = Object.entries(state.nestedRead ?? {}).filter(([id]) => pulledIds.has(id));
+    const read = pull.pages.filter((p) => p.md !== null).map((p) => [p.id, p.mtime] as const);
+    // 목록에 없는 페이지는 다시 읽을 길이 없다 — 읽은 것으로 적어 다시 읽기의 자리를 차지하지 않게 한다.
+    const unlisted = ghosts.map((g) => [g.path.split("/")[0], g.mtime] as const);
+    state.nestedRead = Object.fromEntries([...kept, ...read, ...unlisted]);
   }
   return {
     async list(): Promise<VaultFileStat[]> {

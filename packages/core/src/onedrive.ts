@@ -10,6 +10,7 @@
 //    같은 꼴로 서는지 실왕복으로 확인하지 못했고, 재대조는 세 곳에서 같은 호출로 선다(삭제도 목록에서
 //    빠지는 것으로 드러난다). 비용은 목록 호출이고 본문 호출은 변경분뿐이라 Drive 수집의 걷는 길과 같다.
 //    재론 = 큰 라이브러리에서 목록 호출이 스로틀(사용자 3,000요청/5분)에 닿을 때.
+import { pdfEmptyPagesNotice, type PdfEmptyPages } from "./doc-text.js";
 import type { CollectState, VaultFileStat } from "./collect.js";
 import { participationOf, viewerIdOf, type Participation } from "./tracker-participation.js";
 import { sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
@@ -109,12 +110,17 @@ export interface OneDriveIngestClient {
   /** 폴더 직속 항목 — 하위 폴더는 코어가 걷는다. */
   listChildren(driveId: string, itemId: string): Promise<OneDriveEntry[]>;
   /** md·txt 직수. */
-  downloadText(driveId: string, itemId: string): Promise<string>;
+  /** `null` = 원본이 상한을 넘었다 — 건너뛴 수로 간다. */
+  downloadText(driveId: string, itemId: string): Promise<string | null>;
   /**
    * 변환 가능한 문서(docx·pptx·hwpx·텍스트 레이어 PDF) → 텍스트. 변환은 어댑터 몫이고 코어는 결과만 본다.
    * `null` = 읽지 못했다(상한 초과 · 글자 0 · 깨짐) → 건너뛴 수로 센다. 없으면 그 형식은 통째로 건너뛴다.
+   * 글자를 찾지 못한 쪽이 있는 PDF 면 `onEmptyPages` 로 쪽 번호를 알린다 (ISSUE-2004).
    */
-  downloadDocument?(file: { driveId: string; id: string; name: string; mimeType: string }): Promise<string | null>;
+  downloadDocument?(
+    file: { driveId: string; id: string; name: string; mimeType: string },
+    onEmptyPages?: (pages: number[]) => void,
+  ): Promise<string | null>;
   /**
    * Loop · Fluid 파일 → 마크다운 (ISSUE-1270) — Graph 가 html 로 바꾸고 어댑터가 마크다운으로 푼다.
    * 없으면 Loop 파일은 통째로 건너뛴다(닫힌 기본).
@@ -169,7 +175,7 @@ export interface OneDrivePull {
   skippedBinaries: number;
   /** 이 연결의 나를 알았는가 (ISSUE-1189). */
   viewerKnown?: boolean;
-  /** 사람에게 한 줄씩 말할 것 (ISSUE-1270) — 상한을 넘어 들이지 않은 Loop 파일. 없으면 싣지 않는다. */
+  /** 사람에게 한 줄씩 말할 것 (ISSUE-1270) — 상한을 넘어 들이지 않은 Loop 파일 · 글자를 찾지 못한 쪽이 있는 PDF(ISSUE-2004). 없으면 싣지 않는다. */
   notices?: string[];
 }
 
@@ -188,6 +194,7 @@ export async function pullOneDriveChanges(
   if (root === null) throw new OneDriveError(["가져올 폴더의 꼴이 어긋난다 — 다시 연결해 주세요"]);
   const files: OneDrivePulledFile[] = [];
   const notices: string[] = [];
+  const emptyPages: PdfEmptyPages[] = [];
   let skippedBinaries = 0;
   const me = await viewerIdOf(client);
   const stack: { id: string; depth: number }[] = [{ id: root.itemId, depth: 0 }];
@@ -218,7 +225,7 @@ export async function pullOneDriveChanges(
           // 목록에서 빠져 지워진다: 지금 원본을 읽을 수 없으니 옛 본문을 정본인 척 남기지 않는다.
           if (typeof entry.size === "number" && entry.size > ONEDRIVE_LOOP_MAX_BYTES) {
             skippedBinaries += 1;
-            notices.push(`Loop 파일 「${oneDriveTitle(entry.name)}」은 2 MB를 넘어 들이지 않았습니다. 내용을 나누면 다음 가져오기에서 들어옵니다.`);
+            notices.push(loopTooLargeNotice(oneDriveTitle(entry.name)));
             continue;
           }
           const got = await (client.downloadLoop as NonNullable<OneDriveIngestClient["downloadLoop"]>)({
@@ -238,19 +245,22 @@ export async function pullOneDriveChanges(
           body = got;
         } else if (kind === "document") {
           // 글자를 못 얻으면 목록에서 빼고 건너뛴 수에 더한다 — 빈 노트를 그래프에 넣지 않는다.
-          const text = await (client.downloadDocument as NonNullable<OneDriveIngestClient["downloadDocument"]>)({
-            driveId: root.driveId,
-            id: entry.id,
-            name: entry.name,
-            mimeType: entry.mimeType ?? "",
-          });
+          const text = await (client.downloadDocument as NonNullable<OneDriveIngestClient["downloadDocument"]>)(
+            { driveId: root.driveId, id: entry.id, name: entry.name, mimeType: entry.mimeType ?? "" },
+            (pages) => emptyPages.push({ title: oneDriveTitle(entry.name), pages }),
+          );
           if (text === null) {
             skippedBinaries += 1;
             continue;
           }
           body = text;
         } else {
-          body = await client.downloadText(root.driveId, entry.id);
+          const text = await client.downloadText(root.driveId, entry.id);
+          if (text === null) {
+            skippedBinaries += 1;
+            continue;
+          }
+          body = text;
         }
         md = sourceIssueMd({ author: entry.owner, body }, []);
       }
@@ -265,6 +275,7 @@ export async function pullOneDriveChanges(
       });
     }
   }
+  if (emptyPages.length > 0) notices.push(pdfEmptyPagesNotice(emptyPages));
   return {
     unchanged: false,
     files,
@@ -294,4 +305,17 @@ export function oneDrivePulledReader(pull: OneDrivePull): SourceReader {
       return file.md;
     },
   };
+}
+
+const LOOP_HEAD = "Loop 파일 「";
+const LOOP_TAIL = "」은 2 MB를 넘어 들이지 않았습니다. 내용을 나누면 다음 가져오기에서 들어옵니다.";
+
+/** 상한을 넘어 들이지 않은 Loop 파일의 안내 줄 (ISSUE-1270). */
+export function loopTooLargeNotice(title: string): string {
+  return LOOP_HEAD + title + LOOP_TAIL;
+}
+
+/** 위 줄의 역 (ISSUE-1797) — 파일 이름. 그 줄이 아니면 null. */
+export function loopTooLargeTitle(notice: string): string | null {
+  return notice.startsWith(LOOP_HEAD) && notice.endsWith(LOOP_TAIL) ? notice.slice(LOOP_HEAD.length, -LOOP_TAIL.length) : null;
 }

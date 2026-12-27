@@ -27,6 +27,7 @@ import {
   sourceMetaTargets,
   type FileIo,
   type GraphStore,
+  type NoteShareEffect,
   type OnboardingState,
   type PendingView,
   type Registry,
@@ -35,7 +36,7 @@ import {
   type Verb,
 } from "./core.js";
 import { loadRegistryFile, saveRegistryFile } from "./registry-io.js";
-import { fmt } from "./strings.js";
+import { PLUGIN_STRINGS, fmt } from "./strings.js";
 
 export interface OnboardingView {
   hubConnected: boolean;
@@ -74,6 +75,35 @@ export async function updateOnboarding(
   const next = advance(await loadOnboarding(io, vaultDir));
   await saveOnboarding(io, vaultDir, next);
   return next;
+}
+
+// ---- 공유 확인 (ISSUE-1770) — 공유하기 전에 동료에게 새로 보이는 것을 보여 준다 ----
+
+const SHARE_WORDS_SHOWN = 24;
+
+export interface ShareConfirmView {
+  /** 폴더 없는 제목 — 워크스페이스에 보이는 그대로다. */
+  title: string;
+  adds: string;
+  words: string[];
+}
+
+export function shareConfirmView(
+  note: string,
+  effect: NoteShareEffect,
+  s: Pick<(typeof PLUGIN_STRINGS)["ko"], "shareAdds" | "shareAddsNone" | "shareAlready" | "shareMoreWords">,
+): ShareConfirmView {
+  const { keywords, relations } = effect;
+  const more = keywords.length - SHARE_WORDS_SHOWN;
+  return {
+    title: note.slice(note.lastIndexOf("/") + 1).replace(/\.md$/i, ""),
+    adds: effect.shared
+      ? s.shareAlready
+      : keywords.length === 0 && relations === 0
+        ? s.shareAddsNone
+        : fmt(s.shareAdds, { keywords: keywords.length, relations }),
+    words: effect.shared ? [] : [...keywords.slice(0, SHARE_WORDS_SHOWN), ...(more > 0 ? [fmt(s.shareMoreWords, { n: more })] : [])],
+  };
 }
 
 // ---- S2 — 검토함. 확정의 효과는 코어가 값으로 돌려주고, 정본 반영과 큐 영속을 여기서 잇는다 ----

@@ -115,6 +115,15 @@ export interface PluginStrings {
   // 공유 (ISSUE-365)
   noNoteToShare: string;
   noWorkspaceSelected: string;
+  shareConfirmTitle: string;
+  shareAdds: string;
+  shareAddsNone: string;
+  shareAlready: string;
+  shareMoreWords: string;
+  shareScope: string;
+  shareRetract: string;
+  shareCancelBtn: string;
+  shareGoBtn: string;
   shared: string;
   unshared: string;
   shareFailed: string;
@@ -416,6 +425,15 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     exportFailed: "내보내기에 실패했습니다: {msg}",
     noNoteToShare: "열린 노트가 없습니다 — 공유 표시는 현재 노트 단위입니다",
     noWorkspaceSelected: "워크스페이스가 선택되지 않았습니다 — 설정 탭에서 먼저 골라 주세요",
+    shareConfirmTitle: "워크스페이스에 공유",
+    shareAdds: "새로 보이는 키워드 {keywords}개 · 연결 {relations}개",
+    shareAddsNone: "새로 보이는 키워드와 연결은 없습니다.",
+    shareAlready: "이미 공유한 노트입니다. 콘솔에서 공유를 취소했다면 다시 공유됩니다.",
+    shareMoreWords: "외 {n}개",
+    shareScope: "노트 본문은 공유되지 않습니다. 워크스페이스 멤버에게는 제목 · 키워드 · 연결이 보입니다.",
+    shareRetract: "공유를 취소하면 바로 사라지고, 워크스페이스를 떠나도 공유한 것은 남습니다.",
+    shareCancelBtn: "취소",
+    shareGoBtn: "공유하기",
     shared: "워크스페이스에 공유로 표시했습니다 — {path}",
     unshared: "공유 표시를 거뒀습니다 — {path}",
     shareFailed: "공유 표시에 실패했습니다: {msg}",
@@ -469,7 +487,8 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     settingsNetworkNote:
       "기본값은 외부 전송 0 입니다 — 서버 주소·API 키를 넣고 민감정보 동의를 마칠 때까지 노트는 이 기기를 떠나지 않습니다. " +
       "연결한 뒤에는 AI 처리를 위해 노트 본문이 OntoFlow 서버(저장하지 않음)로 갑니다. " +
-      "BYO 엔드포인트를 설정하면 AI 처리는 그 주소로만 가고 본문은 기기를 떠나지 않습니다. 텔레메트리·사용 분석은 없습니다.",
+      "BYO 엔드포인트를 설정하면 노트 본문은 OntoFlow 서버 대신 그 주소로만 갑니다. " +
+      "워크스페이스나 PostgreSQL 을 쓰면 처리한 결과는 저장을 위해 OntoFlow 서버를 거칩니다. 텔레메트리·사용 분석은 없습니다.",
     hubUrlName: "서버 주소",
     hubKeyName: "API 키",
     hubKeyDesc:
@@ -495,7 +514,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     vaultAllowedTag: "vault 가져오기 허용",
     byoUrlName: "BYO AI 처리 엔드포인트",
     byoUrlDesc:
-      "OpenAI 호환 주소입니다(예: http://localhost:11434 · Ollama·vLLM·LM Studio). 모델명과 함께 설정하면 AI 처리가 이 엔드포인트로만 가고, 노트 본문은 기기를 떠나지 않습니다. 품질은 보증하지 않습니다. 비우면 OntoFlow 서버가 처리합니다(기본).",
+      "OpenAI 호환 주소입니다(예: http://localhost:11434 · Ollama·vLLM·LM Studio). 모델명과 함께 설정하면 노트 본문은 이 엔드포인트로만 가고, OntoFlow 서버로는 가지 않습니다. 품질은 보증하지 않습니다. 비우면 OntoFlow 서버가 처리합니다(기본).",
     byoModelName: "BYO 모델명",
     byoModelDesc: "엔드포인트에 떠 있는 모델 이름 — 선택은 사용자 몫입니다(품질 비보증).",
     byoKeyName: "BYO API 키 (선택)",
@@ -710,6 +729,15 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     exportFailed: "Export failed: {msg}",
     noNoteToShare: "No note is open — sharing marks the current note",
     noWorkspaceSelected: "No workspace selected — pick one in the settings tab first",
+    shareConfirmTitle: "Share with workspace",
+    shareAdds: "New keywords: {keywords} · New links: {relations}",
+    shareAddsNone: "No new keywords or links.",
+    shareAlready: "You've already shared this note. If you unshared it in the console, this shares it again.",
+    shareMoreWords: "+{n} more",
+    shareScope: "Note text isn't shared. Workspace members see titles, keywords and links.",
+    shareRetract: "Unshared notes disappear right away, and what you shared stays after you leave the workspace.",
+    shareCancelBtn: "Cancel",
+    shareGoBtn: "Share",
     shared: "Marked as shared with your workspace — {path}",
     unshared: "Removed the shared mark — {path}",
     shareFailed: "Sharing failed: {msg}",
@@ -763,7 +791,8 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     settingsNetworkNote:
       "The default is zero outbound transfer. Notes stay on this device until you enter the server address and API key and complete the sensitive-data consent. " +
       "Once connected, note bodies go to the OntoFlow server (nothing stored) for AI processing. " +
-      "With a BYO endpoint configured, AI processing goes only to that address and bodies never leave the device. No telemetry or usage analytics.",
+      "With a BYO endpoint configured, note text goes only to that address, not to the OntoFlow server. " +
+      "With a workspace or PostgreSQL, the results pass through the OntoFlow server to be saved. No telemetry or usage analytics.",
     hubUrlName: "Server address",
     hubKeyName: "API key",
     hubKeyDesc:
@@ -789,7 +818,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     vaultAllowedTag: "vault import allowed",
     byoUrlName: "BYO AI processing endpoint",
     byoUrlDesc:
-      "An OpenAI-compatible address (e.g. http://localhost:11434 · Ollama, vLLM, LM Studio). With a model name set, AI processing goes only to this endpoint and note bodies never leave the device. Quality is not guaranteed. Leave it empty to have the OntoFlow server process notes (default).",
+      "An OpenAI-compatible address (e.g. http://localhost:11434 · Ollama, vLLM, LM Studio). With a model name set, note text goes only to this endpoint, not to the OntoFlow server. Quality is not guaranteed. Leave it empty to have the OntoFlow server process notes (default).",
     byoModelName: "BYO model name",
     byoModelDesc: "The model served at the endpoint — the choice is yours (no quality guarantee).",
     byoKeyName: "BYO API key (optional)",

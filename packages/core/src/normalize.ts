@@ -6,7 +6,9 @@ import type { NormalizationDictionary } from "./store.js";
 
 // 자동 병합 임계 — 보수 기본: 오병합보다 미병합이 싸다 (스펙 AC16). 정책 설정값으로 덮어쓴다.
 // 0.8 → 0.95 (ISSUE-1266 · 2026-12-07 실측): 기대 쌍 다섯은 전부 0.95 이상이고, 0.8 · 0.9 는 다른 사건을 합쳐 맞던
-// 관계를 깨뜨렸다. 그 구간은 정리 제안으로 간다. 수치는 품질 픽스처 README 「쌍 둘 추가」.
+// 관계를 깨뜨렸다. 수치는 품질 픽스처 README 「쌍 둘 추가」.
+// ⭐ 임계 미만은 **묻지도 않는다** (ISSUE-1863 — 옛 「그 구간은 정리 제안으로 간다」 개정): 별도 노드로 두고 아무것도
+// 적지 않는다. 확정은 사용하는 자리에서 한다(콘솔 「비슷한 이름」 · 대화 병합).
 export const AUTO_MERGE_THRESHOLD = 0.95;
 
 export interface NormalizationRequest {
@@ -18,6 +20,11 @@ export interface NormalizationRequest {
    * 것이다. 합치면 자기 자신을 가리키는 관계가 된다. 동사를 가리지 않는다(보수 기본 — AC16).
    */
   linked?: readonly { s: string; o: string }[];
+  /**
+   * 엔진에 묻지 않는 이름 (ISSUE-1952) — 업무 글에만 나온 이름이다. 사전에 있는 이름 · 별칭에는 그대로 붙고, 없으면
+   * 새 노드로 선다. 까닭은 부르는 쪽(`pipeline.ts`)에 있다.
+   */
+  unasked?: ReadonlySet<string>;
 }
 
 export interface NameResolution {
@@ -27,8 +34,8 @@ export interface NameResolution {
   confidence?: number; // via:merge 의 판정 확신도
 }
 
-// 임계 미만 판정은 병합하지 않고 검토 큐(S2) 제안으로만 올라간다 — 수동 병합은 사람 몫.
-// 포함 변형 쌍은 확신도와 상관없이 제안도 서지 않는다 (ISSUE-1313 — 아래 isRootVariant).
+// 병합 제안의 꼴 — 정규화는 더는 세우지 않는다 (ISSUE-1863 · 그 전은 임계 미만 판정이 검토 큐(S2) 제안으로 올랐다).
+// 꼴이 남는 까닭: 이미 쌓인 보류함 행과 플러그인 검토함의 옛 항목이 이 꼴이다.
 export interface MergeProposal {
   kind: "merge";
   name: string;
@@ -44,6 +51,7 @@ export interface NormalizationFailure {
 export interface NormalizationResult {
   resolutions: NameResolution[];
   aliases: { node: string; alias: string }[]; // 병합이 보존하는 표기 — recordAliases 입력
+  /** 늘 비어 있다 (ISSUE-1863) — 칸은 소비자(플러그인 · 파이프라인)의 꼴을 지키려고 남긴다. */
   proposals: MergeProposal[];
   failures: NormalizationFailure[]; // 판정 실패 기록 (AC4) — 전부 미병합으로 통과했다
 }
@@ -160,6 +168,19 @@ function shapesCompatible(a: string, b: string): boolean {
 // 2,383 · 처리 0). 확정은 사용하는 자리에서 한다(대화 병합 #1316 · 콘솔 「비슷한 이름」 #1317). 기계는
 // 묻지 않을 뿐 기록하지 않는다 — 분리 박제 0. 괄호 벗긴 꼴이 같은 표기 변형(『딥 워크』↔딥 워크)은
 // 포함이 아니라 동일이라 이 갈래를 지나지 않는다.
+/**
+ * 표기만 다른 쌍의 열쇠 (ISSUE-1863) — 대소문자 · 띄어쓰기 · 하이픈 · 밑줄 · 제목 괄호를 걷은 꼴. 열쇠가 같고 이름이
+ * 다르면 표기만 다른 쌍이다(「ontoflow」↔「OntoFlow」 · 「지식 그래프」↔「지식그래프」 · 「pull_batch」↔「pull-batch」).
+ * ⛔ 자동으로 합치지 않는다 — 저장소에서 온 그래프에서는 대소문자만 다른 이름이 다른 것일 수 있다(타입과 변수).
+ * 「비슷한 이름」과 대화 병합이 사람에게 보여 줄 뿐이다. 한 글자 열쇠는 뺀다(「-1」↔「1」).
+ */
+export const spellingKeyOf = (s: string): string => titleStrippedOf(s).replace(/[-_]/g, "");
+export function isSpellingVariant(a: string, b: string): boolean {
+  if (a === b) return false;
+  const key = spellingKeyOf(a);
+  return key.length >= 2 && key === spellingKeyOf(b);
+}
+
 export function isRootVariant(a: string, b: string): boolean {
   const x = titleStrippedOf(a);
   const y = titleStrippedOf(b);
@@ -191,47 +212,50 @@ const bigramsOf = (s: string): Set<string> => {
   return out;
 };
 
-// 포함 0.5 + 바이그램 Dice 의 최대 — 아래 본 척도와 같은 꼴의 보조 척도 (로마자 전개용).
-function diceWithContain(a: string, b: string): number {
-  let score = a.length > 0 && b.length > 0 && (a.includes(b) || b.includes(a)) ? 0.5 : 0;
-  const ag = bigramsOf(a);
-  const bg = bigramsOf(b);
-  if (ag.size > 0 && bg.size > 0) {
+// 비교용으로 다듬은 표기 — 사전의 표기마다 한 번만 만든다 (ISSUE-1822): 이름마다 사전 전체를 다시 다듬으면
+// 노드 1만에서 이름 하나에 약 19ms 가 들었다(실측 2026-12-19).
+interface Spelling {
+  text: string;
+  grams: Set<string>;
+}
+interface Surface {
+  plain: Spelling;
+  hangul: boolean;
+  shape: "code" | "title" | "plain";
+  deictic: boolean;
+  identifier: boolean;
+  roman: () => Spelling;
+}
+const spellingOf = (text: string): Spelling => ({ text, grams: bigramsOf(text) });
+
+function surfaceOf(raw: string): Surface {
+  let roman: Spelling | undefined;
+  return {
+    plain: spellingOf(strippedOf(raw)),
+    hangul: HANGUL_RE.test(raw),
+    shape: shapeOf(raw),
+    deictic: DEICTIC_NAME_RE.test(raw),
+    identifier: IDENTIFIER_SHAPES.some((r) => r.test(raw.trim())),
+    roman: () => (roman ??= spellingOf(strippedOf(romanizedOf(raw)))),
+  };
+}
+
+// 포함 0.5 + 바이그램 Dice 의 최대 — 표면명 변형(띄어쓰기·어미·축약)이 높게 서는 싼 척도.
+function spellingSimilarity(a: Spelling, b: Spelling): number {
+  let score = a.text.length > 0 && b.text.length > 0 && (a.text.includes(b.text) || b.text.includes(a.text)) ? 0.5 : 0;
+  if (a.grams.size > 0 && b.grams.size > 0) {
     let hit = 0;
-    for (const g of bg) if (ag.has(g)) hit++;
-    score = Math.max(score, (2 * hit) / (ag.size + bg.size));
+    for (const g of a.grams) if (b.grams.has(g)) hit++;
+    score = Math.max(score, (2 * hit) / (a.grams.size + b.grams.size));
   }
   return score;
 }
 
-// 문자 바이그램 Dice + 포함 관계 — 표면명 변형(띄어쓰기·어미·축약)이 높게 서는 싼 척도.
-function lexicalSimilarity(
-  name: string,
-  grams: ReadonlySet<string>,
-  cand: { name: string; aliases: string[]; degree?: number },
-): number {
-  const nameHangul = HANGUL_RE.test(name);
-  let romanName: string | null = null; // 지연 전개 — 다리를 타는 후보가 있을 때만
-  let best = 0;
-  for (const surface of [cand.name, ...cand.aliases]) {
-    const s = strippedOf(surface);
-    if (s.length === 0) continue;
-    const n = strippedOf(name);
-    let score = n.length > 0 && (s.includes(n) || n.includes(s)) ? 0.5 : 0;
-    const sg = bigramsOf(s);
-    if (grams.size > 0 && sg.size > 0) {
-      let hit = 0;
-      for (const g of sg) if (grams.has(g)) hit++;
-      score = Math.max(score, (2 * hit) / (grams.size + sg.size));
-    }
-    // 교차 스크립트 다리 (ISSUE-606) — 한쪽만 한글일 때만 탄다: 같은 스크립트 쌍 순위는 무변.
-    if (HANGUL_RE.test(surface) !== nameHangul) {
-      romanName ??= strippedOf(romanizedOf(name));
-      score = Math.max(score, diceWithContain(romanName, strippedOf(romanizedOf(surface))));
-    }
-    if (score > best) best = score;
-  }
-  return best;
+function surfaceSimilarity(name: Surface, cand: Surface): number {
+  if (cand.plain.text.length === 0) return 0;
+  const score = spellingSimilarity(name.plain, cand.plain);
+  // 교차 스크립트 다리 (ISSUE-606) — 한쪽만 한글일 때만 탄다: 같은 스크립트 쌍 순위는 무변.
+  return name.hangul === cand.hangul ? score : Math.max(score, spellingSimilarity(name.roman(), cand.roman()));
 }
 
 interface Judgment {
@@ -310,25 +334,175 @@ export function seedDictionaryWithOrgAliases(
   return { nodes, distinctions: dictionary.distinctions };
 }
 
+interface WorkingNode {
+  name: string;
+  aliases: string[];
+  degree?: number;
+}
+
+/**
+ * 작업 사전 — 배치가 진행되며 자란다 (신규 노드·병합 별칭). 병합 후보를 고르는 자리이기도 하다.
+ * 노드는 빠지지 않고 별칭은 늘기만 한다 — 그래서 유사도는 오르기만 하고, 전에 고른 후보는 그 뒤에 바뀐 노드만
+ * 더해 다시 고를 수 있다(`refresh`).
+ */
+class WorkingDictionary {
+  private readonly nodes = new Map<string, WorkingNode & { order: number }>(); // 노드명 → 노드
+  private readonly aliasOf = new Map<string, string>(); // 표기 → 노드명
+  private readonly distinct = new Map<string, Set<string>>(); // 표기 → 분리 박제된 상대
+  private readonly changed: string[] = []; // 새로 서거나 별칭이 붙은 노드 — 순서대로
+  private readonly surfaces = new Map<string, Surface>();
+
+  constructor(dictionary: NormalizationDictionary) {
+    for (const node of dictionary.nodes) {
+      this.nodes.set(node.name, { ...node, aliases: [...node.aliases], order: this.nodes.get(node.name)?.order ?? this.nodes.size });
+      for (const a of node.aliases) this.aliasOf.set(a, node.name);
+    }
+    for (const [a, b] of dictionary.distinctions) {
+      this.distinct.set(a, (this.distinct.get(a) ?? new Set()).add(b));
+      this.distinct.set(b, (this.distinct.get(b) ?? new Set()).add(a));
+    }
+  }
+
+  has(name: string): boolean {
+    return this.nodes.has(name);
+  }
+  ownerOf(alias: string): string | undefined {
+    return this.aliasOf.get(alias);
+  }
+  areDistinct(a: string, b: string): boolean {
+    return this.distinct.get(a)?.has(b) === true;
+  }
+  addNode(name: string): void {
+    this.nodes.set(name, { name, aliases: [], order: this.nodes.size });
+    this.changed.push(name);
+  }
+  addAlias(node: string, alias: string): void {
+    this.nodes.get(node)?.aliases.push(alias);
+    this.aliasOf.set(alias, node);
+    this.changed.push(node);
+  }
+
+  // 후보 — 분리 박제된 쌍은 후보에서 빠진다: 재병합 제안 0 (AC5). 상한(ISSUE-512)은
+  // 어휘 유사 순위로 자른다 — K 이하 사전에서는 자르지 않아 종전과 같다.
+  // 지시어 노드(기존 오염 그래프의 「이 티켓」류)는 누구의 병합 후보도 되지 않는다 (ISSUE-519).
+  // 꼴이 다른 노드(경로↔평문 — ISSUE-554 · 제목↔평문 — ISSUE-597, 표기 변형 예외)도 후보가 아니다.
+  // 식별자 접두 변형(#1019 — 「ADR-0008 재판정」↔「ADR-0008」)도 후보가 아니다: 같은 것이 아니라
+  // 그 식별자에 대한 사건이고, 노드는 이미 따로 선다. 기계는 **묻지 않을 뿐 기록하지 않는다** —
+  // 분리 박제(distinctions)를 쓰면 그 쌍이 영구히 후보에서 빠져 사람 판단을 대신하게 된다(#1016 ②).
+  private eligible(name: string, node: WorkingNode): boolean {
+    const a = this.surface(name);
+    const b = this.surface(node.name);
+    return (
+      !b.deictic &&
+      !this.areDistinct(name, node.name) &&
+      (a.shape === b.shape || shapesCompatible(name, node.name)) &&
+      !((a.identifier || b.identifier) && isIdentifierPrefixVariant(name, node.name))
+    );
+  }
+
+  candidatesFor(name: string): Candidates {
+    const eligible = [...this.nodes.values()].filter((n) => this.eligible(name, n));
+    const cut = eligible.length > MAX_JUDGMENT_CANDIDATES;
+    return { nodes: cut ? this.closest(name, eligible) : eligible, cut, seen: this.changed.length };
+  }
+
+  /** `names` 가 차례로 새 노드로 선다면 그때 물을 후보 — 사전은 바꾸지 않는다. */
+  forecast(name: string, now: Candidates, names: readonly string[]): Candidates {
+    const nodes = [...now.nodes];
+    for (const [i, n] of names.entries()) {
+      const node = { name: n, aliases: [], order: this.nodes.size + i };
+      if (this.eligible(name, node)) nodes.push(node);
+    }
+    const cut = now.cut || nodes.length > MAX_JUDGMENT_CANDIDATES;
+    return { nodes: cut ? this.closest(name, nodes) : nodes, cut, seen: now.seen };
+  }
+
+  /** 전에 고른 후보를 지금 사전에 맞춘다 — `candidatesFor` 를 새로 부른 것과 같은 답이다. */
+  refresh(name: string, before: Candidates): Candidates {
+    if (before.seen === this.changed.length) return before;
+    if (!before.cut) return this.candidatesFor(name);
+    const pool = new Set(before.nodes);
+    for (const changed of this.changed.slice(before.seen)) {
+      const node = this.nodes.get(changed);
+      if (node !== undefined && this.eligible(name, node)) pool.add(node);
+    }
+    return { nodes: this.closest(name, [...pool]), cut: true, seen: this.changed.length };
+  }
+
+  // 동률은 차수 내림차순 (ISSUE-554) — 조망을 가장 크게 바꾸는 허브 병합이 상한에
+  // 밀리지 않는다. 어휘가 순위, 차수는 동률의 보조일 뿐 — 바닥 없음 계약(#512) 무변.
+  private closest(name: string, nodes: readonly (WorkingNode & { order: number })[]): (WorkingNode & { order: number })[] {
+    const target = this.surface(name);
+    const top: { node: WorkingNode & { order: number }; score: number }[] = [];
+    const before = (a: (typeof top)[number], b: (typeof top)[number]): number =>
+      b.score - a.score ||
+      (b.node.degree ?? 0) - (a.node.degree ?? 0) ||
+      a.node.name.localeCompare(b.node.name) ||
+      a.node.order - b.node.order;
+    for (const node of nodes) {
+      let score = surfaceSimilarity(target, this.surface(node.name));
+      for (const alias of node.aliases) score = Math.max(score, surfaceSimilarity(target, this.surface(alias)));
+      const entry = { node, score };
+      const last = top[top.length - 1];
+      if (top.length === MAX_JUDGMENT_CANDIDATES && last !== undefined && before(entry, last) >= 0) continue;
+      const at = top.findIndex((t) => before(entry, t) < 0);
+      top.splice(at === -1 ? top.length : at, 0, entry);
+      if (top.length > MAX_JUDGMENT_CANDIDATES) top.pop();
+    }
+    return top.map((t) => t.node);
+  }
+
+  private surface(raw: string): Surface {
+    let s = this.surfaces.get(raw);
+    if (s === undefined) this.surfaces.set(raw, (s = surfaceOf(raw)));
+    return s;
+  }
+}
+
+interface Candidates {
+  nodes: (WorkingNode & { order: number })[];
+  cut: boolean; // 상한에 걸려 잘렸다
+  seen: number; // 사전이 어디까지 바뀌었을 때 고른 것인가
+}
+
+/** 이름을 미리 물어 두는 수의 상한 (ISSUE-1822) — 허브의 서빙 길만 쓴다. */
+export const NAME_LOOKAHEAD = 8;
+
+function judgmentCall(name: string, candidates: Candidates): EngineCall {
+  const call: EngineCall = {
+    model: ENGINE_MODEL,
+    think: false,
+    temperature: 0,
+    prompt: buildJudgmentPrompt(name, candidates.nodes),
+    schema: judgmentSchema(candidates.nodes.map((c) => c.name)),
+  };
+  assertEngineContract(call as unknown as Record<string, unknown>);
+  return call;
+}
+const sameQuestion = (a: EngineCall, b: EngineCall): boolean =>
+  a.prompt === b.prompt && JSON.stringify(a.schema) === JSON.stringify(b.schema);
+
+type Answer = { text: string } | { error: unknown };
+
 export async function normalizeEntities(
   engine: Engine,
   request: NormalizationRequest,
   /** 이름 진행 (ISSUE-517) — 사전 히트도 센다: 분모는 전체 고유 이름 수, 막대의 재료다. */
   onName?: (done: number, total: number) => void,
+  /**
+   * 미리 묻는 수 (ISSUE-1822) — 1 이면 하나씩 묻는다. 더 크면 뒤 이름들의 질문을 먼저 보내 둔다. 앞 이름은 뒤
+   * 이름의 후보가 되므로, 아직 답이 없는 앞 이름들이 새 노드로 선다고 보고 질문을 만든다(대부분 그렇다). 자기
+   * 차례의 질문이 그것과 같을 때만 그 답을 쓰고, 앞 이름이 병합돼 달라졌으면 다시 묻는다. 처리 순서와 판정은
+   * 그대로라 같은 질문에 같은 답을 내는 엔진이면 결과가 하나씩 물을 때와 같다.
+   */
+  lookahead = 1,
 ): Promise<NormalizationResult> {
   const threshold = request.threshold ?? AUTO_MERGE_THRESHOLD;
   const result: NormalizationResult = { resolutions: [], aliases: [], proposals: [], failures: [] };
-  const totalNames = new Set(request.names.map((n) => n.trim()).filter((n) => n.length > 0)).size;
-  let doneNames = 0;
-
-  // 작업 사전 — 배치가 진행되며 자란다 (신규 노드·병합 별칭).
-  const working = new Map<string, { name: string; aliases: string[]; degree?: number }>(); // 노드명 → 노드
-  const aliasOf = new Map<string, string>(); // 표기 → 노드명
-  for (const node of request.dictionary.nodes) {
-    working.set(node.name, { name: node.name, aliases: [...node.aliases], ...(node.degree === undefined ? {} : { degree: node.degree }) });
-    for (const a of node.aliases) aliasOf.set(a, node.name);
-  }
-  const distinct = new Set(request.dictionary.distinctions.map(([a, b]) => pairKey(a, b)));
+  const names = [...new Set(request.names.map((n) => n.trim()).filter((n) => n.length > 0))];
+  const working = new WorkingDictionary(request.dictionary);
+  // 엔진에 묻지 않고 새 노드로 세우는 이름 — 지시어(ISSUE-519)와 부르는 쪽이 가린 이름(ISSUE-1952).
+  const neverAsk = (name: string): boolean => DEICTIC_NAME_RE.test(name) || request.unasked?.has(name) === true;
   const partners = new Map<string, Set<string>>(); // 표기 → 관계로 이어진 표기들
   for (const { s, o } of request.linked ?? []) {
     const [a, b] = [s.trim(), o.trim()];
@@ -338,66 +512,72 @@ export async function normalizeEntities(
   }
   // 상대가 이미 그 노드에 귀속됐는가. 아직 판정 전인 상대는 자기 차례에 같은 물음을 받는다 — 순서와 무관하다.
   const linkedTo = (name: string, node: string): boolean =>
-    [...(partners.get(name) ?? [])].some((p) => (working.has(p) ? p : aliasOf.get(p)) === node);
-  const seen = new Set<string>();
+    [...(partners.get(name) ?? [])].some((p) => (working.has(p) ? p : working.ownerOf(p)) === node);
   let consecutiveFailures = 0;
 
-  for (const rawName of request.names) {
-    const name = rawName.trim();
-    if (name.length === 0 || seen.has(name)) continue;
-    seen.add(name);
-    onName?.(++doneNames, totalNames);
+  const ahead = Math.min(lookahead, NAME_LOOKAHEAD);
+  let flying = 0;
+  const ask = async (call: EngineCall): Promise<Answer> => {
+    flying++;
+    try {
+      return { text: await engine.complete(call) };
+    } catch (error) {
+      return { error }; // 쓰이지 않는 답의 실패가 주행을 죽이지 않는다
+    } finally {
+      flying--;
+    }
+  };
+  const asked = new Map<string, { candidates: Candidates; call: EngineCall; answer: Promise<Answer> }>();
+  let scout = 0; // 다음에 미리 볼 이름
+  const known = (name: string): boolean => working.has(name) || working.ownerOf(name) !== undefined;
+  // 실패가 이어지는 동안은 미리 묻지 않는다. 버린 답도 끝날 때까지 자리를 차지한다 — 떠 있는 호출은 `ahead` + 1
+  // (다시 묻는 하나)을 넘지 않는다.
+  const askAhead = (from: number): void => {
+    scout = Math.max(scout, from);
+    while (consecutiveFailures === 0 && flying < ahead && asked.size < ahead && scout < names.length) {
+      const name = names[scout++] as string;
+      if (known(name) || neverAsk(name)) continue;
+      const pending = names.slice(from, scout - 1).filter((n) => !known(n));
+      const candidates = working.candidatesFor(name);
+      const expected = working.forecast(name, candidates, pending);
+      if (expected.nodes.length === 0) continue;
+      const call = judgmentCall(name, expected);
+      asked.set(name, { candidates, call, answer: ask(call) });
+    }
+  };
+
+  for (const [index, name] of names.entries()) {
+    onName?.(index + 1, names.length);
 
     // 1) 사전 조회 — 히트면 엔진 호출 0 (AC3).
     if (working.has(name)) {
       result.resolutions.push({ name, node: name, via: "exact" });
       continue;
     }
-    const owner = aliasOf.get(name);
+    const owner = working.ownerOf(name);
     if (owner !== undefined) {
       result.resolutions.push({ name, node: owner, via: "alias" });
       continue;
     }
     const asNew = () => {
       result.resolutions.push({ name, node: name, via: "new" });
-      working.set(name, { name, aliases: [] });
+      working.addNode(name);
     };
 
     // 1.5) 지시어는 판정대에 올리지 않는다 (ISSUE-519) — 노트마다 대상이 달라 병합 판정
     //      자체가 성립하지 않는다. 해소(resolveDeixis)가 못 간 자리의 안전망: 신규 통과·엔진 0.
-    if (DEICTIC_NAME_RE.test(name)) {
+    //      업무 글에만 나온 이름(ISSUE-1952)도 여기서 새 노드가 된다.
+    if (neverAsk(name)) {
       asNew();
       continue;
     }
 
-    // 2) 후보 — 분리 박제된 쌍은 후보에서 빠진다: 재병합 제안 0 (AC5). 상한(ISSUE-512)은
-    //    어휘 유사 순위로 자른다 — K 이하 사전에서는 자르지 않아 종전과 같다.
-    //    지시어 노드(기존 오염 그래프의 「이 티켓」류)는 누구의 병합 후보도 되지 않는다 (ISSUE-519).
-    //    꼴이 다른 노드(경로↔평문 — ISSUE-554 · 제목↔평문 — ISSUE-597, 표기 변형 예외)도 후보가 아니다.
-    //    식별자 접두 변형(#1019 — 「ADR-0008 재판정」↔「ADR-0008」)도 후보가 아니다: 같은 것이 아니라
-    //    그 식별자에 대한 사건이고, 노드는 이미 따로 선다. 기계는 **묻지 않을 뿐 기록하지 않는다** —
-    //    분리 박제(distinctions)를 쓰면 그 쌍이 영구히 후보에서 빠져 사람 판단을 대신하게 된다(#1016 ②).
-    let candidates = [...working.values()].filter(
-      (c) =>
-        !distinct.has(pairKey(name, c.name)) &&
-        !DEICTIC_NAME_RE.test(c.name) &&
-        shapesCompatible(name, c.name) &&
-        !isIdentifierPrefixVariant(name, c.name),
-    );
-    if (candidates.length > MAX_JUDGMENT_CANDIDATES) {
-      const grams = bigramsOf(strippedOf(name));
-      candidates = candidates
-        .map((c) => ({ c, score: lexicalSimilarity(name, grams, c) }))
-        // 동률은 차수 내림차순 (ISSUE-554) — 조망을 가장 크게 바꾸는 허브 병합이 상한에
-        // 밀리지 않는다. 어휘가 순위, 차수는 동률의 보조일 뿐 — 바닥 없음 계약(#512) 무변.
-        .sort(
-          (a, b) =>
-            b.score - a.score || (b.c.degree ?? 0) - (a.c.degree ?? 0) || a.c.name.localeCompare(b.c.name),
-        )
-        .slice(0, MAX_JUDGMENT_CANDIDATES)
-        .map((x) => x.c);
-    }
-    if (candidates.length === 0) {
+    // 2) 후보 (`WorkingDictionary.candidatesFor`) — 미리 물었으면 그때 고른 것에서 잇는다.
+    if (ahead > 1) askAhead(index);
+    const early = asked.get(name);
+    asked.delete(name);
+    const candidates = early === undefined ? working.candidatesFor(name) : working.refresh(name, early.candidates);
+    if (candidates.nodes.length === 0) {
       asNew();
       continue;
     }
@@ -408,18 +588,14 @@ export async function normalizeEntities(
     }
 
     // 3) 엔진 병합 판정 — 실패는 보수 기본: 미병합으로 통과하고 기록한다 (AC4).
-    const candidateNames = new Set(candidates.map((c) => c.name));
-    const call: EngineCall = {
-      model: ENGINE_MODEL,
-      think: false,
-      temperature: 0,
-      prompt: buildJudgmentPrompt(name, candidates),
-      schema: judgmentSchema([...candidateNames]),
-    };
-    assertEngineContract(call as unknown as Record<string, unknown>);
+    const call = judgmentCall(name, candidates);
     let judgment: Judgment;
     try {
-      judgment = parseJudgment(await engine.complete(call), candidateNames);
+      let answer = early !== undefined && sameQuestion(early.call, call) ? await early.answer : undefined;
+      // 미리 물은 것의 실패는 세지 않고 지금 다시 묻는다 — 잠깐의 끊김에 여덟이 한꺼번에 실패해 차단기를 채우지 않게.
+      if (answer === undefined || "error" in answer) answer = await ask(call);
+      if ("error" in answer) throw answer.error;
+      judgment = parseJudgment(answer.text, new Set(candidates.nodes.map((c) => c.name)));
       consecutiveFailures = 0;
     } catch (e) {
       consecutiveFailures++;
@@ -429,27 +605,18 @@ export async function normalizeEntities(
       continue;
     }
 
-    // 4) 보수 기본 — null 이거나 박제 쌍이면 별도 노드, 임계 미만이면 제안만 (AC2).
-    //    포함 변형이면 제안 없이 별도 노드다 (ISSUE-1313). 후보 단계에서 미리 빼지 않는 이유: 엔진이 고를
+    // 4) 보수 기본 — null 이거나 박제 쌍이거나 임계 미만이면 별도 노드다. 제안은 서지 않고 아무것도 적지 않는다
+    //    (ISSUE-1863 — 옛 AC2 「임계 미만이면 제안만」 개정). 포함 변형도 같다 (ISSUE-1313). 후보 단계에서 미리 빼지 않는 이유: 엔진이 고를
     //    것이 사라지면 남은 형제(「제텔카스텐 방식」→「제텔카스텐 기법」)에 높은 확신으로 흡수시킬 수 있다.
     //    관계로 이어진 상대(ISSUE-1266)도 같은 이유로 여기서 본다 — 후보에서 빼면 「Logseq」가 형제
     //    「Obsidian」에 붙을 수 있다. 제안도 서지 않는다: 둘이 다르다는 답이 노트에 이미 있다.
     if (
       judgment.match === null ||
-      distinct.has(pairKey(name, judgment.match)) ||
+      working.areDistinct(name, judgment.match) ||
       isRootVariant(name, judgment.match) ||
-      linkedTo(name, judgment.match)
+      linkedTo(name, judgment.match) ||
+      judgment.confidence < threshold
     ) {
-      asNew();
-      continue;
-    }
-    if (judgment.confidence < threshold) {
-      result.proposals.push({
-        kind: "merge",
-        name,
-        node: judgment.match,
-        confidence: judgment.confidence,
-      });
       asNew();
       continue;
     }
@@ -460,8 +627,7 @@ export async function normalizeEntities(
       confidence: judgment.confidence,
     });
     result.aliases.push({ node: judgment.match, alias: name });
-    working.get(judgment.match)?.aliases.push(name);
-    aliasOf.set(name, judgment.match);
+    working.addAlias(judgment.match, name);
   }
   return result;
 }

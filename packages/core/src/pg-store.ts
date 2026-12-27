@@ -22,8 +22,11 @@
 // 처리 버퍼 사이만 오간다 — 허브에 앉는 영속 상태가 없다.
 // noteName — 투영(project.ts)의 「경로 → 노트 이름」과 같은 식이다. 정본 경계는 투영 모듈을 모르므로 수집 쪽 것을 쓴다
 // (두 식이 갈리면 부분 적재 등가 시험이 선다 — 이름으로 찾는 노트).
+import type { SqlValue } from "sql.js";
+import type { SharedRows } from "./shared-rows.js";
+import type { ProblemKey } from "./problem-code.js";
 import { sameDecision, shownDecisions, type NoteDecision, type NoteDecisionRow } from "./note-decisions.js";
-import { noteName } from "./collect.js";
+import { CLEARED_STAT, noteName } from "./collect.js";
 import type { NodeHit } from "./node-props.js";
 import {
   clampHops,
@@ -38,9 +41,11 @@ import {
   type PathReason,
   type PathsBetween,
 } from "./graph-path.js";
+import { SHARE_MARK_PREFIX, shareMarksOf, shareTitlesOf, type ShareMark } from "./share-marks.js";
 import { parseNodeProps } from "./node-props.js";
-import { isIdentifierPrefixVariant, isRootVariant, titleStrippedOf } from "./normalize.js";
-import { FALLBACK_VERB_ID, parseRegistry, serializeRegistry, SEED_REGISTRY, SYSTEM_META_VERBS, verbLemma, type Registry } from "./registry.js";
+import { pathEvidenceSql } from "./path-name.js";
+import { isIdentifierPrefixVariant, isRootVariant, isSpellingVariant, spellingKeyOf, titleStrippedOf } from "./normalize.js";
+import { FALLBACK_VERB_ID, FALLBACK_VERB_RAWS, parseRegistry, serializeRegistry, SEED_REGISTRY, SYSTEM_META_VERBS, verbLemma, type Registry } from "./registry.js";
 import { findContradictions, OPPOSING_VERBS } from "./resurface.js";
 import { idFloorAt, ulid, openWorkingStore, type FileIo, type GraphStore } from "./store.js";
 
@@ -48,6 +53,8 @@ export class PgStoreError extends Error {
   constructor(
     readonly status: number,
     readonly problems: string[],
+    /** 안정 키 (ISSUE-1797) — `problems` 와 같은 길이. */
+    readonly codes?: readonly ProblemKey[],
   ) {
     super(`PG 정본 거부 (${status}):\n- ${problems.join("\n- ")}`);
     this.name = "PgStoreError";
@@ -199,7 +206,7 @@ export function dumpCanonical(store: GraphStore, registry: Registry, rev: number
  * 제공 자리(모아요 공유 Postgres)를 한 호출로 채울 수는 없는 자리다. 전송단 상한(32MB)은
  * 「더 크게는 못 보낸다」만 말하므로 여기가 캡처의 문이다.
  */
-const INBOX_MD_CHARS_CAP = 1_000_000;
+export const INBOX_MD_CHARS_CAP = 1_000_000;
 
 const NODE_KINDS = new Set(["file", "concept"]);
 const EDGE_BY = new Set(["auto", "user"]);
@@ -238,7 +245,24 @@ export function assertCanonicalRows(dump: CanonicalDump): void {
   if (problems.length > 0) {
     const shown = problems.slice(0, ROW_PROBLEM_CAP);
     if (problems.length > shown.length) shown.push(`외 ${problems.length - shown.length}건 — 정본 행을 교정한 뒤 다시 시도한다`);
-    throw new PgStoreError(422, ["데이터베이스의 행이 깨져 있습니다 — 아래 행을 고쳐 주세요", ...shown]);
+    // 할 일은 한 번 말하고 어느 행의 어느 칸인지는 줄마다 짚는다 (ISSUE-1797) — 「 — 」 앞이 그 자리다.
+    const rows = problems.slice(0, ROW_PROBLEM_CAP).map((line) => ({ code: "db-row", values: { row: line.split(" — ")[0] ?? line } }));
+    const more = problems.length > rows.length ? [{ code: "db-rows-more", values: { n: String(problems.length - rows.length) } }] : [];
+    const lines = ["데이터베이스의 행이 깨져 있습니다 — 아래 행을 고쳐 주세요", ...shown];
+    throw new PgStoreError(422, lines, ["db-rows-broken", ...rows, ...more]);
+  }
+}
+
+/**
+ * 문장 하나를 준비해 행마다 다시 쓴다 (ISSUE-1850). `db.run` 은 부를 때마다 문장을 새로 준비해서, 지도를 열 때마다
+ * 도는 복원이 행 수만큼 그 값을 냈다(개념 2.6만 · 관계 2.3만의 합성 그래프에서 복원 시간의 절반 남짓).
+ */
+function insertRows<T>(db: GraphStore["db"], sql: string, rows: readonly T[], params: (row: T) => SqlValue[]): void {
+  const stmt = db.prepare(sql);
+  try {
+    for (const row of rows) stmt.run(params(row));
+  } finally {
+    stmt.free();
   }
 }
 
@@ -257,35 +281,23 @@ export async function restoreCanonical(
   db.exec("BEGIN");
   try {
     db.run("DELETE FROM meta"); // 빈 작업본의 씨앗 메타는 덤프가 대체한다
-    for (const n of dump.nodes) {
-      db.run("INSERT INTO nodes(id, name, kind, path, props) VALUES (?,?,?,?,?)", [
-        n.id,
-        n.name,
-        n.kind,
-        n.path,
-        n.props,
-      ]);
-    }
-    for (const a of dump.aliases) db.run("INSERT INTO aliases(node_id, alias) VALUES (?,?)", [a.node_id, a.alias]);
-    for (const e of dump.edges) {
-      db.run(
-        "INSERT INTO edges(id, s, v, o, confidence, fallback, by, src_note, src_lost, origin, excerpt) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        [e.id, e.s, e.v, e.o, e.confidence, e.fallback, e.by, e.src_note, e.src_lost, e.origin, e.excerpt ?? null],
-      );
-    }
-    for (const d of dump.distinctions) db.run("INSERT INTO distinctions(a, b) VALUES (?,?)", [d.a, d.b]);
-    for (const pr of dump.projections) {
-      db.run("INSERT INTO projections(dest, local_id, remote_id, synced_at) VALUES (?,?,?,?)", [
-        pr.dest,
-        pr.local_id,
-        pr.remote_id,
-        pr.synced_at,
-      ]);
-    }
-    for (const m of dump.meta) db.run("INSERT INTO meta(key, value) VALUES (?,?)", [m.key, m.value]);
-    for (const sh of dump.shares ?? []) {
-      db.run("INSERT INTO shares(kind, ref, shared_at) VALUES (?,?,?)", [sh.kind, sh.ref, sh.shared_at]);
-    }
+    insertRows(db, "INSERT INTO nodes(id, name, kind, path, props) VALUES (?,?,?,?,?)", dump.nodes, (n) => [n.id, n.name, n.kind, n.path, n.props]);
+    insertRows(db, "INSERT INTO aliases(node_id, alias) VALUES (?,?)", dump.aliases, (a) => [a.node_id, a.alias]);
+    insertRows(
+      db,
+      "INSERT INTO edges(id, s, v, o, confidence, fallback, by, src_note, src_lost, origin, excerpt) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+      dump.edges,
+      (e) => [e.id, e.s, e.v, e.o, e.confidence, e.fallback, e.by, e.src_note, e.src_lost, e.origin, e.excerpt ?? null],
+    );
+    insertRows(db, "INSERT INTO distinctions(a, b) VALUES (?,?)", dump.distinctions, (d) => [d.a, d.b]);
+    insertRows(db, "INSERT INTO projections(dest, local_id, remote_id, synced_at) VALUES (?,?,?,?)", dump.projections, (pr) => [
+      pr.dest,
+      pr.local_id,
+      pr.remote_id,
+      pr.synced_at,
+    ]);
+    insertRows(db, "INSERT INTO meta(key, value) VALUES (?,?)", dump.meta, (m) => [m.key, m.value]);
+    insertRows(db, "INSERT INTO shares(kind, ref, shared_at) VALUES (?,?,?)", dump.shares ?? [], (sh) => [sh.kind, sh.ref, sh.shared_at]);
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -294,10 +306,11 @@ export async function restoreCanonical(
     // 뒷문 (ISSUE-569) — enum 검사 밖의 제약 위반(이름 UNIQUE·논리 엣지 중복 등)도 사용자
     // 데이터의 꼴 문제다: 맨 500 대신 422 로 원문 메시지를 실어 교정 좌표를 준다.
     if (e instanceof PgStoreError) throw e;
+    const cause = String(e instanceof Error ? e.message : e);
     throw new PgStoreError(422, [
       "데이터베이스 복원에 실패했습니다 — 행이 제약 조건에 맞지 않습니다 (행을 고친 뒤 다시 시도해 주세요)",
-      String(e instanceof Error ? e.message : e),
-    ]);
+      cause,
+    ], ["db-restore-failed", { code: "db-row", values: { row: cause } }]);
   }
   return { store, registry };
 }
@@ -1210,6 +1223,14 @@ export async function loadMemosPg(session: PgCanonicalSession, schema: string): 
   )) as unknown as MemoRow[];
 }
 
+/** 메모의 노트 키와 제목만 — 공유할 노트를 고르는 목록이 쓴다 (ISSUE-1769). */
+export async function memoTitlesPg(session: PgCanonicalSession, schema: string): Promise<Map<string, string>> {
+  assertCanonicalSchema(schema);
+  await session.transact(ddl(schema));
+  const rows = await session.query(`SELECT note, title FROM ${schema}.canonical_memos`);
+  return new Map(rows.map((r) => [String(r.note), String(r.title)]));
+}
+
 export async function hasChatMemos(session: PgCanonicalSession, schema: string): Promise<boolean> {
   assertCanonicalSchema(schema);
   await session.transact(ddl(schema));
@@ -1271,6 +1292,7 @@ export async function deleteMemoPg(session: PgCanonicalSession, schema: string, 
     { sql: `DELETE FROM ${schema}.canonical_shares WHERE kind = 'note' AND ref = $1`, params },
     ...deleteNoteDecisionRows(schema, note),
     { sql: `DELETE FROM ${schema}.canonical_memos WHERE note = $1`, params },
+    { sql: `DELETE FROM ${schema}.canonical_meta WHERE key = $1`, params: [SHARE_MARK_PREFIX + note] },
     bumpRev(schema),
   ]);
   return true;
@@ -1563,52 +1585,20 @@ export async function saveMergeProposalsPg(
   );
 }
 
-/** 다듬기 한 문장이 지우는 행 수. */
-const PRUNE_BATCH = 200;
 
 /**
- * 보류함 다듬기 (ISSUE-1068) — 당김 끝, 제안 저장 직후에 돈다. 보류함은 덮어쓰기만 하고 행이 지워지는
- * 길이 평결·병합 수술뿐이라, 이제는 묻지 않을 행이 재색인 뒤에도 남았다(실측 2026-12-04: 식별자 접두
- * 97 · 대상 소멸 33). 지우는 것은 셋이다:
- *   ① 식별자 접두 쌍(#1019 — 정규화가 더는 후보로 올리지 않는 꼴, 그 전에 쌓인 행)
- *   ② 대상 노드(`node`)가 정본에 없는 쌍(분해 진단 `merges.stale` 과 같은 판정)
- *   ③ 포함 변형 쌍(ISSUE-1313 — 정규화가 더는 제안으로 세우지 않는 꼴, 그 전에 쌓인 행. Henry 계정 2,383)
+ * 보류함 다듬기 (ISSUE-1068) — 당김 끝에 돈다. **병합 제안 행을 전부 지운다** (ISSUE-1863): 정규화가 더는 병합
+ * 제안을 세우지 않아 남은 행은 모두 그 전에 쌓인 것이다(Henry 계정 1,957 · 2026-12-20). 그 전에는 묻지 않을 꼴
+ * 셋(식별자 접두 #1019 · 대상 소멸 · 포함 변형 #1313)만 골라 지웠다.
  * ⛔ 분리 박제(distinctions)는 쓰지 않는다 — 기계는 묻지 않을 뿐 기록하지 않는다(#1016 ②). 지운 수만 돌려준다.
  */
 export async function pruneMergeProposalsPg(session: PgCanonicalSession, schema: string): Promise<number> {
   assertCanonicalSchema(schema);
-  const s = schema;
-  const rows = (await session.query(
-    `SELECT p.name, p.node, n.name AS present
-     FROM ${s}.canonical_proposals p
-     LEFT JOIN ${s}.canonical_nodes n ON n.name = p.node`,
-    [],
-  )) as { name: string; node: string; present: string | null }[];
-  const doomed = new Map<string, { name: string; node: string }>();
-  for (const r of rows) {
-    if (
-      r.present === null ||
-      r.present === undefined ||
-      isIdentifierPrefixVariant(r.name, r.node) ||
-      isRootVariant(r.name, r.node)
-    ) {
-      doomed.set(`${r.name}\u0000${r.node}`, { name: r.name, node: r.node });
-    }
-  }
-  if (doomed.size === 0) return 0;
-  // 묶어서 지운다 — 어댑터는 문장마다 한 번 왕복한다. 수천 행을 행마다 지우면 먼 사용자 PG 에서 당김이 분 단위로 는다.
-  const list = [...doomed.values()];
-  const statements: { sql: string; params: string[] }[] = [];
-  for (let i = 0; i < list.length; i += PRUNE_BATCH) {
-    const batch = list.slice(i, i + PRUNE_BATCH);
-    const where = batch.map((_, k) => `(name = $${String(2 * k + 1)} AND node = $${String(2 * k + 2)})`).join(" OR ");
-    statements.push({
-      sql: `DELETE FROM ${s}.canonical_proposals WHERE ${where}`,
-      params: batch.flatMap((d) => [d.name, d.node]),
-    });
-  }
-  await session.transact(statements);
-  return doomed.size;
+  const rows = await session.query(`SELECT COUNT(*) AS c FROM ${schema}.canonical_proposals`, []);
+  const count = Number((rows[0] as { c?: unknown } | undefined)?.c ?? 0);
+  if (count === 0) return 0;
+  await session.transact([{ sql: `DELETE FROM ${schema}.canonical_proposals`, params: [] }]);
+  return count;
 }
 
 /**
@@ -1665,6 +1655,7 @@ export async function pruneTypingProposalsPg(session: PgCanonicalSession, schema
  * 개요 수치 (ISSUE-837) — SQL 직행 COUNT: 덤프 적재 0 이라 첫 화면이 열릴 때마다 불러도
  * 비용이 COUNT 다섯이다. 다듬기 대기의 분모는 검토함 네 창구(병합·표 칼럼·타이핑·동사)의
  * **그 WHERE 그대로**다 — 화면과 수가 갈리면 수치가 거짓말이 된다.
+ * 첫 가져오기 전의 자리에는 표가 없다 — 0 으로 답한다. 보기가 표를 만들지 않는다 (ISSUE-1753).
  */
 export async function countCanonicalStatsPg(
   session: PgCanonicalSession,
@@ -1672,6 +1663,7 @@ export async function countCanonicalStatsPg(
   verbThreshold: number,
 ): Promise<{ nodes: number; edges: number; pending: number }> {
   assertCanonicalSchema(schema);
+  if (!(await tableExists(session, schema, "canonical_nodes"))) return { nodes: 0, edges: 0, pending: 0 };
   const s = schema;
   const one = async (sql: string, params: unknown[] = []): Promise<number> => {
     const rows = await session.query(sql, params);
@@ -1680,10 +1672,9 @@ export async function countCanonicalStatsPg(
   const nodes = await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_nodes`);
   const edges = await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_edges`);
   const pending =
-    (await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_proposals`)) +
     (await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_table_edges WHERE declined = 0`)) +
     (await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_typing_proposals WHERE resolved = 0`)) +
-    (await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_verb_proposals WHERE resolved = 0 AND seen >= $1`, [
+    (await one(`SELECT COUNT(*) AS c FROM ${s}.canonical_verb_proposals WHERE resolved = 0 AND seen >= $1 AND ${NOT_FALLBACK_VERB}`, [
       verbThreshold,
     ]));
   return { nodes, edges, pending };
@@ -1692,7 +1683,7 @@ export async function countCanonicalStatsPg(
 /**
  * 바닥 id 뒤에 생긴 개념·관계 수 (ISSUE-944) — 주간 리포트 메일의 「지난 7일」과 내비 미열람 점의
  * 분모다. id 가 ulid 라 `id > floor` 가 곧 「그 시각 뒤」다(`weeklyDelta` 와 같은 경계 · SQL 직행
- * COUNT 둘이라 덤프를 적재하지 않는다). 수만 돌려준다 — 이름은 읽지도 않는다.
+ * COUNT 둘이라 덤프를 적재하지 않는다). 수만 돌려준다 — 이름은 읽지도 않는다. 표가 없으면 0 이다(위와 같다).
  */
 export async function countGrowthSincePg(
   session: PgCanonicalSession,
@@ -1700,6 +1691,7 @@ export async function countGrowthSincePg(
   floor: string,
 ): Promise<{ nodes: number; edges: number }> {
   assertCanonicalSchema(schema);
+  if (!(await tableExists(session, schema, "canonical_nodes"))) return { nodes: 0, edges: 0 };
   const s = schema;
   const one = async (sql: string): Promise<number> => {
     const rows = await session.query(sql, [floor]);
@@ -2228,7 +2220,7 @@ export async function loadInsightPendingPg(
     return { name: row.name, node: row.node, confidence: Number(row.confidence) };
   });
   const verbs = (
-    await session.query(`SELECT verb_raw, seen FROM ${s}.canonical_verb_proposals WHERE resolved = 0`, [])
+    await session.query(`SELECT verb_raw, seen FROM ${s}.canonical_verb_proposals WHERE resolved = 0 AND ${NOT_FALLBACK_VERB}`, [])
   ).map((r) => {
     const row = r as { verb_raw: string; seen: unknown };
     return { verbRaw: row.verb_raw, seen: Number(row.seen) };
@@ -2393,13 +2385,13 @@ export async function listVerbProposalsPg(
 ): Promise<{ verbs: VerbProposalRow[]; total: number }> {
   assertCanonicalSchema(schema);
   const totalRows = await session.query(
-    `SELECT COUNT(*) AS c FROM ${schema}.canonical_verb_proposals WHERE resolved = 0 AND seen >= $1`,
+    `SELECT COUNT(*) AS c FROM ${schema}.canonical_verb_proposals WHERE resolved = 0 AND seen >= $1 AND ${NOT_FALLBACK_VERB}`,
     [threshold],
   );
   const total = Number((totalRows[0] as { c?: unknown } | undefined)?.c ?? 0);
   const rows = await session.query(
     `SELECT verb_raw, superclass, notes, seen, at FROM ${schema}.canonical_verb_proposals
-     WHERE resolved = 0 AND seen >= $1 ORDER BY seen DESC, verb_raw LIMIT $2`,
+     WHERE resolved = 0 AND seen >= $1 AND ${NOT_FALLBACK_VERB} ORDER BY seen DESC, verb_raw LIMIT $2`,
     [threshold, limit],
   );
   return {
@@ -2660,6 +2652,12 @@ export interface DecisionUndoResult {
   head: DecisionHead | null;
 }
 
+/**
+ * 관계 이름 후보에서 빼는 서술어 (ISSUE-1864) — 「연관된다」류. 닫힌 목록의 상수라 문장에 바로 싣는다(따옴표 없는 낱말뿐).
+ * 후보를 세는 세 자리(개요 수치 · 후보 목록 · 분해 진단)가 같은 조건을 쓴다.
+ */
+const NOT_FALLBACK_VERB = `verb_raw NOT IN (${FALLBACK_VERB_RAWS.map((r) => `'${r}'`).join(",")})`;
+
 /** 한 문장에 싣는 id 수 — 어댑터가 문장마다 왕복한다(pruneMergeProposalsPg 와 같은 까닭). */
 const EDGE_BATCH = 200;
 
@@ -2692,6 +2690,14 @@ function decisionStatements(
 
 function bumpRev(schema: string): PgStatement {
   return { sql: `UPDATE ${schema}.canonical_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rev'` };
+}
+
+/** 콘솔에서 정한 공유의 기록 (ISSUE-1769) — 플러그인의 저장을 받기 직전에 읽는다. 그 사이의 쓰기는 rev 가드가 409 로 꺾는다. */
+export async function loadShareMarksPg(session: PgCanonicalSession, schema: string): Promise<Map<string, ShareMark>> {
+  assertCanonicalSchema(schema);
+  return shareMarksOf(
+    (await session.query(`SELECT key, value FROM ${schema}.canonical_meta WHERE key LIKE 'share:%'`)) as unknown as { key: string; value: string }[],
+  );
 }
 
 async function currentRev(session: PgCanonicalSession, schema: string): Promise<string | null> {
@@ -2953,7 +2959,7 @@ async function planMergeUndo(session: PgCanonicalSession, schema: string, doc: M
   ])) as { id: string; name: string }[];
   const target = (nodes.find((n) => n.id === doc.target.id) ?? nodes.find((n) => n.name === doc.target.name))?.id;
   if (target === undefined) {
-    throw new PgStoreError(409, [`그 뒤에 「${doc.target.name}」 이름도 다른 이름과 합쳤습니다. 나중에 합친 것부터 되돌려 주세요.`]);
+    throw new PgStoreError(409, [`그 뒤에 「${doc.target.name}」 이름도 다른 이름과 합쳤습니다. 나중에 합친 것부터 되돌려 주세요.`], [{ code: "merge-undo-order", values: { name: doc.target.name } }]);
   }
   // 그 이름의 노드가 이미 다시 서 있으면 그 노드로 돌려준다.
   const standing = nodes.find((n) => n.id !== target && (n.name === doc.source.name || n.id === doc.source.id));
@@ -3094,7 +3100,7 @@ export async function releaseChatEdge(
 /** 지난 시각 뒤에 대화로 내린 판단 수 — 주간 리포트의 고지 줄. 되돌린 것도 센다(있었던 일이다). */
 export async function countChatDecisionsSincePg(session: PgCanonicalSession, schema: string, since: string): Promise<number> {
   assertCanonicalSchema(schema);
-  await session.transact([decisionTable(schema)]);
+  if (!(await tableExists(session, schema, "canonical_decisions"))) return 0; // 첫 가져오기 전 — 세기가 표를 만들지 않는다
   const rows = await session.query(`SELECT COUNT(*) AS c FROM ${schema}.canonical_decisions WHERE by = 'chat' AND at >= $1`, [since]);
   return Number((rows[0] as { c?: unknown } | undefined)?.c ?? 0);
 }
@@ -3135,9 +3141,11 @@ async function nodesShared(session: PgCanonicalSession, schema: string, nodes: r
   return false;
 }
 
-const isMergeableVariant = (a: string, b: string): boolean => isRootVariant(a, b) && !isIdentifierPrefixVariant(a, b);
+// 사람에게 「같은 것일 수 있다」고 보여 주는 쌍 — 포함 변형(식별자 접두는 뺀다) 또는 표기만 다른 쌍 (ISSUE-1863).
+const isMergeableVariant = (a: string, b: string): boolean =>
+  (isRootVariant(a, b) && !isIdentifierPrefixVariant(a, b)) || isSpellingVariant(a, b);
 
-/** 대화 병합 (ISSUE-1316) — 포함 변형 이름 둘만. 수술과 기록은 콘솔 「합치기」와 같은 `mergeNodesPg` 다. */
+/** 대화 병합 (ISSUE-1316) — 포함 변형이거나 표기만 다른(ISSUE-1863) 이름 둘만. 수술과 기록은 콘솔 「합치기」와 같은 `mergeNodesPg` 다. */
 async function chatMerge(
   session: PgCanonicalSession,
   schema: string,
@@ -3193,7 +3201,7 @@ const ROOT_VARIANT_NAMES_MAX = 20;
 const ROOT_VARIANTS_SHOWN = 3;
 
 /**
- * 읽은 노드의 포함 변형 이름 (ISSUE-1316) — 연결 많은 순 셋. 읽을 때 계산하고 아무것도 적지 않는다. 사용자가 「다른 것」으로
+ * 읽은 노드의 포함 변형 · 표기만 다른(ISSUE-1863) 이름 (ISSUE-1316) — 연결 많은 순 셋. 읽을 때 계산하고 아무것도 적지 않는다. 사용자가 「다른 것」으로
  * 정한 쌍과 식별자 꼴은 뺀다. 두 글자 미만 이름은 거의 모든 이름에 들어 있어 뺀다.
  */
 export async function rootVariantsPg(
@@ -3209,14 +3217,18 @@ export async function rootVariantsPg(
   const b = binder();
   // `titleStrippedOf` 의 SQL 짝 — 느슨한 거름이고 판정은 아래 isMergeableVariant 다.
   const bare = [..." 『』「」《》〈〉"].reduce((sql, ch) => `replace(${sql}, '${ch}', '')`, "lower(n.name)");
-  const asked = names.map((n) => `SELECT CAST(${b.p(n)} AS TEXT) AS name, CAST(${b.p(titleStrippedOf(n))} AS TEXT) AS bare`).join(" UNION ALL ");
+  // 표기만 다른 쌍의 열쇠 (ISSUE-1863) — `spellingKeyOf` 의 SQL 짝. 하이픈 · 밑줄까지 걷은 꼴이 같으면 든다.
+  const keyed = (sql: string): string => `replace(replace(${sql}, '-', ''), '_', '')`;
+  const asked = names
+    .map((n) => `SELECT CAST(${b.p(n)} AS TEXT) AS name, CAST(${b.p(titleStrippedOf(n))} AS TEXT) AS bare, CAST(${b.p(spellingKeyOf(n))} AS TEXT) AS skey`)
+    .join(" UNION ALL ");
   const rows = (await session.query(
     `WITH asked AS (${asked}),
        bared AS MATERIALIZED (SELECT n.id, n.name, ${bare} AS bare FROM ${s}.canonical_nodes n),
        hit AS (
          SELECT q.name AS asked, n.id, n.name FROM asked q JOIN bared n
            ON n.name <> q.name AND length(n.bare) >= 2
-          AND (replace(n.bare, q.bare, '') <> n.bare OR replace(q.bare, n.bare, '') <> q.bare)
+          AND (replace(n.bare, q.bare, '') <> n.bare OR replace(q.bare, n.bare, '') <> q.bare OR ${keyed("n.bare")} = q.skey)
          WHERE NOT EXISTS (SELECT 1 FROM ${s}.canonical_distinctions d
            WHERE (d.a = q.name AND d.b = n.name) OR (d.a = n.name AND d.b = q.name))),
        ends AS (SELECT s AS id FROM ${s}.canonical_edges UNION ALL SELECT o FROM ${s}.canonical_edges WHERE o <> s),
@@ -3576,7 +3588,8 @@ export async function searchNodesPg(
 ): Promise<NodeHit[]> {
   assertCanonicalSchema(schema);
   const q = query.trim();
-  if (q.length === 0) return [];
+  // NUL 은 PostgreSQL 의 글자가 아니다 — 그런 이름은 있을 수 없으므로 묻지 않고 빈 결과다 (ISSUE-1871).
+  if (q.length === 0 || q.includes("\0")) return [];
   await ensureCanonicalSchema(session, schema);
   const t = readTables(schema, scope);
   const like = `%${escapeLike(q)}%`;
@@ -3592,21 +3605,52 @@ export async function searchNodesPg(
      LIMIT ${b.p(Math.max(1, Math.min(limit, 100)))}`,
     b.params,
   );
-  const hits: NodeHit[] = [];
-  for (const r of rows) {
-    const aliases = await session.query(
-      `SELECT alias FROM ${t.aliases} a WHERE node_id = $1 ORDER BY alias COLLATE "C"`,
-      [r.id],
-    );
-    hits.push({
-      name: r.name as string,
-      kind: r.kind as string,
-      degree: Number(r.degree),
-      props: parseNodeProps(r.props as string | null),
-      aliases: aliases.map((a) => a.alias as string),
-    });
-  }
-  return hits;
+  if (rows.length === 0) return [];
+  // 별칭은 한 번에 묻는다 — 질의마다 연결을 새로 여는 자리가 있어 개념마다 물으면 왕복이 쌓인다 (ISSUE-1871).
+  const ab = binder();
+  const aliasesOf = new Map<string, string[]>();
+  for (const a of await session.query(
+    `SELECT a.node_id, a.alias FROM ${t.aliases} a WHERE a.node_id IN (${rows.map((r) => ab.p(r.id)).join(", ")})
+     ORDER BY a.node_id, a.alias COLLATE "C"`,
+    ab.params,
+  ))
+    aliasesOf.set(a.node_id as string, [...(aliasesOf.get(a.node_id as string) ?? []), a.alias as string]);
+  return rows.map((r) => ({
+    name: r.name as string,
+    kind: r.kind as string,
+    degree: Number(r.degree),
+    props: parseNodeProps(r.props as string | null),
+    aliases: aliasesOf.get(r.id as string) ?? [],
+  }));
+}
+
+/**
+ * 이름마다의 출처 노트 — `sourceNotesOf`(graph-query.ts)와 같은 판정을 이름 여럿에 한 번에 낸다 (ISSUE-1871):
+ * 이름 또는 별칭이 같은 노드에 닿은 관계의 출처를 바이트 순으로 앞의 몇 개. 출처가 없는 이름은 실리지 않는다.
+ * 표를 세우지 않는다 — `searchNodesPg` 가 같은 요청에서 먼저 세운 뒤에 부른다.
+ */
+export async function sourceNotesPg(session: PgCanonicalSession, schema: string, names: readonly string[], limit = 3): Promise<Map<string, string[]>> {
+  assertCanonicalSchema(schema);
+  const out = new Map<string, string[]>();
+  const uniq = [...new Set(names)];
+  if (uniq.length === 0) return out;
+  const t = readTables(schema, null);
+  const b = binder();
+  const asked = uniq.map((n) => `SELECT CAST(${b.p(n)} AS TEXT) AS name`).join(" UNION ALL ");
+  const rows = await session.query(
+    `WITH asked AS (${asked}),
+       ids AS (
+         SELECT q.name, n.id FROM asked q JOIN ${t.nodes} n ON n.name = q.name
+         UNION SELECT q.name, a.node_id FROM asked q JOIN ${t.aliases} a ON a.alias = q.name),
+       notes AS (
+         SELECT i.name, e.src_note AS note FROM ids i JOIN ${t.edges} e ON e.s = i.id WHERE e.src_note IS NOT NULL
+         UNION SELECT i.name, e.src_note FROM ids i JOIN ${t.edges} e ON e.o = i.id WHERE e.src_note IS NOT NULL),
+       ranked AS (SELECT name, note, ROW_NUMBER() OVER (PARTITION BY name ORDER BY note COLLATE "C") AS rk FROM notes)
+     SELECT name, note FROM ranked WHERE rk <= ${b.p(Math.max(1, Math.min(limit, 10)))} ORDER BY name, rk`,
+    b.params,
+  );
+  for (const r of rows) out.set(r.name as string, [...(out.get(r.name as string) ?? []), r.note as string]);
+  return out;
 }
 
 /**
@@ -3700,6 +3744,21 @@ async function partialDump(
 /** 한 질의의 `IN (…)` 목록 크기 — SQLite 자리표 상한(32,766) · PG(65,535) 아래. */
 const ID_CHUNK = 5000;
 
+/** 이름, 없으면 별칭으로 찾은 노드의 id. */
+async function nodeIdOf(session: PgCanonicalSession, t: ReturnType<typeof readTables>, q: string): Promise<string | null> {
+  const row =
+    ((await session.query(`SELECT id FROM ${t.nodes} n WHERE name = $1`, [q]))[0] as Row | undefined) ??
+    // 같은 별칭이 두 노드에 서 있으면 작업본은 별칭 표의 기본 키 순(node_id)으로 첫 행을 집는다.
+    ((
+      await session.query(
+        `SELECT a.node_id AS id FROM ${t.aliases} a JOIN ${t.nodes} n ON n.id = a.node_id
+         WHERE a.alias = $1 ORDER BY a.node_id COLLATE "C" LIMIT 1`,
+        [q],
+      )
+    )[0] as Row | undefined);
+  return row === undefined ? null : (row.id as string);
+}
+
 /**
  * `neighbors` 의 부분 덤프 — 그 노드(이름, 없으면 별칭) · 닿은 엣지 · 양끝 노드 · 그 노드의 별칭 + 순환 닫힘.
  * 그런 노드가 없으면 그래프 행이 빈 덤프다(`neighborsOf` 가 「없다」로 답한다).
@@ -3714,25 +3773,103 @@ export async function loadNeighborhoodDump(
   await ensureCanonicalSchema(session, schema);
   const t = readTables(schema, scope);
   const h = await head(session, schema);
-  const q = name.trim();
-  const byName = (await session.query(`SELECT id FROM ${t.nodes} n WHERE name = $1`, [q]))[0] as Row | undefined;
-  // 같은 별칭이 두 노드에 서 있으면 작업본은 별칭 표의 기본 키 순(node_id)으로 첫 행을 집는다.
-  const byAlias =
-    byName ??
-    ((
-      await session.query(
-        `SELECT a.node_id AS id FROM ${t.aliases} a JOIN ${t.nodes} n ON n.id = a.node_id
-         WHERE a.alias = $1 ORDER BY a.node_id COLLATE "C" LIMIT 1`,
-        [q],
-      )
-    )[0] as Row | undefined);
-  if (byAlias === undefined) return partialDump(session, h, t, null, null);
-  const id = byAlias.id as string;
+  const id = await nodeIdOf(session, t, name.trim());
+  if (id === null) return partialDump(session, h, t, null, null);
   return partialDump(session, h, t, id, {
     own: (b) => `e.s = ${b.p(id)} OR e.o = ${b.p(id)}`,
     pair: null,
     seed: (b) => `SELECT ${b.p(id)}`,
   });
+}
+
+/** 개념의 이름과 별칭만 — 동료가 공유한 이름을 내 것과 맞춰 보는 재료다 (ISSUE-1868). 순서는 작업본의 바이트 순이다. */
+export interface CanonicalNames {
+  nodes: { id: string; name: string; kind: string }[];
+  aliases: CanonicalDump["aliases"];
+}
+
+export async function loadNamesPg(session: PgCanonicalSession, schema: string): Promise<CanonicalNames> {
+  assertCanonicalSchema(schema);
+  await ensureCanonicalSchema(session, schema);
+  const [nodes, aliases] = await Promise.all([
+    session.query(`SELECT id, name, kind FROM ${schema}.canonical_nodes ORDER BY name COLLATE "C"`),
+    session.query(`SELECT node_id, alias FROM ${schema}.canonical_aliases ORDER BY alias COLLATE "C", node_id COLLATE "C"`),
+  ]);
+  return { nodes: nodes as CanonicalNames["nodes"], aliases: aliases as CanonicalDump["aliases"] };
+}
+
+/**
+ * 지도에서 누른 개념의 부분 덤프 (ISSUE-1868) — 그 개념의 이웃 목록(`neighborsOf`)과 펼치기(`expansionOf`)가 전량
+ * 적재와 같은 답을 내는 만큼만 읽는다: 그 개념 · 이웃 · 그들에 닿은 관계 전부(이웃의 연결 수와 소스의 재료) · 공유 표시.
+ * 이웃 너머의 관계에는 발췌를 싣지 않는다. `peers` 가 없으면 이웃 너머의 노드도 싣지 않는다 — 두 함수가 읽지 않는 자리다.
+ *
+ * `peers` 는 동료의 것을 얹을 때만 준다: 이름 전부(얹기가 이름으로 맞춘다)와, 동료의 관계로 이어진 내 개념의 id.
+ */
+export async function loadFocusDump(
+  session: PgCanonicalSession,
+  schema: string,
+  name: string,
+  peers: { names: CanonicalNames; around: readonly string[] } | null = null,
+): Promise<CanonicalDump> {
+  assertCanonicalSchema(schema);
+  await ensureCanonicalSchema(session, schema);
+  const t = readTables(schema, null);
+  const h = await head(session, schema);
+  const focus = await nodeIdOf(session, t, name.trim());
+  const own = focus === null ? [] : await session.query(`SELECT e.s, e.o FROM ${t.edges} e WHERE e.s = $1 OR e.o = $2`, [focus, focus]);
+  const near = new Set([...(focus === null ? [] : [focus]), ...(peers?.around ?? [])]);
+  for (const e of own) near.add(e.s as string).add(e.o as string);
+  const ids = [...near];
+  const read: CanonicalDump["edges"] = [];
+  const nodes: CanonicalDump["nodes"] = [];
+  for (let i = 0; i < ids.length; i += ID_CHUNK) {
+    const chunk = ids.slice(i, i + ID_CHUNK);
+    const b = binder();
+    const list = (): string => chunk.map((id) => b.p(id)).join(", ");
+    const rows = (await session.query(
+      `SELECT e.id, e.s, e.v, e.o, e.confidence, e.fallback, e.by, e.src_note, e.src_lost, e.origin,
+              CASE WHEN e.s = ${b.p(focus)} OR e.o = ${b.p(focus)} THEN e.excerpt END AS excerpt
+       FROM ${t.edges} e WHERE e.s IN (${list()}) OR e.o IN (${list()})`,
+      b.params,
+    )) as CanonicalDump["edges"];
+    for (const e of rows) read.push(e);
+    if (peers === null) {
+      const n = binder();
+      nodes.push(
+        ...((await session.query(
+          `SELECT ${NODE_COLS} FROM ${t.nodes} n WHERE id IN (${chunk.map((id) => n.p(id)).join(", ")})`,
+          n.params,
+        )) as CanonicalDump["nodes"]),
+      );
+    }
+  }
+  if (peers !== null) {
+    const full = focus === null ? [] : ((await session.query(`SELECT ${NODE_COLS} FROM ${t.nodes} n WHERE id = $1`, [focus])) as CanonicalDump["nodes"]);
+    nodes.push(...full, ...peers.names.nodes.filter((n) => n.id !== focus).map((n) => ({ ...n, path: null, props: "{}" })));
+  }
+  // 묶음 사이에 동기화가 끼면 같은 관계가 새 id 로 다시 설 수 있다 — 한 작업본에 둘 다 설 수 없으므로 나중에 읽은 것을 쓴다.
+  const edges = new Map(
+    [...new Map(read.map((e) => [e.id, e])).values()].map((e) => [e.src_note === null ? e.id : JSON.stringify([e.s, e.v, e.o, e.src_note]), e]),
+  );
+  const byId = (x: { id: string }, y: { id: string }): number => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
+  const aliases =
+    peers !== null
+      ? peers.names.aliases
+      : focus === null
+        ? []
+        : ((await session.query(`SELECT node_id, alias FROM ${t.aliases} a WHERE node_id = $1 ORDER BY node_id, alias`, [focus])) as CanonicalDump["aliases"]);
+  return {
+    schema: CANONICAL_DUMP_SCHEMA,
+    rev: h.rev,
+    registryYml: h.registryYml,
+    nodes: nodes.sort(byId),
+    aliases,
+    edges: [...edges.values()].sort(byId),
+    distinctions: [],
+    projections: [],
+    meta: h.meta,
+    shares: (await session.query(`SELECT kind, ref, shared_at FROM ${schema}.canonical_shares ORDER BY kind, ref`)) as CanonicalDump["shares"],
+  };
 }
 
 /**
@@ -3986,4 +4123,254 @@ export async function saveTableChoicePg(
     },
   ]);
   return true;
+}
+
+// ---- 공유분만 읽기 (ISSUE-1840) — 여러 멤버 스키마의 공유된 줄을 한 질의로 ----
+
+/** 한 질의에 묶는 스키마 수. */
+const SHARED_SCHEMA_CHUNK = 50;
+
+/**
+ * 스키마마다 공유 표시와 그것이 닿는 줄만 읽는다 — 순서는 `schemas` 그대로다. 질의 수는 스키마 수와 무관하다(묶음마다
+ * 여섯 이하). 읽기뿐이다: DDL 도 쓰기도 없고, 아직 스키마가 없는 멤버는 빈 줄이다. 공유 판정은 `projectShared` 가 한다.
+ */
+export async function loadSharedRowsPg(session: PgCanonicalSession, schemas: readonly string[]): Promise<SharedRows[]> {
+  const bad = schemas.find((s) => !CANONICAL_SCHEMA_SHAPE.test(s)); // 이름이 SQL 에 그대로 든다
+  if (bad !== undefined) throw new PgStoreError(422, [`스키마 이름의 꼴이 아니다: ${JSON.stringify(bad)}`]);
+  const out: SharedRows[] = [];
+  for (let at = 0; at < schemas.length; at += SHARED_SCHEMA_CHUNK) {
+    out.push(...(await sharedRowsChunk(session, schemas.slice(at, at + SHARED_SCHEMA_CHUNK))));
+  }
+  return out;
+}
+
+async function sharedRowsChunk(session: PgCanonicalSession, schemas: readonly string[]): Promise<SharedRows[]> {
+  const found = new Set(
+    (
+      await session.query(
+        `SELECT table_schema AS sch FROM information_schema.tables
+         WHERE table_name = 'canonical_shares' AND table_schema IN (${schemas.map((_, i) => `$${String(i + 1)}`).join(", ")})`,
+        [...schemas],
+      )
+    ).map((r) => String(r.sch)),
+  );
+  type Listed = Omit<SharedRows, "pathNames" | "titles">;
+  const rows = schemas.map(
+    () =>
+      ({ shares: [], edges: [], nodes: [], aliases: [], pathNames: { folders: [], linked: [] } }) as {
+        -readonly [K in keyof Listed]: Listed[K][number][];
+      } & { pathNames: { folders: string[]; linked: string[] }; titles?: ReadonlyMap<string, string> },
+  );
+  // 아직 아무것도 들이지 않은 멤버는 스키마가 없다 — 읽기가 남의 스키마를 세우지 않는다.
+  const live = schemas.flatMap((schema, i) => (found.has(schema) ? [{ i, s: schema }] : []));
+  const each = (sql: (s: string) => string): string =>
+    live.map(({ i, s }) => `SELECT ${String(i)} AS m, x.* FROM (${sql(s)}) x`).join(" UNION ALL ");
+  const sharedEdges = (s: string): string => `
+    (e.src_note IS NOT NULL AND e.src_lost = 0 AND e.src_note IN (SELECT ref FROM ${s}.canonical_shares WHERE kind = 'note'))
+    OR (e.src_note IS NULL AND e.s IN (SELECT ref FROM ${s}.canonical_shares WHERE kind = 'node')
+        AND e.o IN (SELECT ref FROM ${s}.canonical_shares WHERE kind = 'node'))`;
+  const sharedNodes = (s: string): string => `
+    n.id IN (SELECT ref FROM ${s}.canonical_shares WHERE kind = 'node')
+    OR n.path IN (SELECT ref FROM ${s}.canonical_shares WHERE kind = 'note')
+    OR n.id IN (SELECT e.s FROM ${s}.canonical_edges e WHERE ${sharedEdges(s)}
+                UNION SELECT e.o FROM ${s}.canonical_edges e WHERE ${sharedEdges(s)})`;
+  if (live.length > 0) {
+    for (const r of await session.query(each((s) => `SELECT kind, ref FROM ${s}.canonical_shares`))) {
+      rows[Number(r.m)]?.shares.push({ kind: String(r.kind), ref: String(r.ref) });
+    }
+  }
+  if (rows.some((r) => r.shares.length > 0)) {
+    const evidence = (kind: "folders" | "linked"): string =>
+      each((s) => pathEvidenceSql(`${s}.canonical_nodes`, `${s}.canonical_edges`)[kind]);
+    const [edges, nodes, aliases, folders, linked, marks] = await Promise.all([
+      session.query(
+        each(
+          (s) =>
+            `SELECT e.id, e.s, e.v, e.o, e.confidence, e.fallback, e.by, e.src_note, e.src_lost FROM ${s}.canonical_edges e WHERE ${sharedEdges(s)}`,
+        ),
+      ),
+      session.query(each((s) => `SELECT n.id, n.name, n.kind, n.path, n.props FROM ${s}.canonical_nodes n WHERE ${sharedNodes(s)}`)),
+      session.query(
+        each(
+          (s) =>
+            `SELECT a.node_id, a.alias FROM ${s}.canonical_aliases a WHERE a.node_id IN (SELECT n.id FROM ${s}.canonical_nodes n WHERE ${sharedNodes(s)})`,
+        ),
+      ),
+      session.query(evidence("folders")),
+      session.query(evidence("linked")),
+      session.query(each((s) => `SELECT key, value FROM ${s}.canonical_meta WHERE key LIKE 'share:%'`)),
+    ]);
+    rows.forEach((row, i) => {
+      row.titles = shareTitlesOf(marks.filter((r) => Number(r.m) === i).map((r) => ({ key: String(r.key), value: String(r.value) })));
+    });
+    for (const r of folders) rows[Number(r.m)]?.pathNames.folders.push(String(r.folder));
+    for (const r of linked) rows[Number(r.m)]?.pathNames.linked.push(String(r.id));
+    for (const r of edges) {
+      rows[Number(r.m)]?.edges.push({
+        id: String(r.id),
+        s: String(r.s),
+        v: String(r.v),
+        o: String(r.o),
+        confidence: Number(r.confidence),
+        fallback: Number(r.fallback),
+        by: String(r.by),
+        src_note: (r.src_note as string | null) ?? null,
+        src_lost: Number(r.src_lost),
+      });
+    }
+    for (const r of nodes) {
+      rows[Number(r.m)]?.nodes.push({
+        id: String(r.id),
+        name: String(r.name),
+        kind: String(r.kind),
+        path: (r.path as string | null) ?? null,
+        props: String(r.props),
+      });
+    }
+    for (const r of aliases) rows[Number(r.m)]?.aliases.push({ node_id: String(r.node_id), alias: String(r.alias) });
+  }
+  // 전량 적재와 같은 순서 — 투영의 순서가 읽은 길에 따라 갈리지 않는다.
+  const by = <T>(key: (x: T) => string) => (a: T, b: T): number => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
+  for (const r of rows) {
+    r.edges.sort(by((e) => e.id));
+    r.nodes.sort(by((n) => n.id));
+    r.aliases.sort(by((a) => `${a.node_id}\u0000${a.alias}`));
+  }
+  return rows;
+}
+
+// ---- 가져온 글의 원문 (ISSUE-2006) — 수집 상태에 든 본문과 대화 메모를 그 자리에서 찾는다. 새로 저장하는 것은 없다.
+// 무엇을 읽어도 되는지는 부르는 쪽(note-texts.ts · 허브)이 정하고, 여기는 한 스키마의 읽기뿐이다.
+
+export interface NoteTextAccess {
+  /** 읽어도 되는 수집 상태 id (`notion` · `gitlab` · `github--…`)와 지금 연결의 표지 — 사본의 표지(`copiesOf`)와 같아야 읽는다. */
+  sources: readonly { id: string; copiesOf: string }[];
+  /** 범위를 건 AI 연결 키의 허용 목록. null 이면 제한이 없다. */
+  scope: ReadScope | null;
+}
+
+const COMMENTS_FROM = "\n## 코멘트\n";
+/** 대화 메모의 자리 — Slack 에서 남긴 스레드(`slack:/`)는 읽지 않는다. */
+const CHAT_MEMOS = "kind = 'chat' AND note LIKE 'capture:/%'";
+/** 하위 질의를 한 번만 펴게 하는 울타리 — 없으면 낱말마다 JSON 을 다시 푼다. 값은 닿지 않는 상한이다. */
+const FENCE = "LIMIT 1000000000 OFFSET 0";
+
+type Binder = ReturnType<typeof binder>;
+export type NoteTextRow = { note: string; at: unknown; body: string | null; exact?: number; total?: number };
+
+/** 읽어도 되는 가져온 글 — note · at(원본 수정 시각 ms) · body. `doc` 은 수집 상태 문서의 SQL 이다. */
+function noteCopies(schema: string, access: NoteTextAccess, b: Binder, doc: string): string {
+  // 마지막 가져오기 뒤에 새로 받은 원문(`fresh` — ISSUE-2008)이 있으면 그것이 이긴다. 노트 경로는 소스 id 로 시작해 소스끼리 겹치지 않는다.
+  const open = access.sources.map((s) => `(s.key = ${b.p(s.id)} AND s.value ->> 'copiesOf' = ${b.p(s.copiesOf)})`).join(" OR ");
+  const nl = b.p("\n");
+  const mark = b.p(COMMENTS_FROM);
+  const raw = "(f.value ->> 'body')";
+  const scoped = access.scope === null ? "" : `AND ${noteInScope(access.scope, "f.key")}`;
+  const within = (files: string): string =>
+    `FROM ${schema}.hub_pull_state p, json_each(CAST(${doc} AS json) -> 'sources') s, json_each(${files}) f WHERE p.id = 1 AND (${open})`;
+  const text = `SELECT f.key AS note, CAST(f.value ->> 'mtime' AS DOUBLE PRECISION) AS at,
+      CASE WHEN strpos(${nl} || ${raw} || ${nl}, ${mark}) = 0 THEN ${raw}
+        ELSE substr(${raw}, 1, greatest(strpos(${nl} || ${raw} || ${nl}, ${mark}) - 2, 0)) END AS body`;
+  const fresh = within("s.value -> 'fresh' -> 'files'");
+  return `${text} ${within("s.value -> 'files'")}
+      AND CAST(f.value ->> 'mtime' AS DOUBLE PRECISION) <> ${String(CLEARED_STAT)} ${scoped}
+      AND f.key NOT IN (SELECT f.key ${fresh} AND (f.value -> 'body' IS NOT NULL OR f.value -> 'gone' IS NOT NULL))
+    UNION ALL ${text} ${fresh} AND f.value -> 'body' IS NOT NULL ${scoped}`;
+}
+
+const chatMemos = (schema: string, access: NoteTextAccess, b: Binder): string =>
+  `SELECT note, at, '# ' || title || ${b.p("\n\n")} || md AS body FROM ${schema}.canonical_memos
+    WHERE ${CHAT_MEMOS} ${access.scope === null ? "" : `AND ${noteInScope(access.scope, "note")}`}`;
+
+/**
+ * JSON 글자값에는 PostgreSQL 의 글이 될 수 없는 것(NUL · 짝 없는 서로게이트)이 들 수 있고, 그런 글 하나가 검색 전체를 멈춘다. 그때만
+ * 그 글자를 `?` 로 바꿔 다시 묻는다. 문서는 `JSON.stringify` 가 쓴 것이라 짝이 맞는 서로게이트는 이스케이프로 나오지 않는다.
+ */
+// 앞 글자까지 함께 잡으므로 잇닿은 둘째는 첫 번에 남는다 — 그래서 두 번 돈다. 뒤돌아보기 꼴로 쓰면 플러그인 심사가 글자만 보고 막는다.
+const cleanOnce = (doc: string): string =>
+  String.raw`regexp_replace(${doc}, '(^|[^\\])((\\\\)*)\\u(0000|d[89a-f][0-9a-f]{2})', '\1\2?', 'g')`;
+const CLEAN_DOC = cleanOnce(cleanOnce("p.doc"));
+const BAD_TEXT = new Set(["22P02", "22P05"]);
+
+async function askCopies(session: PgCanonicalSession, ask: (doc: string) => { sql: string; params: unknown[] }): Promise<Record<string, unknown>[]> {
+  const run = (doc: string): Promise<Record<string, unknown>[]> => {
+    const { sql, params } = ask(doc);
+    return session.query(sql, params);
+  };
+  try {
+    return await run("p.doc");
+  } catch (e) {
+    if (!BAD_TEXT.has(String((e as { code?: unknown }).code))) throw e;
+    return run(CLEAN_DOC);
+  }
+}
+
+/** 한 번에 건너오는 본문의 합 — 넘으면 그 뒤의 글은 본문이 null 이다(첫 글은 늘 온다). 큰 파일 여럿이 허브의 메모리를 채우지 않게. */
+export const NOTE_TEXT_BODY_CHARS = 4_000_000;
+
+/**
+ * 찾을 꼴들. PostgreSQL 의 대소문자 접기는 데이터베이스 로케일을 타서 `COLLATE "C"`(영문만)로 고정하고, 영문 밖의 글자(É · Ü)는 대문자 꼴을
+ * 함께 찾는다. 맥에서 온 파일 이름은 풀어 쓴 한글(NFD)일 수 있어 두 꼴을 다 본다.
+ */
+function wordForms(word: string): string[] {
+  const forms = [word, word.toUpperCase(), word.replace(/(^|\s)(\S)/gu, (_, gap: string, c: string) => gap + c.toUpperCase())].filter((f) => f.toLowerCase() === word);
+  const ascii = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return [...new Set((forms.length === 0 ? [word] : forms).flatMap((f) => [ascii(f), ascii(f.normalize("NFD"))]))];
+}
+
+/** 낱말이 모두 든 글 — 물은 말이 붙어 나오는 글 먼저, 그다음 최근에 고친 순. 두 자리(가져온 글 · 메모)에서 각각 `max` 장까지 준다. */
+export async function searchNoteTextRowsPg(
+  session: PgCanonicalSession,
+  schema: string,
+  access: NoteTextAccess,
+  words: { phrase: string; terms: readonly string[] },
+  max: number,
+): Promise<{ rows: NoteTextRow[]; total: number }> {
+  assertCanonicalSchema(schema);
+  await ensureCanonicalSchema(session, schema);
+  const search = (from: string, b: Binder): string => {
+    const has = (word: string): string => `(${wordForms(word).map((w) => `t.hay LIKE ${b.p(`%${escapeLike(w)}%`)} ESCAPE '\\'`).join(" OR ")})`;
+    const order = `r.exact DESC, r.at DESC, r.note COLLATE "C"`;
+    return `SELECT r.note, r.at, r.exact, r.total,
+        CASE WHEN SUM(length(r.body)) OVER w <= ${String(NOTE_TEXT_BODY_CHARS)} OR ROW_NUMBER() OVER w = 1 THEN r.body END AS body
+      FROM (SELECT t.note, t.at, t.body, CASE WHEN ${has(words.phrase)} THEN 1 ELSE 0 END AS exact, CAST(COUNT(*) OVER () AS INTEGER) AS total
+      FROM (SELECT x.note, x.at, x.body, lower((x.note || ${b.p("\n")} || x.body) COLLATE "C") AS hay FROM (${from} ${FENCE}) x ${FENCE}) t
+      WHERE t.body <> '' AND ${words.terms.map(has).join(" AND ")}
+      ) r WINDOW w AS (ORDER BY ${order} ROWS UNBOUNDED PRECEDING) ORDER BY ${order} LIMIT ${b.p(max)}`;
+  };
+  const copied =
+    access.sources.length === 0
+      ? []
+      : await askCopies(session, (doc) => {
+          const b = binder();
+          return { sql: search(noteCopies(schema, access, b, doc), b), params: b.params };
+        });
+  const m = binder();
+  const kept = await session.query(search(chatMemos(schema, access, m), m), m.params);
+  return { rows: [...copied, ...kept] as unknown as NoteTextRow[], total: Number(copied[0]?.total ?? 0) + Number(kept[0]?.total ?? 0) };
+}
+
+/** 글 하나 — 없는 글과 읽을 수 없는 글은 똑같이 null 이다. */
+export async function readNoteTextRowPg(
+  session: PgCanonicalSession,
+  schema: string,
+  access: NoteTextAccess,
+  note: string,
+): Promise<NoteTextRow | null> {
+  assertCanonicalSchema(schema);
+  const source = note.split(":/")[0] as string;
+  const sources = access.sources.filter((s) => s.id === source);
+  if (source !== "capture" && sources.length === 0) return null;
+  await ensureCanonicalSchema(session, schema);
+  const pick = (from: string, b: Binder): string => `SELECT t.note, t.at, t.body FROM (${from} ${FENCE}) t WHERE t.note = ${b.p(note)} AND t.body <> ''`;
+  const ask = (from: (b: Binder) => string): { sql: string; params: unknown[] } => {
+    const b = binder();
+    return { sql: pick(from(b), b), params: b.params };
+  };
+  const memo = ask((b) => chatMemos(schema, access, b));
+  const rows =
+    source === "capture"
+      ? await session.query(memo.sql, memo.params)
+      : await askCopies(session, (doc) => ask((b) => noteCopies(schema, { ...access, sources }, b, doc)));
+  return (rows[0] as unknown as NoteTextRow | undefined) ?? null;
 }

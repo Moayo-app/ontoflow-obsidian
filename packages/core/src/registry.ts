@@ -319,6 +319,22 @@ function conjugationLemma(t: string): string {
   return t;
 }
 
+/**
+ * 기본 관계 「연관」과 같은 말인 서술어 (ISSUE-1864) — 등록해도 그래프가 새로 아는 것이 없어 관계 이름 후보로 세우지
+ * 않는다. **닫힌 목록**이다: 뜻이 같은 다른 낱말을 찾는 판정이 아니다(「유발한다」↔「일으킨다」는 범위 밖).
+ * 원문 그대로 견준다 — 보류함의 열쇠가 관측된 원문이라 SQL 에서 바로 뺀다.
+ */
+export const FALLBACK_VERB_RAWS: readonly string[] = [
+  ...["연관", "관련"].flatMap((stem) =>
+    ["된다", "되다", "된", "되는", "됨", "되어 있다", "되어있다", "돼 있다", "돼있다", "이 있다", "있다", "한다", "하다"].map((end) => stem + end),
+  ),
+  "related to",
+  "is related to",
+  "relates to",
+  "related-to",
+];
+export const isFallbackVerbRaw = (verbRaw: string): boolean => FALLBACK_VERB_RAWS.includes(verbRaw.trim());
+
 /** 두 원문이 같은 동사인가 (ISSUE-1146). */
 export const sameVerbRaw = (a: string, b: string): boolean => verbLemma(a) === verbLemma(b);
 

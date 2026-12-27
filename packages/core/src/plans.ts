@@ -15,15 +15,19 @@
 //    사는 것은 화면이 네 칸을 나란히 그리기 때문이고, **구독 대상이 아니다**
 //    (`subscribable` 가 거짓이다 — 체크아웃·변경이 그 칸을 집으면 거부된다).
 //
-// ---- 이 파일은 **아무것도 import 하지 않는다** ----
+// ---- 이 파일은 **타입 하나 말고는 import 하지 않는다** ----
 // `billing.ts` 가 이것을 읽으므로(쿼터 바인딩), 여기서 `BillingError` 를 끌어오면 순환이 된다.
 // 그래서 모듈이 자기 오류를 든다 — `VaultError`·`OrgError`·`PasskeyError` 와 같은 규율이고,
 // `hub/http.ts` 가 status 를 그대로 HTTP 로 옮긴다.
+
+import type { ProblemKey } from "./problem-code.js";
 
 export class PlanError extends Error {
   constructor(
     readonly status: number,
     readonly problems: string[],
+    /** 안정 키 (ISSUE-1797) — `problems` 와 같은 길이. */
+    readonly codes?: readonly ProblemKey[],
   ) {
     super(`요금제 거부 (${status}):\n- ${problems.join("\n- ")}`);
     this.name = "PlanError";
@@ -302,7 +306,7 @@ export function isPlanId(id: string): id is PlanId {
 /** 모르는 id 는 **추측하지 않는다** — 닫힌 기본으로 422 다. */
 export function planOf(id: string): Plan {
   const plan = BY_ID.get(id as PlanId);
-  if (plan === undefined) throw new PlanError(422, [`모르는 요금제입니다: ${id}`]);
+  if (plan === undefined) throw new PlanError(422, [`모르는 요금제입니다: ${id}`], ["plan-unknown"]);
   return plan;
 }
 
@@ -332,11 +336,11 @@ export function assertSubscribable(plan: Plan): void {
       plan.id === "free"
         ? "무료 층은 구독 대상이 아닙니다 — 해지하면 그 자리로 돌아갑니다 (약관 제8조 ②)"
         : `${plan.name} 은 좌석 과금이라 개인 구독 경로가 아닙니다 — 워크스페이스를 만들어 좌석을 늘려 주세요`,
-    ]);
+    ], [plan.id === "free" ? "plan-free-is-cancel" : "plan-needs-workspace"]);
   }
   if (!priceIsSet(plan)) {
     // 닫힌 기본 — 값이 박히기 전에는 팔 수 없다 (#130 ⑵ 판정).
-    throw new PlanError(503, [`${plan.name} 의 가격이 아직 확정되지 않았습니다 — 준비 중입니다`]);
+    throw new PlanError(503, [`${plan.name} 의 가격이 아직 확정되지 않았습니다 — 준비 중입니다`], [{ code: "plan-price-unset", values: { plan: plan.name } }]);
   }
 }
 
@@ -347,7 +351,7 @@ export function quotaOf(plan: Plan): number | null {
 
 /** 워크스페이스 풀 — 멤버당 크레딧 × 멤버 수 (#197 「좌석당 N 풀」). 무제한은 그대로다. */
 export function teamPoolOf(plan: Plan, seats: number): number | null {
-  if (!plan.seatBased) throw new PlanError(422, [`${plan.name} 은 워크스페이스 요금제가 아닙니다`]);
+  if (!plan.seatBased) throw new PlanError(422, [`${plan.name} 은 워크스페이스 요금제가 아닙니다`], [{ code: "plan-not-team", values: { plan: plan.name } }]);
   if (!Number.isInteger(seats) || seats < 1) throw new PlanError(422, [`멤버 수가 양의 정수가 아닙니다: ${seats}`]);
   return plan.monthlyCredits === null ? null : plan.monthlyCredits * seats;
 }
