@@ -30,8 +30,9 @@ function synthesisHub(calls: { count: number }): HubClient {
     extractReindex: async () => {
       throw new Error("이 테스트는 재색인을 부르지 않는다");
     },
-    synthesize: async (input) => {
+    synthesize: async (input, lang) => {
       calls.count += 1;
+      expect(lang).toBe("en"); // 플러그인의 화면 언어 (ISSUE-2063)
       expect(input.sourceId).toBe("logseq-main");
       expect(input.edges.length).toBeGreaterThan(0);
       return NOTE;
@@ -98,7 +99,7 @@ describe("합성 트리거 (AC1·AC5)", () => {
   it("`§23` 동의 전에는 시작 0 — 허브 호출·쓰기 전부 없다 (AC5, negative)", async () => {
     const { io, store } = await setup();
     const calls = { count: 0 };
-    await expect(runSynthesis(io, PLUGIN_VAULT_DIR, store, synthesisHub(calls), "logseq-main", NOW)).rejects.toThrow(
+    await expect(runSynthesis(io, PLUGIN_VAULT_DIR, store, synthesisHub(calls), "logseq-main", NOW, "en")).rejects.toThrow(
       OnboardingError,
     );
     expect(calls.count).toBe(0);
@@ -108,7 +109,7 @@ describe("합성 트리거 (AC1·AC5)", () => {
     const { vault, io, store } = await setup();
     await updateOnboarding(io, PLUGIN_VAULT_DIR, (s) => grantConsent(chooseVault(connectHub(s)), NOW));
     const calls = { count: 0 };
-    const { path } = await runSynthesis(io, PLUGIN_VAULT_DIR, store, synthesisHub(calls), "logseq-main", NOW);
+    const { path } = await runSynthesis(io, PLUGIN_VAULT_DIR, store, synthesisHub(calls), "logseq-main", NOW, "en");
     expect(calls.count).toBe(1);
     expect(path).toBe("ontoflow-notes/logseq-main.md");
     const written = await vault.adapter.read("ontoflow-notes/logseq-main.md");

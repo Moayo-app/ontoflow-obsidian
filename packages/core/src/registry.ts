@@ -106,6 +106,15 @@ export function storableVerbs(registry: Registry): string[] {
   return [...new Set([...verbEnum(registry), ...SYSTEM_META_VERBS.map((v) => v.id)])];
 }
 
+/**
+ * 정본에 설 수 있는 동사 → 상위분류 (ISSUE-2099). `storableVerbs` 와 같은 집합이고 같은 id 는 사용자 등록부가 이긴다.
+ * 정본을 밖으로 쓰는 자리(내보내기 · Notion · PostgreSQL)는 `registry.verbs` 가 아니라 이 표로 검사한다 — 등록부만 보면
+ * 작성자 · 담당자 · 댓글 관계가 있는 그래프를 통째로 거절한다.
+ */
+export function superclassByVerb(registry: Registry): Map<string, Superclass> {
+  return new Map([...SYSTEM_META_VERBS, ...registry.verbs].map((v) => [v.id, v.superclass]));
+}
+
 export class RegistryError extends Error {
   constructor(
     readonly problems: string[],

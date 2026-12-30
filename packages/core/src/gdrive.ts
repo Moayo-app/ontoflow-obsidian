@@ -235,6 +235,8 @@ export interface GDrivePull {
   skippedBinaries: number;
   /** 「내가 소유자인가」 칸이 왔는가 (ISSUE-1189) — 무변 묶음에는 없다. false 면 그 소스의 장부를 비운다. */
   viewerKnown?: boolean;
+  /** 원본에서 확인한 이 연결의 내 이름 (ISSUE-2080) — 허브가 개인 데이터베이스에 적고 응답에서 뗀다. */
+  viewerName?: string;
   /** 바뀐 표 (ISSUE-1272) — known 에 `tables` 를 실은 호출자에게만 온다. */
   tables?: GDrivePulledTable[];
   /** 이번 목록의 표 스탯 전부(파일 id → 수정 시각) — 다음 known.tables 다. 읽지 못한 표는 없다(다음에 다시 본다). */
@@ -299,6 +301,7 @@ export async function pullGDriveChanges(
   const tableStats: Record<string, number> = {};
   const takesTables = known.tables !== undefined && client.downloadTable !== undefined;
   let skippedBinaries = 0;
+  let viewerName: string | null = null;
   let viewerKnown = false; // 「내가 소유자인가」 칸이 한 번이라도 왔는가 — 구 클라이언트는 영영 false 다
   const stack: { id: string; depth: number }[] = [{ id: folderId, depth: 0 }];
   while (stack.length > 0) {
@@ -384,6 +387,7 @@ export async function pullGDriveChanges(
       }
       // 참여 꼴 (ISSUE-1189) — 소유자 = 강 · 댓글만 = 약. 「나」는 원본의 `me` 불리언이다(ID · 이름 대조 0).
       if (entry.ownedByMe !== undefined) viewerKnown = true;
+      if (entry.ownedByMe === true) viewerName ??= entry.owner ?? null;
       const participation =
         entry.ownedByMe === undefined ? undefined : participationOf(VIEWER_SELF, [selfIf(entry.ownedByMe)], commenters);
       files.push({
@@ -395,7 +399,7 @@ export async function pullGDriveChanges(
       });
     }
   }
-  return { cursor, unchanged: false, files, skippedBinaries, viewerKnown, ...(takesTables ? { tables, tableStats } : {}) };
+  return { cursor, unchanged: false, files, skippedBinaries, viewerKnown, ...(viewerName === null ? {} : { viewerName }), ...(takesTables ? { tables, tableStats } : {}) };
 }
 
 /**

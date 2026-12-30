@@ -115,6 +115,8 @@ export interface PluginStrings {
   // 공유 (ISSUE-365)
   noNoteToShare: string;
   noWorkspaceSelected: string;
+  /** 관리자가 vault 가져오기를 허용하지 않은 워크스페이스 — 저장되지 않으니 공유도 서지 않는다. */
+  shareVaultOff: string;
   shareConfirmTitle: string;
   shareAdds: string;
   shareAddsNone: string;
@@ -425,6 +427,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     exportFailed: "내보내기에 실패했습니다: {msg}",
     noNoteToShare: "열린 노트가 없습니다 — 공유 표시는 현재 노트 단위입니다",
     noWorkspaceSelected: "워크스페이스가 선택되지 않았습니다 — 설정 탭에서 먼저 골라 주세요",
+    shareVaultOff: "아직 공유할 수 없습니다 — 워크스페이스 관리자가 콘솔에서 옵시디언 vault 가져오기를 허용해야 합니다",
     shareConfirmTitle: "워크스페이스에 공유",
     shareAdds: "새로 보이는 키워드 {keywords}개 · 연결 {relations}개",
     shareAddsNone: "새로 보이는 키워드와 연결은 없습니다.",
@@ -507,7 +510,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     dbPlaceChanged: "데이터베이스 위치를 바꿨습니다 — 플러그인 재시작(비활성/활성) 시 적용됩니다",
     workspaceName: "워크스페이스",
     workspaceDesc:
-      "멤버로 일할 워크스페이스 id — 비우면 개인입니다. 적어 두면 AI 처리와 정리된 노트 만들기에 워크스페이스 크레딧을 씁니다. 그래프 사본은 워크스페이스 데이터베이스의 내 영역(멤버별로 분리됩니다)으로 동기화되고, 워크스페이스가 보는 것은 공유로 표시한 것뿐입니다. vault 노트의 AI 처리는 관리자가 콘솔에서 옵시디언 vault 가져오기를 허용한 워크스페이스에서만 돕니다. 허용 전에는 보류로 쌓였다가 허용되면 다음 동기화 때 다시 보내집니다. 「내 워크스페이스」가 id 와 허용 여부를 보여 줍니다.",
+      "멤버로 일할 워크스페이스 id — 비우면 개인입니다. 적어 두면 AI 처리와 정리된 노트 만들기에 워크스페이스 크레딧을 씁니다. 그래프 사본은 워크스페이스 데이터베이스의 내 영역(멤버별로 분리됩니다)으로 동기화되고, 워크스페이스가 보는 것은 공유로 표시한 것뿐입니다. vault 노트의 AI 처리와 저장은 관리자가 콘솔에서 옵시디언 vault 가져오기를 허용한 워크스페이스에서만 됩니다. 허용 전에는 보류로 쌓였다가 허용되면 다음 동기화 때 다시 보내집니다. 「내 워크스페이스」가 id 와 허용 여부를 보여 줍니다.",
     myWorkspacesBtn: "내 워크스페이스",
     noWorkspaces: "소속된 워크스페이스가 없습니다 — 초대·가입은 OntoFlow 콘솔에서 하실 수 있습니다",
     workspaceListFailed: "워크스페이스 조회에 실패했습니다: {msg}",
@@ -729,6 +732,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     exportFailed: "Export failed: {msg}",
     noNoteToShare: "No note is open — sharing marks the current note",
     noWorkspaceSelected: "No workspace selected — pick one in the settings tab first",
+    shareVaultOff: "You can't share yet — a workspace owner needs to allow Obsidian vault import in the console",
     shareConfirmTitle: "Share with workspace",
     shareAdds: "New keywords: {keywords} · New links: {relations}",
     shareAddsNone: "No new keywords or links.",
@@ -811,7 +815,7 @@ export const PLUGIN_STRINGS: Record<PluginLocale, PluginStrings> = {
     dbPlaceChanged: "Database home changed — takes effect when the plugin restarts (disable/enable)",
     workspaceName: "Workspace",
     workspaceDesc:
-      "The workspace id you work in as a member — leave empty for personal. When set, AI processing and organized notes use the workspace credits. A copy of your graph syncs to your own area in the workspace database, which is separate for each member. The workspace sees only what you mark as shared. AI processing of vault notes runs only in workspaces whose owner has allowed Obsidian vault import in the console. Before that it is held, and sent again on the next sync after it is allowed. “My workspaces” shows the ids and the allowance.",
+      "The workspace id you work in as a member — leave empty for personal. When set, AI processing and organized notes use the workspace credits. A copy of your graph syncs to your own area in the workspace database, which is separate for each member. The workspace sees only what you mark as shared. Vault notes are processed and saved only in workspaces whose owner has allowed Obsidian vault import in the console. Before that they are held, and sent again on the next sync after it is allowed. “My workspaces” shows the ids and the allowance.",
     myWorkspacesBtn: "My workspaces",
     noWorkspaces: "You are not in any workspace — invites and joining happen in the OntoFlow console",
     workspaceListFailed: "Could not list workspaces: {msg}",

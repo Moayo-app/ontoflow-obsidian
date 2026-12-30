@@ -61,10 +61,13 @@ export function isGdocsBackoffTarget(e: unknown): boolean {
 
 const esc = (t: string): string => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+/** `[[이름]]` 에서 이름만 남긴다 — 구글 문서에서는 링크가 되지 않아 괄호가 글자로 보인다. */
+const plainNames = (t: string): string => t.replace(/\[\[(.+?)\]\](?!\])/g, "$1");
+
 /**
  * 합성 노트(#59) md → 변환 업로드용 html — 결정적: 마커 문단이 먼저 서고(AC1), 꼴은 decideSynthesis 산출
- * (제목·요약·섹션 머리글·불릿)의 블록 집합만 안다. 위키링크는 자구 그대로다(작성 규칙 1 —
- * `docs/guides/synthesis-note-style.md`). Confluence `synthesisPageAdf` 와 같은 블록 해석이다.
+ * (제목·요약·섹션 머리글·불릿)의 블록 집합만 안다. 위키링크는 이름만 남긴다(ISSUE-2063 —
+ * `docs/guides/synthesis-note-style.md` §3). 나머지는 Confluence `synthesisPageAdf` 와 같은 블록 해석이다.
  */
 export function synthesisDocHtml(title: string, md: string): string {
   const blocks: string[] = [`<p>${esc(GDOCS_MARKER_TEXT)}</p>`];
@@ -74,7 +77,7 @@ export function synthesisDocHtml(title: string, md: string): string {
     blocks.push(`<ul>${bullets.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>`);
     bullets = [];
   };
-  for (const raw of md.split("\n")) {
+  for (const raw of plainNames(md).split("\n")) {
     const line = raw.trim();
     if (line === "") {
       flushBullets();
@@ -92,7 +95,7 @@ export function synthesisDocHtml(title: string, md: string): string {
     } else blocks.push(`<p>${esc(line)}</p>`);
   }
   flushBullets();
-  return `<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<title>${esc(title)}</title>\n</head>\n<body>\n${blocks.join("\n")}\n</body>\n</html>`;
+  return `<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<title>${esc(plainNames(title))}</title>\n</head>\n<body>\n${blocks.join("\n")}\n</body>\n</html>`;
 }
 
 /**
@@ -120,8 +123,8 @@ export function foldGdocsMarker(exported: string): string {
 
 /** 동기화 어댑터 — 전송·후퇴는 허브 몫. 목록은 drive.file 이라 이 앱이 만든 파일만 돌아온다. */
 export interface GdocsSynthesisClient {
-  /** appProperties `ontoflowSyncFolder = name` 인 우리 폴더 — 없으면 내 드라이브 맨 위에 만든다. */
-  ensureFolder(name: string): Promise<{ id: string }>;
+  /** appProperties `ontoflowSyncFolder = key`(기본은 이름) 인 우리 폴더 — 없으면 내 드라이브 맨 위에 만든다. */
+  ensureFolder(name: string, key?: string): Promise<{ id: string }>;
   /** 폴더 안에서 appProperties `ontoflowSynthesis = sourceId` 인 우리 문서 — 없으면 null. */
   findSynthesisDoc(folderId: string, sourceId: string): Promise<{ id: string } | null>;
   /** 폴더 안에 이미 문서가 있는 합성 소스 id — 아직 없는 소스를 첫 동기화에서 채우는 재료다. */
@@ -142,16 +145,18 @@ export async function deliverGdocsSynthesis(
   sourceId: string,
   title: string,
   md: string,
+  folderKey?: string,
 ): Promise<{ id: string; created: boolean }> {
   const name = folderName.trim();
   if (name.length === 0) throw new GdocsError(["쓸 폴더가 없습니다 — 드라이브 전역은 최소 스코프 초과입니다"]);
-  const html = synthesisDocHtml(title, md);
-  const folder = (await client.ensureFolder(name)).id;
+  const docTitle = plainNames(title);
+  const html = synthesisDocHtml(docTitle, md);
+  const folder = (await client.ensureFolder(name, folderKey)).id;
   const existing = await client.findSynthesisDoc(folder, sourceId);
   if (existing !== null) {
-    await client.updateDoc(existing.id, title, html);
+    await client.updateDoc(existing.id, docTitle, html);
     return { id: existing.id, created: false };
   }
-  const made = await client.createDoc(folder, sourceId, title, html);
+  const made = await client.createDoc(folder, sourceId, docTitle, html);
   return { id: made.id, created: true };
 }

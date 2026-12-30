@@ -11,6 +11,7 @@ import {
   type Verb,
 } from "./registry.js";
 import type { EdgeRetract, EdgeWrite } from "./store.js";
+import { eraseUniqueIds, hasUniqueId } from "./unique-ids.js";
 
 export const ENGINE_MODEL = "gemma4:26b-a4b"; // moayo-hq#270 결의 1
 // ⭕ p2 (2026-11-07, #245 AC1 — Henry 승격 판정): p1 이 실서빙 게이트에서 정밀도 0.667 로
@@ -310,7 +311,7 @@ export function parseEngineOutput(text: string, registry: Registry): EngineOutpu
         typeof fallback === "boolean"
       ) {
         // 연락처 차단 (ISSUE-242 AC2 · A6) — 이메일·전화번호 꼴 이름의 엣지는 산출 0.
-        if (isContactShaped(s) || isContactShaped(o)) return;
+        if (isContactShaped(s) || isContactShaped(o) || hasUniqueId(s) || hasUniqueId(o)) return;
         // 끝점 이름의 한 줄·길이 계약 (보안 리뷰 P5 ②④) — 접은 뒤에도 상한을 넘으면 산출 0.
         const fs = flattenEndpointName(s);
         const fo = flattenEndpointName(o);
@@ -1058,7 +1059,7 @@ export async function extractIncremental(
     const context = (request.context ?? []).filter((e) => e.note === change.note);
     let chunks: string[];
     try {
-      chunks = splitDiff(change.diff, budget);
+      chunks = splitDiff(eraseUniqueIds(change.diff), budget); // 옛 플러그인이 보낸 글에서도 지운다 (ISSUE-2080)
     } catch (e) {
       return { held: heldFromSplitFailure(change.note, e) }; // 분할 실패 = 영구 (ISSUE-852)
     }

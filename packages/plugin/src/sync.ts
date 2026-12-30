@@ -479,13 +479,14 @@ export async function runSynthesis(
   hub: HubClient,
   sourceId: string,
   now: string,
+  locale: PluginLocale,
 ): Promise<{ path: string; title: string; md: string }> {
   const onboarding = await loadOnboarding(io, vaultDir);
   if (onboarding.consent === null) {
     throw new OnboardingError(["`§23` 별도 동의 전이다 — 합성도 추출 처리의 연장이다 (AC5)"], [{ code: "consentMissing" }]);
   }
   const input = synthesisInputFor(store, sourceId);
-  const note = await hub.synthesize(input);
+  const note = await hub.synthesize(input, locale);
   const state = await loadSynthesisState(io, vaultDir);
   const written = await writeSynthesisNote(io, vaultDir, state, sourceId, note, now);
   await saveSynthesisState(io, vaultDir, written.state);

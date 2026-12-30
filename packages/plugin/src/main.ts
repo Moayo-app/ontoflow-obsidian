@@ -40,9 +40,6 @@ import {
   type CanonicalDump,
   type CollectedChange,
   type FileIo,
-  computeNotionDelta,
-  loadProjection,
-  recordProjectionResult,
   type IngestSource,
   type SourceReader,
   type GraphStore,
@@ -51,8 +48,9 @@ import {
   type Superclass,
   type VaultReader,
 } from "./core.js";
-import { HubClientError, hubClient, type Extractor, type HubClient, type IngestSourcesInfo } from "./hub-client.js";
+import { HubClientError, hubClient, vaultClosed, type Extractor, type HubClient, type IngestSourcesInfo } from "./hub-client.js";
 import { obsidianFetch } from "./net.js";
+import { runProjection } from "./projection.js";
 
 // 문구 한 벌 (ISSUE-368) — 로케일은 로드 시 한 번: 옵시디언 언어 변경은 재시작을 동반한다.
 // getLanguage 는 @since 1.8.7 — minAppVersion(1.8.7) 플로어 안이다(도입 버전의 정본은 d.ts 의
@@ -277,7 +275,7 @@ export default class OntoFlowPlugin extends Plugin {
     this.addCommand({
       id: "share-active-note",
       name: P.cmdShareNote,
-      callback: () => this.confirmShare(),
+      callback: () => void this.confirmShare(),
     });
     this.addCommand({
       id: "retract-share-active-note",
@@ -590,9 +588,13 @@ export default class OntoFlowPlugin extends Plugin {
   }
 
   /** 공유는 되돌려도 이미 본 사람이 있다 — 무엇이 보이는지 먼저 보여 주고 누를 때만 표시한다 (ISSUE-1770). */
-  private confirmShare(): void {
+  private async confirmShare(): Promise<void> {
     const target = this.shareTarget();
     if (target === null) return;
+    if (await vaultClosed(this.hub(), this.settings.workspaceId)) {
+      new Notice(P.shareVaultOff, 10000);
+      return;
+    }
     const effect = noteShareEffect(target.store, target.note);
     // 공유할 수 없는 노트다 — 확인할 것이 없으니 표시를 시도해 그 사유를 알린다(`markShared` 가 거부한다).
     if (effect === null) void this.setShare(target.note, true);
@@ -737,30 +739,17 @@ export default class OntoFlowPlugin extends Plugin {
   }
 
   // 합성 갱신 (#59) — 소스 단위. 동의 전·그래프 없음은 runSynthesis 가 명시 오류로 세운다.
-  // 동기화 집행 (ISSUE-372 — 출고 표면) — 델타는 로컬 정본에서 뜨고(computeNotionDelta 는
-  // 두 목적지 공통 꼴), 판정은 허브가, 매핑 반영은 다시 로컬이 진다. 크레딧 비소비(내보내기).
+  // 동기화 집행 (ISSUE-372 — 출고 표면) — 델타는 로컬 정본에서 뜨고, 판정은 허브가, 매핑 반영은
+  // 다시 로컬이 진다 (projection.ts). 크레딧 비소비(내보내기).
   private async syncProjection(dest: "notion" | "postgres"): Promise<void> {
     if (this.store === null) return;
     try {
       const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
-      const state = loadProjection(this.store, dest);
-      const delta = computeNotionDelta(this.store, registry, state.mapping);
-      const result = await this.hub().projectTo(dest, { registry, delta, mapping: state.mapping });
-      await recordProjectionResult(
-        this.store,
-        dest,
-        {
-          newMappings: result.newMappings,
-          syncedLocalIds: result.syncedLocalIds,
-          removedLocalIds: result.removedLocalIds,
-          failure: (result.failure ?? null) as Parameters<typeof recordProjectionResult>[2]["failure"],
-        },
-        new Date().toISOString(),
-      );
+      const { sent, result } = await runProjection(this.store, registry, this.hub(), dest, new Date().toISOString());
       if (result.failure != null) {
         new Notice(fmt(P.projSyncInterrupted, { dest }));
       } else {
-        new Notice(fmt(P.projSyncDone, { dest, n: delta.nodes.length + delta.edges.length, held: (result.held ?? []).length }));
+        new Notice(fmt(P.projSyncDone, { dest, n: sent, held: (result.held ?? []).length }));
       }
     } catch (e) {
       new Notice(fmt(P.projSyncFailed, { dest, msg: why(e) }));
@@ -774,7 +763,7 @@ export default class OntoFlowPlugin extends Plugin {
     }
     for (const sourceId of sourceIds) {
       try {
-        const { path, title, md } = await runSynthesis(this.io, PLUGIN_VAULT_DIR, this.store, this.hub(), sourceId, new Date().toISOString());
+        const { path, title, md } = await runSynthesis(this.io, PLUGIN_VAULT_DIR, this.store, this.hub(), sourceId, new Date().toISOString(), LOCALE);
         await this.persistCanonical(); // 합성은 그래프를 바꾸지 않지만 투영 상태가 움직일 수 있다
         if (verbose) new Notice(fmt(P.synthesized, { path }));
         // API 목적지 전송 (ISSUE-372 — 출고 표면 · #617 Confluence 합류): OneNote·Evernote·Confluence

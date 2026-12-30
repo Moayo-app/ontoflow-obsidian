@@ -32,6 +32,9 @@ export {
 } from "../../core/src/store.js";
 // 동기화(투영) 집행 재료 (ISSUE-372) — 델타는 로컬 정본에서 뜨고, 판정은 허브가 진다.
 export { computeNotionDelta } from "../../core/src/notion.js";
+export type { NotionDelta } from "../../core/src/notion.js";
+export { computePostgresDelta } from "../../core/src/postgres.js";
+export type { PostgresDelta } from "../../core/src/postgres.js";
 export type { ProjectionDest } from "../../core/src/store.js";
 export type {
   EdgeRetract,
@@ -144,7 +147,7 @@ export {
   synthesisInputFor,
   writeSynthesisNote,
 } from "../../core/src/synthesis.js";
-export type { SynthesisInput, SynthesisNote, SynthesisState } from "../../core/src/synthesis.js";
+export type { SynthesisInput, SynthesisLang, SynthesisNote, SynthesisState } from "../../core/src/synthesis.js";
 
 export {
   OnboardingError,
