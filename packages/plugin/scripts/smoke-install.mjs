@@ -51,7 +51,7 @@ function base64ToArrayBuffer(b64) {
   return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
 }
 function normalizePath(p) { return p; }
-module.exports = { Plugin, PluginSettingTab, Modal, Notice, TFile, Setting,
+module.exports = { requireApiVersion: () => true, Plugin, PluginSettingTab, Modal, Notice, TFile, Setting,
   requestUrl, base64ToArrayBuffer, normalizePath, __notices: notices, __net: net };
 `;
 

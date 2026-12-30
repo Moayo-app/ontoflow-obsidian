@@ -2,7 +2,7 @@
 // 개인 저장소 길(#1548)과 같은 조건 셋을 저장소가 아닌 도구에 옮긴다: 본인 한 명만 쓰는 곳 · 비공개 · 본인이 쓴 글만.
 // 여기는 앞의 둘을 판정한다(셋째는 수집기가 작성자로 거른다). 판정은 연결할 때와 가져올 때마다 돈다.
 // 확인하지 못하면 읽지 않는다 — 모르는 것은 통과가 아니라 거절이다.
-import { PERSONAL_REPO_CHECK_TIMEOUT_MS } from "./personal-repos.js";
+import { PERSONAL_REPO_CHECK_TIMEOUT_MS, withinTime } from "./personal-repos.js";
 
 /** 대상 하나(Linear 팀 · Jira 프로젝트 …)에 대해 도구가 알려 준 사실. 모르는 칸은 null 이다. */
 export interface PersonalSoloFacts {
@@ -85,20 +85,12 @@ export async function personalSoloCheck(
   ownerAttested = false,
 ): Promise<{ refusal: PersonalSoloRefusal | null; viewerId: string | null; cause: string | null }> {
   if (factsOf === undefined) return { refusal: "unverified", viewerId: null, cause: "no-check" };
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const facts = await Promise.race([
-      factsOf(anchor),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error("timeout"), { name: "timeout" })), PERSONAL_REPO_CHECK_TIMEOUT_MS);
-      }),
-    ]);
+    const facts = await withinTime(factsOf(anchor), PERSONAL_REPO_CHECK_TIMEOUT_MS);
     const refusal = personalSoloRefusal(facts, ownerAttested);
     return { refusal, viewerId: facts.viewerId, cause: refusal === "unverified" ? "facts-incomplete" : null };
   } catch (e) {
     return { refusal: "unverified", viewerId: null, cause: soloFailureName(e) };
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

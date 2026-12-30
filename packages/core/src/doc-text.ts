@@ -368,7 +368,7 @@ export async function docTextOf(name: string, bytes: Uint8Array, loadPdf?: PdfLo
   try {
     if (format === "text") {
       // BOM 은 떼고 CRLF 는 LF 로 — 디프·위키링크 처리가 vault 노트와 같은 꼴을 본다.
-      return done(new TextDecoder("utf-8").decode(bytes).replace(/^﻿/, "").replace(/\r\n/g, "\n"));
+      return done(new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"));
     }
     if (format === "docx" || format === "pptx" || format === "hwpx") {
       return done(await zipDocText(format, bytes));

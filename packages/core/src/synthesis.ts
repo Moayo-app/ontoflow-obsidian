@@ -25,6 +25,27 @@ export class SynthesisError extends Error {
   }
 }
 
+// ---- 노트의 언어 (ISSUE-2063) ----
+
+/** 정리된 노트를 쓰는 언어 — 사용자의 화면 언어다. 노드 이름은 어느 언어로 쓰든 원문 그대로다. */
+export type SynthesisLang = "ko" | "en";
+
+export const synthesisLang = (value: unknown): SynthesisLang | null => (value === "ko" || value === "en" ? value : null);
+
+/** 화면 언어를 모를 때(옛 플러그인 · 아직 콘솔에서 동기화를 누른 적이 없는 계정) — 한글이 하나라도 있으면 한국어다. */
+export const guessSynthesisLang = (names: readonly string[]): SynthesisLang => (names.some((n) => /[가-힣]/.test(n)) ? "ko" : "en");
+
+const LANG_KEY = "synthesis_lang";
+
+/** 사용자 데이터베이스에 적어 둔 언어 — 화면이 없는 자동 가져오기가 읽는다. */
+export function loadSynthesisLang(store: GraphStore): SynthesisLang | null {
+  return synthesisLang(all(store, "SELECT value FROM meta WHERE key = ?", [LANG_KEY])[0]?.value);
+}
+
+export function saveSynthesisLang(store: GraphStore, lang: SynthesisLang): void {
+  store.db.run("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [LANG_KEY, lang]);
+}
+
 // ---- 소스 부분 그래프 (합성 트리거의 입력 — 수집 소스 단위) ----
 
 export interface SynthesisEdge {
@@ -91,14 +112,21 @@ export function synthesisSourceIds(store: GraphStore): string[] {
 /** 한 번에 싣는 관계 줄의 글자 상한 — 서빙 문맥 8,192토큰에 입력과 출력이 함께 들어가야 한다. */
 export const SYNTHESIS_MAX_EDGE_CHARS = 3600;
 
-const edgeLine = (e: SynthesisEdge): string => `- ${e.s} —${e.v}→ ${e.o} (신뢰도 ${e.confidence}${e.fallback ? " · 폴백" : ""})`;
+const EDGE_WORDS = { ko: { confidence: "신뢰도", fallback: "폴백" }, en: { confidence: "confidence", fallback: "fallback" } } as const;
+
+const edgeLine = (e: SynthesisEdge, lang: SynthesisLang): string =>
+  `- ${e.s} —${e.v}→ ${e.o} (${EDGE_WORDS[lang].confidence} ${e.confidence}${e.fallback ? ` · ${EDGE_WORDS[lang].fallback}` : ""})`;
+
+/** 큰 소스를 줄일 때 이름 하나가 먼저 가져가는 관계 수 — 없으면 가장 많이 이어진 이름 몇이 문서를 다 채운다. */
+export const SYNTHESIS_MAX_EDGES_PER_NODE = 6;
 
 /**
- * 큰 소스를 엔진이 받는 크기로 줄인다 — 많이 이어진 노드의 관계부터 고르고, 폴백과 작성자·담당자 줄은 뒤로 민다.
- * 상한 안이면 입력 그대로다. 크레딧도 줄인 크기로 센다.
+ * 큰 소스를 엔진이 받는 크기로 줄인다 — 많이 이어진 노드의 관계부터 고르되 이름마다 `SYNTHESIS_MAX_EDGES_PER_NODE` 까지만
+ * 먼저 담고, 자리가 남으면 넘친 것을 채운다. 폴백과 작성자·담당자 줄은 뒤로 민다.
+ * 상한 안이면 입력 그대로다. 크레딧도 줄인 크기로 센다. 크기는 언제나 한국어 줄로 잰다 — 고르는 관계가 언어를 타지 않는다.
  */
 export function capSynthesisInput(input: SynthesisInput, maxChars = SYNTHESIS_MAX_EDGE_CHARS): SynthesisInput {
-  const size = (e: SynthesisEdge): number => edgeLine(e).length + 1;
+  const size = (e: SynthesisEdge): number => edgeLine(e, "ko").length + 1;
   if (input.edges.reduce((n, e) => n + size(e), 0) <= maxChars) return input;
   const meta = new Set(SYSTEM_META_VERBS.map((v) => v.id));
   const late = (e: SynthesisEdge): number => (meta.has(e.v) ? 2 : e.fallback ? 1 : 0);
@@ -110,15 +138,36 @@ export function capSynthesisInput(input: SynthesisInput, maxChars = SYNTHESIS_MA
   const weight = (e: SynthesisEdge): number => (degree.get(e.s) ?? 0) + (degree.get(e.o) ?? 0);
   const ranked = [...input.edges].sort((a, b) => late(a) - late(b) || weight(b) - weight(a)); // 동률은 입력 순서(안정 정렬)
   const kept = new Set<SynthesisEdge>();
+  const used = new Map<string, number>();
   let left = maxChars;
-  for (const e of ranked) {
-    if (size(e) > left) continue;
-    kept.add(e);
-    left -= size(e);
+  for (const tier of [0, 1, 2]) {
+    const group = ranked.filter((e) => late(e) === tier);
+    for (const perNode of [SYNTHESIS_MAX_EDGES_PER_NODE, Infinity]) {
+      for (const e of group) {
+        if (kept.has(e) || size(e) > left) continue;
+        const ends = [...new Set([e.s, e.o])];
+        if (ends.some((n) => (used.get(n) ?? 0) >= perNode)) continue;
+        kept.add(e);
+        left -= size(e);
+        for (const n of ends) used.set(n, (used.get(n) ?? 0) + 1);
+      }
+    }
   }
   const edges = input.edges.filter((e) => kept.has(e));
   if (edges.length === 0) throw new SynthesisError([`합성할 관계가 너무 깁니다 — 소스 「${input.sourceId}」`], [{ code: "synthesisTooLong" }]);
   return { sourceId: input.sourceId, nodes: [...new Set(edges.flatMap((e) => [e.s, e.o]))].sort(), edges };
+}
+
+/** 줄여서 쓴 노트에 「주요 내용만」 이라고 적는다 — 요약 바로 아래라 본문을 전체로 읽기 전에 보인다. */
+export function withSynthesisScope(note: SynthesisNote, total: number, used: number, lang: SynthesisLang): SynthesisNote {
+  if (used >= total) return note;
+  const [all, some] = [total.toLocaleString("en-US"), used.toLocaleString("en-US")];
+  const line =
+    lang === "en"
+      ? `There was a lot of content, so this note covers only the main points. It includes ${some} of ${all} relationships.`
+      : `가져온 내용이 많아 주요 내용만 정리했습니다. 전체 관계 ${all}개 중 ${some}개를 담았습니다.`;
+  const at = note.md.indexOf("\n\n## ");
+  return { ...note, md: at < 0 ? `${note.md}\n${line}\n` : `${note.md.slice(0, at)}\n\n${line}${note.md.slice(at)}` };
 }
 
 // ---- 엔진 계약 경유 합성 판정 (AC6 — hub.ts assertEngineContract 그대로 집행) ----
@@ -153,19 +202,31 @@ export const SYNTHESIS_SCHEMA: Record<string, unknown> = {
  * (추출 PROMPT_VERSION 과 같은 기구). 소급은 재색인이 아니라 **다음 합성의 자연 덮어쓰기**다 —
  * 소스별 고정 경로(AC4)라 버전 업 뒤 첫 동기화가 구판을 덮는다.
  */
-export const SYNTHESIS_PROMPT_VERSION = "s1";
+export const SYNTHESIS_PROMPT_VERSION = "s2"; // 영어 지시문이 더해졌다 (ISSUE-2063) — 한국어 자구는 s1 그대로다
 
-export function buildSynthesisCall(input: SynthesisInput): EngineCall {
-  const lines = input.edges.map(edgeLine);
-  const prompt = [
+const SYNTHESIS_HEAD: Record<SynthesisLang, (sourceId: string) => string[]> = {
+  ko: (sourceId) => [
     "당신은 지식 그래프를 사람이 읽는 정리 노트로 옮기는 서기다. 아래 관계들을 주제별로 묶어",
     "한국어 정리 노트를 만든다. 규칙: ① 노드 이름은 원문 그대로 쓰고 본문에서 [[노드 이름]]",
     "위키링크 꼴로 감싼다 ② 관계에 없는 사실을 지어내지 않는다 ③ 요약은 두세 문장이다.",
     "",
-    `## 소스: ${input.sourceId}`,
+    `## 소스: ${sourceId}`,
     "## 관계",
-    ...lines,
-  ].join("\n");
+  ],
+  en: (sourceId) => [
+    "You are a clerk who turns a knowledge graph into a tidy note for people to read. Group the relations",
+    "below by topic and write the note in English. Rules: ① Keep every node name exactly as given, even when",
+    "it is in another language, and wrap it in the text as a [[node name]] wikilink ② Do not make up facts that",
+    "are not in the relations ③ The summary is two or three sentences ④ Write one short bullet for each relation.",
+    "Write each relation only once ⑤ Copy the whole node name, including any number at the end.",
+    "",
+    `## Source: ${sourceId}`,
+    "## Relations",
+  ],
+};
+
+export function buildSynthesisCall(input: SynthesisInput, lang: SynthesisLang): EngineCall {
+  const prompt = [...SYNTHESIS_HEAD[lang](input.sourceId), ...input.edges.map((e) => edgeLine(e, lang))].join("\n");
   return { model: ENGINE_MODEL, think: false, temperature: 0, prompt, schema: SYNTHESIS_SCHEMA };
 }
 
@@ -214,11 +275,21 @@ export function decideSynthesis(engineText: string, input: SynthesisInput): Synt
   return { title: (doc.title as string).trim(), md: body };
 }
 
+/**
+ * 영어 글에 그대로 옮겨 적힌 동사 id 의 붙임표를 푼다(「is part-of」 → 「is part of」). 이름은 `[[ ]]` 안이라 건드리지 않는다.
+ * 지시문에서 풀어 보내는 길은 큰 그래프에서 이름을 잘못 옮겨 기준에 못 미쳤다 (ISSUE-2063 — 픽스처 README).
+ */
+export function plainEnglishVerbs(text: string, input: SynthesisInput): string {
+  const ids = new Set(input.edges.map((e) => e.v).filter((v) => /^[a-z]+(-[a-z]+)+$/.test(v)));
+  return text.replace(/\[\[[^[\]]*\]\]|[\w-]+/g, (m) => (ids.has(m) ? m.replaceAll("-", " ") : m));
+}
+
 /** 합성 한 판 — 계약 검사(AC6)를 지나 엔진을 부르고 구조를 검증한다. 허브 면에서 돈다. */
-export async function synthesizeNote(engine: Engine, input: SynthesisInput): Promise<SynthesisNote> {
-  const call = buildSynthesisCall(input);
+export async function synthesizeNote(engine: Engine, input: SynthesisInput, lang: SynthesisLang): Promise<SynthesisNote> {
+  const call = buildSynthesisCall(input, lang);
   assertEngineContract(call as unknown as Record<string, unknown>); // think off·스키마 강제 — 미명시·true 는 선다
-  return decideSynthesis(await engine.complete(call), input);
+  const note = decideSynthesis(await engine.complete(call), input);
+  return lang === "en" ? { title: plainEnglishVerbs(note.title, input), md: plainEnglishVerbs(note.md, input) } : note;
 }
 
 // ---- 기계 자리 (AC1·AC2·AC4) — 기본 전용 폴더 + 지정 이동(#31 꼴) ----

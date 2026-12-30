@@ -1289,10 +1289,32 @@ export function withdrawalDue(account: Account, subscription: Subscription | nul
 export const PAYMENT_RECORD_RETENTION_YEARS = 5;
 
 export function paymentRecordExpired(subscription: Subscription, now: string): boolean {
-  if (subscription.status !== "canceled") return false;
-  const closed = new Date(subscription.updatedAt);
-  closed.setUTCFullYear(closed.getUTCFullYear() + PAYMENT_RECORD_RETENTION_YEARS);
-  return closed.getTime() <= Date.parse(now);
+  return subscription.status === "canceled" && retentionOver(subscription.updatedAt, now);
+}
+
+function retentionOver(closedAt: string, now: string): boolean {
+  const until = new Date(closedAt);
+  until.setUTCFullYear(until.getUTCFullYear() + PAYMENT_RECORD_RETENTION_YEARS);
+  return until.getTime() <= Date.parse(now);
+}
+
+/**
+ * 구독이 끝난 결제 담당자 이메일 (ISSUE-2054 · Henry 2026-12-29 「5년 후 삭제」) — 워크스페이스 문서에서 떼어 따로 보관한다
+ * (개인정보 보호법 제21조 ③). 화면에도 발송에도 쓰지 않고, 5년이 지나면 지운다. 워크스페이스가 먼저 삭제돼도 기한까지 남는다.
+ */
+export interface BillingContactRecord {
+  orgId: string;
+  polarId: string;
+  email: string;
+  endedAt: string;
+}
+
+export const billingContactRecordExpired = (record: BillingContactRecord, now: string): boolean => retentionOver(record.endedAt, now);
+
+/** 떼어 낼 때가 됐는가 — 구독이 끝났고 그 전에 적은 주소다. 끝난 뒤에 적은 주소는 다음 결제를 위한 것이라 그대로 둔다. */
+export function billingContactEnded(contact: { setAt: string } | undefined, subscription: Subscription | null): boolean {
+  if (contact === undefined || subscription?.status !== "canceled") return false;
+  return Date.parse(contact.setAt) <= Date.parse(subscription.updatedAt);
 }
 
 // ---- 증액·무료→유료 전환 (AC3 · `§13`⑥) — 30일 전 동의 없이 시행되지 않는다 ----
@@ -1698,7 +1720,7 @@ export async function usageNoteKey(salt: string, notePath: string): Promise<stri
     false,
     ["sign"],
   );
-  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(notePath) as BufferSource);
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(notePath));
   return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 

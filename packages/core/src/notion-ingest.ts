@@ -192,6 +192,8 @@ export interface NotionPull {
   pages: NotionPulledPage[];
   /** 이 연결의 나를 알았는가 (ISSUE-1189). */
   viewerKnown?: boolean;
+  /** 원본에서 확인한 이 연결의 내 이름 (ISSUE-2080) — 허브가 개인 데이터베이스에 적고 응답에서 뗀다. */
+  viewerName?: string;
   /**
    * 목록에서 빠진 기지 페이지를 지운다 (ISSUE-1209) — 허브가 **워크스페이스 문맥의 당김**에만 싣는다.
    * 부재(개인 문맥 · 구 허브)는 종전대로 남긴다. 판정은 허브 한 곳이고 읽는 쪽은 이 표지만 따른다.
@@ -246,7 +248,8 @@ export async function pullNotionPages(
       ...(participation === undefined ? {} : { participation }),
     });
   }
-  return { pages, viewerKnown: me !== null, nested: true };
+  const mine = me === null ? undefined : stats.find((s) => s.createdById === me && s.createdBy != null)?.createdBy;
+  return { pages, viewerKnown: me !== null, ...(mine == null ? {} : { viewerName: mine }), nested: true };
 }
 
 /** 다시 읽은 페이지의 노트 — 추출이 무료다. 보류되거나 끊겨 다음 가져오기로 넘어가도, 사용자가 고치기 전까지는 그대로 무료다. */
@@ -315,7 +318,7 @@ export function notionPulledReader(pull: NotionPull, state: CollectState, source
     const kept = Object.entries(state.nestedRead ?? {}).filter(([id]) => pulledIds.has(id));
     const read = pull.pages.filter((p) => p.md !== null).map((p) => [p.id, p.mtime] as const);
     // 목록에 없는 페이지는 다시 읽을 길이 없다 — 읽은 것으로 적어 다시 읽기의 자리를 차지하지 않게 한다.
-    const unlisted = ghosts.map((g) => [g.path.split("/")[0], g.mtime] as const);
+    const unlisted = ghosts.map((g) => [String(g.path.split("/")[0]), g.mtime] as const);
     state.nestedRead = Object.fromEntries([...kept, ...read, ...unlisted]);
   }
   return {

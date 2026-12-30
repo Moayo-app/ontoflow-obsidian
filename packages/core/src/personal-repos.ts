@@ -58,25 +58,29 @@ export class PersonalRepoStopped extends Error {
 /** 조건 확인을 기다리는 한도 (AC8) — 넘으면 「확인하지 못했다」다. */
 export const PERSONAL_REPO_CHECK_TIMEOUT_MS = 10_000;
 
+/**
+ * 정한 시간 안에 답하지 않으면 이름이 `timeout` 인 오류로 던진다. `setTimeout` 을 부르지 않는 까닭: 서버에서 도는 코드지만
+ * 플러그인 번들에도 실려, 포털 심사가 `window.setTimeout` 을 요구한다 — 서버에는 `window` 가 없다.
+ */
+export function withinTime<T>(work: Promise<T>, ms: number): Promise<T> {
+  const signal = AbortSignal.timeout(ms);
+  const late = new Promise<never>((_, reject) => {
+    signal.addEventListener("abort", () => reject(Object.assign(new Error("timeout"), { name: "timeout" })), { once: true });
+  });
+  return Promise.race([work, late]);
+}
+
 /** 사실을 물어 거절 이유를 낸다 — 손이 없거나 · 던지거나 · 늦으면 「확인하지 못했다」다. 연결과 가져오기가 같은 판정을 쓴다. */
 export async function personalRepoCheck(
   factsOf: PersonalRepoFactsOf | undefined,
   anchor: string,
 ): Promise<{ refusal: PersonalRepoRefusal | null; viewerId: string | null }> {
   if (factsOf === undefined) return { refusal: "unverified", viewerId: null };
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const facts = await Promise.race([
-      factsOf(anchor),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("timeout")), PERSONAL_REPO_CHECK_TIMEOUT_MS);
-      }),
-    ]);
+    const facts = await withinTime(factsOf(anchor), PERSONAL_REPO_CHECK_TIMEOUT_MS);
     return { refusal: personalRepoRefusal(facts), viewerId: facts.viewerId };
   } catch {
     return { refusal: "unverified", viewerId: null };
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

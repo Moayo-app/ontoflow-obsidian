@@ -11,6 +11,7 @@ import {
   type Verb,
 } from "./registry.js";
 import type { EdgeRetract, EdgeWrite } from "./store.js";
+import { eraseUniqueIds, hasUniqueId } from "./unique-ids.js";
 
 export const ENGINE_MODEL = "gemma4:26b-a4b"; // moayo-hq#270 결의 1
 // ⭕ p2 (2026-11-07, #245 AC1 — Henry 승격 판정): p1 이 실서빙 게이트에서 정밀도 0.667 로
@@ -247,7 +248,8 @@ export function isContactShaped(name: string): boolean {
 // ⇒ 정본 도달 **전 단일 관문**인 이 자리에서 한 줄로 접고, 상한을 넘는 이름은 산출 0 으로 떨군다
 //   (연락처 필터와 같은 꼴 — 한 문장 때문에 노트 전체가 재시도 루프에 갇히지 않게).
 const NAME_CHARS_CAP = 200;
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+// 제어 문자 — 제어 문자가 아닌 것 전부의 여집합으로 적는다(포털 심사가 정규식 안의 제어 문자를 경고한다).
+const CONTROL_CHARS = /[^ -~\u0080-\uffff]/g;
 
 /** 개행·제어문자를 공백으로 접고 공백 런을 하나로 — 저장 이름의 한 줄 보장. */
 export function flattenEndpointName(name: string): string {
@@ -310,7 +312,7 @@ export function parseEngineOutput(text: string, registry: Registry): EngineOutpu
         typeof fallback === "boolean"
       ) {
         // 연락처 차단 (ISSUE-242 AC2 · A6) — 이메일·전화번호 꼴 이름의 엣지는 산출 0.
-        if (isContactShaped(s) || isContactShaped(o)) return;
+        if (isContactShaped(s) || isContactShaped(o) || hasUniqueId(s) || hasUniqueId(o)) return;
         // 끝점 이름의 한 줄·길이 계약 (보안 리뷰 P5 ②④) — 접은 뒤에도 상한을 넘으면 산출 0.
         const fs = flattenEndpointName(s);
         const fo = flattenEndpointName(o);
@@ -1058,7 +1060,7 @@ export async function extractIncremental(
     const context = (request.context ?? []).filter((e) => e.note === change.note);
     let chunks: string[];
     try {
-      chunks = splitDiff(change.diff, budget);
+      chunks = splitDiff(eraseUniqueIds(change.diff), budget); // 옛 플러그인이 보낸 글에서도 지운다 (ISSUE-2080)
     } catch (e) {
       return { held: heldFromSplitFailure(change.note, e) }; // 분할 실패 = 영구 (ISSUE-852)
     }

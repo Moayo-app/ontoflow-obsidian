@@ -30,6 +30,13 @@ import { fakeVault } from "./fakes.js";
 
 const HANGUL = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]/;
 
+interface SettingTab {
+  containerEl: unknown;
+  display: () => void;
+  update?: () => void;
+  getSettingDefinitions: () => { heading?: string; items: { name: string; desc?: string; searchable?: boolean }[] }[];
+}
+
 // ---- 기록하는 옵시디언 — 화면에 닿는 글을 전부 `seen` 에 남긴다 ----
 const stub = (() => {
   const seen: string[] = [];
@@ -80,6 +87,7 @@ const stub = (() => {
   class Setting {
     settingEl = element();
     infoEl = element();
+    descEl = element();
     controlEl = element();
     setName(t: string) { seen.push(t); return this; }
     setDesc(t: string) { seen.push(t); return this; }
@@ -93,13 +101,13 @@ const stub = (() => {
   }
   class Plugin {
     commands: { id: string; name: string; callback?: () => unknown }[] = [];
-    settingTab: { display: () => void } | null = null;
+    settingTab: SettingTab | null = null;
     data: unknown = null;
     constructor(readonly app: unknown, readonly manifest: unknown) {}
     async loadData() { return this.data; }
     async saveData(d: unknown) { this.data = d; }
     addCommand(c: { id: string; name: string; callback?: () => unknown }) { seen.push(c.name); this.commands.push(c); return c; }
-    addSettingTab(t: { display: () => void }) { this.settingTab = t; }
+    addSettingTab(t: SettingTab) { this.settingTab = t; }
     addStatusBarItem() { return { setText: (t: string) => void seen.push(t) }; }
     registerEvent() {}
     registerInterval(id: number) { return id; }
@@ -116,12 +124,14 @@ const stub = (() => {
   }
   class Notice { constructor(t: string) { seen.push(t); } }
   class TFile {}
-  return { seen, buttons, inputs, Setting, Plugin, Modal, PluginSettingTab, Notice, TFile };
+  const version = { declarative: false }; // 1.13 이상인가 — 설정 화면을 옵시디언이 그린다
+  return { version, seen, buttons, inputs, Setting, Plugin, Modal, PluginSettingTab, Notice, TFile };
 })();
 
 const obsidian = {
   ...stub,
   getLanguage: () => "en",
+  requireApiVersion: () => stub.version.declarative,
   normalizePath: (p: string) => p,
   requestUrl: async () => ({ status: 402, text: JSON.stringify({ problems: ["크레딧이 없다"], hold: true }) }),
 };
@@ -288,6 +298,47 @@ describe("영어 화면 — 한글 0", () => {
     expect(texts).toContain("Could not list workspaces: Your credits are used up. Buy a pack or upgrade in the OntoFlow console.");
     expect(texts).toContain("Bear default location");
     expect(korean(texts)).toEqual([]);
+  });
+
+  it("설정 검색 — 옵시디언 1.13 이상에 넘기는 목록에 화면의 설정이 다 있고, 이름 없는 줄은 검색에서 빠진다", () => {
+    const tab = plugin.settingTab;
+    if (tab === null) throw new Error("설정 탭이 없다");
+    const rows = tab.getSettingDefinitions().flatMap((g) => g.items);
+    expect(rows.map((r) => r.name)).toEqual(expect.arrayContaining(["Server address", "API key", "Workspace", "Register a source", "Organized notes folder"]));
+    expect(rows.filter((r) => r.name === "" && r.searchable !== false)).toEqual([]);
+
+    // 옛 옵시디언이 그리는 화면에도 같은 이름이 다 선다.
+    const from = stub.seen.length;
+    tab.display();
+    const drawn = stub.seen.slice(from);
+    expect(rows.map((r) => r.name).filter((n) => n !== "" && !drawn.includes(n))).toEqual([]);
+  });
+
+  it("소스를 해제하면 다시 그린다 — 1.13 이상은 update, 그 아래는 손으로", async () => {
+    const tab = plugin.settingTab;
+    if (tab === null) throw new Error("설정 탭이 없다");
+    const settings = (plugin as unknown as { settings: { sources: unknown[] } }).settings;
+    const remove = async (): Promise<string[]> => {
+      settings.sources = [{ id: "journal", kind: "md", root: "/notes" }];
+      tab.display();
+      const from = stub.seen.length;
+      await stub.buttons.filter((b) => b.text === "Remove").at(-1)?.click();
+      await settle();
+      expect(settings.sources).toEqual([]);
+      return stub.seen.slice(from);
+    };
+    expect(await remove()).toContain("Register a source"); // 손으로 다시 그렸다
+
+    let updates = 0;
+    tab.update = () => void (updates += 1);
+    stub.version.declarative = true;
+    try {
+      expect(await remove()).not.toContain("Register a source");
+      expect(updates).toBe(1);
+    } finally {
+      stub.version.declarative = false;
+      delete tab.update;
+    }
   });
 
   it("커맨드 전부를 실행해도 알림이 영어다 (negative)", async () => {

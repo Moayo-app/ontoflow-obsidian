@@ -156,7 +156,7 @@ export function maskPeople(people: Iterable<string>): (d: NoteDecision) => NoteD
 export async function quotePrint(secret: string, quote: string): Promise<string> {
   const text = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", text.encode(secret) as BufferSource, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const mac = await crypto.subtle.sign("HMAC", key, text.encode(flat(quote)) as BufferSource);
+  const mac = await crypto.subtle.sign("HMAC", key, text.encode(flat(quote)));
   return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 

@@ -5,7 +5,7 @@
   "scripts": {
     "typecheck": "pnpm --filter @ontoflow/plugin typecheck",
     "test": "pnpm --filter @ontoflow/plugin test",
-    "build": "pnpm --filter @ontoflow/plugin build",
+    "build": "pnpm --filter @ontoflow/plugin build && cp packages/plugin/dist/main.js main.js",
     "smoke": "pnpm --filter @ontoflow/plugin smoke"
   }
 }

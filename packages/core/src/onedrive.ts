@@ -54,7 +54,7 @@ export function isOneDriveBackoffTarget(e: unknown): boolean {
 // Graph 는 드라이브와 항목을 따로 묻는다: OneDrive 폴더도 SharePoint 라이브러리의 폴더도 이 쌍 하나로
 // 가리킨다. 두 id 는 영숫자와 `!` `-` `_` `.` 뿐이라 `:` 로 가른다(둘 다 `:` 를 쓰지 않는다).
 
-const ID_SHAPE = /^[A-Za-z0-9!_.\-]+$/;
+const ID_SHAPE = /^[A-Za-z0-9!_.-]+$/;
 
 export interface OneDriveAnchor {
   driveId: string;
@@ -97,7 +97,7 @@ export interface OneDriveEntry {
  * Loop 변환의 결과 (ISSUE-1270) — 마크다운 · `null`(못 읽는다 — 그 파일만 건너뛴다) ·
  * `"retry"`(일시 오류 429·5xx — 이번엔 못 읽었다: 들어와 있던 노트를 지우지 않고 다음에 다시 묻는다).
  */
-export type OneDriveLoopResult = string | null | "retry";
+export type OneDriveLoopResult = { md: string } | "retry" | null;
 
 /**
  * Loop 변환의 원본 상한 (ISSUE-1270) — Graph `?format=html` 이 받는 원본은 2 MB 까지다. 넘는 파일은 호출
@@ -175,6 +175,8 @@ export interface OneDrivePull {
   skippedBinaries: number;
   /** 이 연결의 나를 알았는가 (ISSUE-1189). */
   viewerKnown?: boolean;
+  /** 원본에서 확인한 이 연결의 내 이름 (ISSUE-2080) — 허브가 개인 데이터베이스에 적고 응답에서 뗀다. */
+  viewerName?: string;
   /** 사람에게 한 줄씩 말할 것 (ISSUE-1270) — 상한을 넘어 들이지 않은 Loop 파일 · 글자를 찾지 못한 쪽이 있는 PDF(ISSUE-2004). 없으면 싣지 않는다. */
   notices?: string[];
 }
@@ -196,6 +198,7 @@ export async function pullOneDriveChanges(
   const notices: string[] = [];
   const emptyPages: PdfEmptyPages[] = [];
   let skippedBinaries = 0;
+  let viewerName: string | null = null;
   const me = await viewerIdOf(client);
   const stack: { id: string; depth: number }[] = [{ id: root.itemId, depth: 0 }];
   while (stack.length > 0) {
@@ -238,11 +241,11 @@ export async function pullOneDriveChanges(
             if (before !== undefined) files.push({ id: entry.id, title: oneDriveTitle(entry.name), mtime: before, md: null });
             continue;
           }
-          if (got === null || got.trim().length === 0) {
+          if (got === null || got.md.trim().length === 0) {
             skippedBinaries += 1;
             continue;
           }
-          body = got;
+          body = got.md;
         } else if (kind === "document") {
           // 글자를 못 얻으면 목록에서 빼고 건너뛴 수에 더한다 — 빈 노트를 그래프에 넣지 않는다.
           const text = await (client.downloadDocument as NonNullable<OneDriveIngestClient["downloadDocument"]>)(
@@ -266,6 +269,7 @@ export async function pullOneDriveChanges(
       }
       // 참여 꼴 (ISSUE-1189) — 만든 사람 = 강. 댓글을 읽지 않는 소스라 그 밖은 「없음」으로 확정한다.
       const participation = participationOf(me, [entry.createdById], []);
+      if (participation === "strong") viewerName ??= entry.owner ?? null;
       files.push({
         id: entry.id,
         title: oneDriveTitle(entry.name),
@@ -281,6 +285,7 @@ export async function pullOneDriveChanges(
     files,
     skippedBinaries,
     viewerKnown: me !== null,
+    ...(viewerName === null ? {} : { viewerName }),
     ...(notices.length === 0 ? {} : { notices }),
   };
 }

@@ -1,6 +1,6 @@
 // 옵시디언 진입점 — 조립만 한다: 수집(F1) 배선 · S1/S2 화면 · 커맨드 · 설정 (이슈 #42).
 // 판단은 전부 코어와 뷰모델(screens·sync·commands)에 있다 — 이 파일은 옵시디언 API 와의 접착뿐이다.
-import { Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, getLanguage, type App } from "obsidian";
+import { Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, getLanguage, requireApiVersion, type App, type SettingDefinitionItem } from "obsidian";
 import {
   FALLBACK_VERB_ID,
   SOURCE_KINDS,
@@ -40,9 +40,6 @@ import {
   type CanonicalDump,
   type CollectedChange,
   type FileIo,
-  computeNotionDelta,
-  loadProjection,
-  recordProjectionResult,
   type IngestSource,
   type SourceReader,
   type GraphStore,
@@ -51,8 +48,9 @@ import {
   type Superclass,
   type VaultReader,
 } from "./core.js";
-import { HubClientError, hubClient, type Extractor, type HubClient, type IngestSourcesInfo } from "./hub-client.js";
+import { HubClientError, hubClient, vaultClosed, type Extractor, type HubClient, type IngestSourcesInfo } from "./hub-client.js";
 import { obsidianFetch } from "./net.js";
+import { runProjection } from "./projection.js";
 
 // 문구 한 벌 (ISSUE-368) — 로케일은 로드 시 한 번: 옵시디언 언어 변경은 재시작을 동반한다.
 // getLanguage 는 @since 1.8.7 — minAppVersion(1.8.7) 플로어 안이다(도입 버전의 정본은 d.ts 의
@@ -277,7 +275,7 @@ export default class OntoFlowPlugin extends Plugin {
     this.addCommand({
       id: "share-active-note",
       name: P.cmdShareNote,
-      callback: () => this.confirmShare(),
+      callback: () => void this.confirmShare(),
     });
     this.addCommand({
       id: "retract-share-active-note",
@@ -590,9 +588,13 @@ export default class OntoFlowPlugin extends Plugin {
   }
 
   /** 공유는 되돌려도 이미 본 사람이 있다 — 무엇이 보이는지 먼저 보여 주고 누를 때만 표시한다 (ISSUE-1770). */
-  private confirmShare(): void {
+  private async confirmShare(): Promise<void> {
     const target = this.shareTarget();
     if (target === null) return;
+    if (await vaultClosed(this.hub(), this.settings.workspaceId)) {
+      new Notice(P.shareVaultOff, 10000);
+      return;
+    }
     const effect = noteShareEffect(target.store, target.note);
     // 공유할 수 없는 노트다 — 확인할 것이 없으니 표시를 시도해 그 사유를 알린다(`markShared` 가 거부한다).
     if (effect === null) void this.setShare(target.note, true);
@@ -737,30 +739,17 @@ export default class OntoFlowPlugin extends Plugin {
   }
 
   // 합성 갱신 (#59) — 소스 단위. 동의 전·그래프 없음은 runSynthesis 가 명시 오류로 세운다.
-  // 동기화 집행 (ISSUE-372 — 출고 표면) — 델타는 로컬 정본에서 뜨고(computeNotionDelta 는
-  // 두 목적지 공통 꼴), 판정은 허브가, 매핑 반영은 다시 로컬이 진다. 크레딧 비소비(내보내기).
+  // 동기화 집행 (ISSUE-372 — 출고 표면) — 델타는 로컬 정본에서 뜨고, 판정은 허브가, 매핑 반영은
+  // 다시 로컬이 진다 (projection.ts). 크레딧 비소비(내보내기).
   private async syncProjection(dest: "notion" | "postgres"): Promise<void> {
     if (this.store === null) return;
     try {
       const registry = await loadRegistryFile(this.io, PLUGIN_VAULT_DIR);
-      const state = loadProjection(this.store, dest);
-      const delta = computeNotionDelta(this.store, registry, state.mapping);
-      const result = await this.hub().projectTo(dest, { registry, delta, mapping: state.mapping });
-      await recordProjectionResult(
-        this.store,
-        dest,
-        {
-          newMappings: result.newMappings,
-          syncedLocalIds: result.syncedLocalIds,
-          removedLocalIds: result.removedLocalIds,
-          failure: (result.failure ?? null) as Parameters<typeof recordProjectionResult>[2]["failure"],
-        },
-        new Date().toISOString(),
-      );
+      const { sent, result } = await runProjection(this.store, registry, this.hub(), dest, new Date().toISOString());
       if (result.failure != null) {
         new Notice(fmt(P.projSyncInterrupted, { dest }));
       } else {
-        new Notice(fmt(P.projSyncDone, { dest, n: delta.nodes.length + delta.edges.length, held: (result.held ?? []).length }));
+        new Notice(fmt(P.projSyncDone, { dest, n: sent, held: (result.held ?? []).length }));
       }
     } catch (e) {
       new Notice(fmt(P.projSyncFailed, { dest, msg: why(e) }));
@@ -774,7 +763,7 @@ export default class OntoFlowPlugin extends Plugin {
     }
     for (const sourceId of sourceIds) {
       try {
-        const { path, title, md } = await runSynthesis(this.io, PLUGIN_VAULT_DIR, this.store, this.hub(), sourceId, new Date().toISOString());
+        const { path, title, md } = await runSynthesis(this.io, PLUGIN_VAULT_DIR, this.store, this.hub(), sourceId, new Date().toISOString(), LOCALE);
         await this.persistCanonical(); // 합성은 그래프를 바꾸지 않지만 투영 상태가 움직일 수 있다
         if (verbose) new Notice(fmt(P.synthesized, { path }));
         // API 목적지 전송 (ISSUE-372 — 출고 표면 · #617 Confluence 합류): OneNote·Evernote·Confluence
@@ -1486,6 +1475,20 @@ class ReviewModal extends Modal {
 
 // ---- 설정 탭 — 허브 주소·토큰(AC5: 여기 설정 저장소가 토큰의 유일한 자리) · 그래프 홈 지정 (#31) ----
 
+/** 설정 화면의 한 줄 — 이름과 설명은 설정 검색에 실리고, 입력과 버튼은 `render` 가 단다. */
+interface SettingRow {
+  name: string;
+  desc?: string;
+  /** 고지나 머리글의 설명처럼 찾을 이름이 없는 줄은 검색에서 뺀다. */
+  searchable?: boolean;
+  render: (row: Setting) => void;
+}
+
+interface SettingSection {
+  heading?: string;
+  rows: SettingRow[];
+}
+
 class OntoFlowSettingTab extends PluginSettingTab {
   /**
    * 고른 뒤 **아직 등록하지 않은** 폴더들 (ISSUE-673). 화면 안에서만 살고 저장되지 않는다 —
@@ -1544,366 +1547,476 @@ class OntoFlowSettingTab extends PluginSettingTab {
       this.picked = keep;
     }
     if (problems.length > 0) new Notice(fmt(P.sourceRegisterFailed, { msg: problems.join(" · ") }));
-    this.display();
+    this.refresh();
   }
 
+  /** 1.13 부터 옵시디언이 이 목록으로 화면을 그리고, 이름과 설명을 설정 검색에 싣는다. */
+  override getSettingDefinitions(): SettingDefinitionItem[] {
+    return this.sections().map(({ heading, rows }) => ({
+      type: "group",
+      ...(heading === undefined ? {} : { heading }),
+      items: rows,
+    }));
+  }
+
+  /** 1.13 아래에서만 불린다 — 같은 목록을 손으로 그린다. */
   override display(): void {
-    const { containerEl } = this;
-    containerEl.empty();
+    this.renderSections();
+  }
+
+  private renderSections(): void {
+    this.containerEl.empty();
+    for (const { heading, rows } of this.sections()) {
+      if (heading !== undefined) new Setting(this.containerEl).setName(heading).setHeading();
+      for (const row of rows) {
+        const setting = new Setting(this.containerEl);
+        if (row.name !== "") setting.setName(row.name);
+        if (row.desc !== undefined) setting.setDesc(row.desc);
+        row.render(setting);
+      }
+    }
+  }
+
+  /** 목록이 바뀐 뒤 다시 그린다. `update` 는 1.13 부터 있다. */
+  private refresh(): void {
+    if (requireApiVersion("1.13.0")) this.update();
+    else this.renderSections();
+  }
+
+  /** 화면의 줄 전부 — 부를 때마다 지금 설정으로 만든다. */
+  private sections(): SettingSection[] {
+    const general: SettingRow[] = [];
+    const sources: SettingRow[] = [];
+    const picked: SettingRow[] = [];
+    const tail: SettingRow[] = [];
 
     // 네트워크 고지 (#105 AC7 · 개발자 정책) — 설정 화면이 「무엇이 어디로 가는가」를 먼저
     // 말한다. 최상위 제목(「설정」·플러그인 이름)은 세우지 않는다 — 가이드라인 UI 문구 규칙.
-    containerEl.createEl("p", { text: P.settingsNetworkNote });
+    general.push({
+      name: "",
+      desc: P.settingsNetworkNote,
+      searchable: false,
+      // 설명 칸의 작은 회색 글씨로 두지 않는다 — 고지는 본문 크기로 읽힌다.
+      render: (row) => void row.descEl.setCssStyles({ fontSize: "var(--font-ui-medium)", color: "var(--text-normal)" }),
+    });
 
-    new Setting(containerEl).setName(P.hubUrlName).addText((t) =>
-      t
-        .setPlaceholder("https://…")
-        .setValue(this.plugin.settings.hubBaseUrl)
-        .onChange(async (v) => {
-          this.plugin.settings.hubBaseUrl = v.trim();
-          await this.plugin.saveSettings();
-        }),
-    );
+    general.push({
+      name: P.hubUrlName,
+      render: (row) => {
+        row.addText((t) =>
+          t
+            .setPlaceholder("https://…")
+            .setValue(this.plugin.settings.hubBaseUrl)
+            .onChange(async (v) => {
+              this.plugin.settings.hubBaseUrl = v.trim();
+              await this.plugin.saveSettings();
+            }),
+        );
+      },
+    });
 
-    new Setting(containerEl)
-      .setName(P.hubKeyName)
-      .setDesc(P.hubKeyDesc)
-      .addText((t) => {
-        t.inputEl.type = "password";
-        t.setPlaceholder("ofk_…");
-        t.setValue(this.plugin.settings.hubToken ?? "").onChange(async (v) => {
-          this.plugin.settings.hubToken = v.trim() === "" ? null : v.trim();
-          await this.plugin.saveSettings();
+    general.push({
+      name: P.hubKeyName,
+      desc: P.hubKeyDesc,
+      render: (row) => {
+        row.addText((t) => {
+          t.inputEl.type = "password";
+          t.setPlaceholder("ofk_…");
+          t.setValue(this.plugin.settings.hubToken ?? "").onChange(async (v) => {
+            this.plugin.settings.hubToken = v.trim() === "" ? null : v.trim();
+            await this.plugin.saveSettings();
+          });
         });
-      });
+      },
+    });
 
     let homeInput = "";
-    new Setting(containerEl)
-      .setName(P.graphHomeName)
-      .setDesc(P.graphHomeDesc)
-      .addText((t) => t.setPlaceholder(P.graphHomePlaceholder).onChange((v) => (homeInput = v.trim())))
-      .addButton((b) =>
-        b.setButtonText(P.moveBtn).onClick(() =>
-          void (async () => {
-            try {
-              const result = await designateHome(this.plugin.io, PLUGIN_VAULT_DIR, homeInput);
-              this.plugin.store = await openVault(this.plugin.io, PLUGIN_VAULT_DIR);
-              new Notice(fmt(P.homeMoved, { n: result.moved.length }));
-            } catch (e) {
-              new Notice(fmt(P.homeMoveFailed, { msg: why(e) }));
-            }
-          })(),
-        ),
-      );
+    general.push({
+      name: P.graphHomeName,
+      desc: P.graphHomeDesc,
+      render: (row) => {
+        row
+          .addText((t) => t.setPlaceholder(P.graphHomePlaceholder).onChange((v) => (homeInput = v.trim())))
+          .addButton((b) =>
+            b.setButtonText(P.moveBtn).onClick(
+              () =>
+                void (async () => {
+                  try {
+                    const result = await designateHome(this.plugin.io, PLUGIN_VAULT_DIR, homeInput);
+                    this.plugin.store = await openVault(this.plugin.io, PLUGIN_VAULT_DIR);
+                    new Notice(fmt(P.homeMoved, { n: result.moved.length }));
+                  } catch (e) {
+                    new Notice(fmt(P.homeMoveFailed, { msg: why(e) }));
+                  }
+                })(),
+            ),
+          );
+      },
+    });
 
     // ---- 정본 자리 (#63) — sqlite(기본) 또는 사용자 소유 PG (금고의 postgres 자격증명 경유) ----
-    new Setting(containerEl)
-      .setName(P.dbPlaceName)
-      .setDesc(P.dbPlaceDesc)
-      .addDropdown((d) => {
-        d.addOption("sqlite", P.dbSqliteOption);
-        d.addOption("pg", P.dbPgOption);
-        d.setValue(this.plugin.settings.canonical).onChange(async (v) => {
-          this.plugin.settings.canonical = v === "pg" ? "pg" : "sqlite";
-          await this.plugin.saveSettings();
-          new Notice(P.dbPlaceChanged);
+    general.push({
+      name: P.dbPlaceName,
+      desc: P.dbPlaceDesc,
+      render: (row) => {
+        row.addDropdown((d) => {
+          d.addOption("sqlite", P.dbSqliteOption);
+          d.addOption("pg", P.dbPgOption);
+          d.setValue(this.plugin.settings.canonical).onChange(async (v) => {
+            this.plugin.settings.canonical = v === "pg" ? "pg" : "sqlite";
+            await this.plugin.saveSettings();
+            new Notice(P.dbPlaceChanged);
+          });
         });
-      });
+      },
+    });
 
     // ---- 워크스페이스 문맥 (ISSUE-365) — 멤버로 일할 조직. 비우면 개인: 과금은 개인 지갑,
     // 투영(공유 합집합·전문가 찾기의 재료)은 돌지 않는다. 정본 지위는 어느 쪽이든 무변이다 ----
-    new Setting(containerEl)
-      .setName(P.workspaceName)
-      .setDesc(P.workspaceDesc)
-      .addText((t) =>
-        t
-          .setPlaceholder("org-…")
-          .setValue(this.plugin.settings.workspaceId ?? "")
-          .onChange(async (v) => {
-            this.plugin.settings.workspaceId = v.trim() === "" ? null : v.trim();
-            this.plugin.workspaceBase = null; // 전환 — 다음 투영이 새 멤버 스키마를 적재한다
-            await this.plugin.saveSettings();
-          }),
-      )
-      .addButton((b) =>
-        b.setButtonText(P.myWorkspacesBtn).onClick(() =>
-          void (async () => {
-            try {
-              const orgs = await this.plugin.hub().listWorkspaces();
-              if (orgs.length === 0) {
-                new Notice(P.noWorkspaces);
-                return;
-              }
-              // vault 허용 표시 (ISSUE-495) — 사용 조건: 허용된 워크스페이스만 vault 추출이 그 문맥으로 선다.
-              new Notice(
-                orgs
-                  .map((o) => `${o.name} (${o.role}) — ${o.orgId}${o.vaultSource ? ` · ${P.vaultAllowedTag}` : ""}`)
-                  .join("\n"),
-                15000,
-              );
-            } catch (e) {
-              new Notice(fmt(P.workspaceListFailed, { msg: why(e) }));
-            }
-          })(),
-        ),
-      );
+    general.push({
+      name: P.workspaceName,
+      desc: P.workspaceDesc,
+      render: (row) => {
+        row
+          .addText((t) =>
+            t
+              .setPlaceholder("org-…")
+              .setValue(this.plugin.settings.workspaceId ?? "")
+              .onChange(async (v) => {
+                this.plugin.settings.workspaceId = v.trim() === "" ? null : v.trim();
+                this.plugin.workspaceBase = null; // 전환 — 다음 투영이 새 멤버 스키마를 적재한다
+                await this.plugin.saveSettings();
+              }),
+          )
+          .addButton((b) =>
+            b.setButtonText(P.myWorkspacesBtn).onClick(
+              () =>
+                void (async () => {
+                  try {
+                    const orgs = await this.plugin.hub().listWorkspaces();
+                    if (orgs.length === 0) {
+                      new Notice(P.noWorkspaces);
+                      return;
+                    }
+                    // vault 허용 표시 (ISSUE-495) — 사용 조건: 허용된 워크스페이스만 vault 추출이 그 문맥으로 선다.
+                    new Notice(
+                      orgs
+                        .map((o) => `${o.name} (${o.role}) — ${o.orgId}${o.vaultSource ? ` · ${P.vaultAllowedTag}` : ""}`)
+                        .join("\n"),
+                      15000,
+                    );
+                  } catch (e) {
+                    new Notice(fmt(P.workspaceListFailed, { msg: why(e) }));
+                  }
+                })(),
+            ),
+          );
+      },
+    });
 
     // ---- BYO 추출 (#88) — 주소·모델이 둘 다 서야 선다: 반쪽 설정은 기본 경로(모아요 서빙).
     // 자격증명은 이 설정 저장소에만 산다 — 허브 금고에 두지 않는다(기기를 떠나지 않는 것이 규율) ----
-    new Setting(containerEl)
-      .setName(P.byoUrlName)
-      .setDesc(P.byoUrlDesc)
-      .addText((t) =>
-        t
-          .setPlaceholder("http://localhost:11434")
-          .setValue(this.plugin.settings.byoUrl)
-          .onChange(async (v) => {
-            this.plugin.settings.byoUrl = v.trim();
-            await this.plugin.saveSettings();
-          }),
-      );
+    general.push({
+      name: P.byoUrlName,
+      desc: P.byoUrlDesc,
+      render: (row) => {
+        row.addText((t) =>
+          t
+            .setPlaceholder("http://localhost:11434")
+            .setValue(this.plugin.settings.byoUrl)
+            .onChange(async (v) => {
+              this.plugin.settings.byoUrl = v.trim();
+              await this.plugin.saveSettings();
+            }),
+        );
+      },
+    });
 
-    new Setting(containerEl)
-      .setName(P.byoModelName)
-      .setDesc(P.byoModelDesc)
-      .addText((t) =>
-        t
-          .setPlaceholder("gemma4:26b-a4b")
-          .setValue(this.plugin.settings.byoModel)
-          .onChange(async (v) => {
-            this.plugin.settings.byoModel = v.trim();
-            await this.plugin.saveSettings();
-          }),
-      );
+    general.push({
+      name: P.byoModelName,
+      desc: P.byoModelDesc,
+      render: (row) => {
+        row.addText((t) =>
+          t
+            .setPlaceholder("gemma4:26b-a4b")
+            .setValue(this.plugin.settings.byoModel)
+            .onChange(async (v) => {
+              this.plugin.settings.byoModel = v.trim();
+              await this.plugin.saveSettings();
+            }),
+        );
+      },
+    });
 
-    new Setting(containerEl)
-      .setName(P.byoKeyName)
-      .setDesc(P.byoKeyDesc)
-      .addText((t) => {
-        t.inputEl.type = "password";
-        t.setValue(this.plugin.settings.byoApiKey ?? "").onChange(async (v) => {
-          this.plugin.settings.byoApiKey = v.trim() === "" ? null : v.trim();
-          await this.plugin.saveSettings();
+    general.push({
+      name: P.byoKeyName,
+      desc: P.byoKeyDesc,
+      render: (row) => {
+        row.addText((t) => {
+          t.inputEl.type = "password";
+          t.setValue(this.plugin.settings.byoApiKey ?? "").onChange(async (v) => {
+            this.plugin.settings.byoApiKey = v.trim() === "" ? null : v.trim();
+            await this.plugin.saveSettings();
+          });
         });
-      });
+      },
+    });
 
     // 묶음 크기와 자동 이어하기 (ISSUE-1514).
-    new Setting(containerEl)
-      .setName(P.batchNotesName)
-      .setDesc(P.batchNotesDesc)
-      .addText((t) =>
-        t
-          .setPlaceholder(String(BATCH_NOTES_DEFAULT))
-          .setValue(String(this.plugin.settings.batchNotes))
-          .onChange(async (v) => {
-            this.plugin.settings.batchNotes = clampBatchNotes(v);
+    general.push({
+      name: P.batchNotesName,
+      desc: P.batchNotesDesc,
+      render: (row) => {
+        row.addText((t) =>
+          t
+            .setPlaceholder(String(BATCH_NOTES_DEFAULT))
+            .setValue(String(this.plugin.settings.batchNotes))
+            .onChange(async (v) => {
+              this.plugin.settings.batchNotes = clampBatchNotes(v);
+              await this.plugin.saveSettings();
+            }),
+        );
+      },
+    });
+    general.push({
+      name: P.autoResumeName,
+      desc: P.autoResumeDesc,
+      render: (row) => {
+        row.addToggle((t) =>
+          t.setValue(this.plugin.settings.autoResumeIndex).onChange(async (v) => {
+            this.plugin.settings.autoResumeIndex = v;
             await this.plugin.saveSettings();
           }),
-      );
-    new Setting(containerEl)
-      .setName(P.autoResumeName)
-      .setDesc(P.autoResumeDesc)
-      .addToggle((t) =>
-        t.setValue(this.plugin.settings.autoResumeIndex).onChange(async (v) => {
-          this.plugin.settings.autoResumeIndex = v;
-          await this.plugin.saveSettings();
-        }),
-      );
+        );
+      },
+    });
 
     // ---- AI 연결 (ISSUE-879) — 데스크톱에만 선다. 글상자는 읽기 전용이고, 복사가 막히면 직접 고르는 길이다 ----
     const vaultAbsPath = desktopVaultPath(this.app.vault.adapter);
     if (vaultAbsPath !== null) {
       const snippet = mcpConfigSnippet(vaultAbsPath);
-      new Setting(containerEl)
-        .setName(P.mcpName)
-        .setDesc(this.plugin.settings.canonical === "pg" ? `${P.mcpDesc} ${P.mcpPgDesc}` : P.mcpDesc)
-        .addTextArea((t) => {
-          t.setValue(snippet);
-          t.inputEl.readOnly = true;
-          t.inputEl.rows = 8;
-          t.inputEl.cols = 36;
-          t.inputEl.spellcheck = false;
-          t.inputEl.setAttribute("aria-label", P.mcpName);
-        })
-        .addButton((b) =>
-          b.setButtonText(P.mcpCopyBtn).onClick(() =>
-            void navigator.clipboard.writeText(snippet).then(
-              () => new Notice(P.mcpCopied),
-              () => new Notice(P.mcpCopyFailed),
-            ),
-          ),
-        )
-        .addButton((b) => b.setButtonText(P.mcpGuideBtn).onClick(() => void window.open(P.mcpGuideUrl)));
+      general.push({
+        name: P.mcpName,
+        desc: this.plugin.settings.canonical === "pg" ? `${P.mcpDesc} ${P.mcpPgDesc}` : P.mcpDesc,
+        render: (row) => {
+          row
+            .addTextArea((t) => {
+              t.setValue(snippet);
+              t.inputEl.readOnly = true;
+              t.inputEl.rows = 8;
+              t.inputEl.cols = 36;
+              t.inputEl.spellcheck = false;
+              t.inputEl.setAttribute("aria-label", P.mcpName);
+            })
+            .addButton((b) =>
+              b.setButtonText(P.mcpCopyBtn).onClick(
+                () =>
+                  void navigator.clipboard.writeText(snippet).then(
+                    () => new Notice(P.mcpCopied),
+                    () => new Notice(P.mcpCopyFailed),
+                  ),
+              ),
+            )
+            .addButton((b) => b.setButtonText(P.mcpGuideBtn).onClick(() => void window.open(P.mcpGuideUrl)));
+        },
+      });
     }
 
     // ---- 외부 소스 연결 (#74) — OAuth 중개는 허브 콘솔에서 완결된다: 토큰은 플러그인을
     // 결코 지나지 않는다 (금고 직행). 여기 버튼은 그 한 화면을 여는 손잡이다 ----
-    new Setting(containerEl)
-      .setName(P.externalSourcesName)
-      .setDesc(P.externalSourcesDesc)
-      .addButton((b) =>
-        b.setButtonText(P.openConsoleBtn).onClick(() => {
-          const base = this.plugin.settings.hubBaseUrl.trim().replace(/\/+$/, "");
-          if (base === "") {
-            new Notice(P.hubUrlFirst);
-            return;
-          }
-          window.open(`${base}/console`);
-        }),
-      );
+    general.push({
+      name: P.externalSourcesName,
+      desc: P.externalSourcesDesc,
+      render: (row) => {
+        row.addButton((b) =>
+          b.setButtonText(P.openConsoleBtn).onClick(() => {
+            const base = this.plugin.settings.hubBaseUrl.trim().replace(/\/+$/, "");
+            if (base === "") {
+              new Notice(P.hubUrlFirst);
+              return;
+            }
+            window.open(`${base}/console`);
+          }),
+        );
+      },
+    });
 
     // ---- 수집 소스 목록 (#55) — 등록·해제가 수집의 분모다 (AC4): 해제하면 이후 변경은 수집 0 ----
-    new Setting(containerEl)
-      .setName(P.sourcesHeading)
-      .setDesc(P.sourcesHeadingDesc)
-      .setHeading();
+    sources.push({ name: "", desc: P.sourcesHeadingDesc, searchable: false, render: () => undefined });
 
     for (const s of this.plugin.settings.sources) {
-      new Setting(containerEl)
-        .setName(`${s.id} (${s.kind})`)
+      sources.push({
+        name: `${s.id} (${s.kind})`,
         // 저장된 값은 `BEAR_DEFAULT_ROOT` 센티널이라 그대로 내면 화면어가 아니다 — 읽는 자리에서만
         // 사람 말로 바꾼다(저장값을 바꾸면 이미 등록된 소스가 길을 잃는다).
-        .setDesc(s.root === BEAR_DEFAULT_ROOT ? P.bearDefaultRoot : s.root)
-        .addButton((b) =>
-          b.setButtonText(P.unregisterBtn).onClick(() =>
-            void (async () => {
-              try {
-                this.plugin.settings.sources = unregisterSource(this.plugin.settings.sources, s.id);
-                await this.plugin.saveSettings();
-                await removeSourceState(this.plugin.io, PLUGIN_VAULT_DIR, s.id); // 상태도 함께 걷는다
-                new Notice(fmt(P.sourceUnregistered, { id: s.id }));
-                this.display();
-              } catch (e) {
-                new Notice(fmt(P.sourceUnregisterFailed, { msg: why(e) }));
-              }
-            })(),
-          ),
-        );
+        desc: s.root === BEAR_DEFAULT_ROOT ? P.bearDefaultRoot : s.root,
+        render: (row) => {
+          row.addButton((b) =>
+            b.setButtonText(P.unregisterBtn).onClick(
+              () =>
+                void (async () => {
+                  try {
+                    this.plugin.settings.sources = unregisterSource(this.plugin.settings.sources, s.id);
+                    await this.plugin.saveSettings();
+                    await removeSourceState(this.plugin.io, PLUGIN_VAULT_DIR, s.id); // 상태도 함께 걷는다
+                    new Notice(fmt(P.sourceUnregistered, { id: s.id }));
+                    this.refresh();
+                  } catch (e) {
+                    new Notice(fmt(P.sourceUnregisterFailed, { msg: why(e) }));
+                  }
+                })(),
+            ),
+          );
+        },
+      });
     }
 
     // ---- 고른 폴더들 (#673) — 고르기와 등록 사이의 한 칸: 제안을 보고 고칠 자리다 ----
     if (this.picked.length > 0) {
-      new Setting(containerEl)
-        .setName(fmt(P.pickedHeading, { n: String(this.picked.length) }))
-        .setDesc(P.pickedHeadingDesc)
-        .setHeading();
+      picked.push({ name: "", desc: P.pickedHeadingDesc, searchable: false, render: () => undefined });
       for (const [i, cand] of this.picked.entries()) {
-        new Setting(containerEl)
-          .setDesc(cand.root)
-          .addText((t) => t.setValue(cand.id).onChange((v) => (cand.id = v.trim())))
-          .addDropdown((d) => {
-            // bear 는 폴더가 아니므로 고른 폴더의 선택지에 오르지 않는다.
-            d.addOption("md", P.sourceKindMd).addOption("logseq", P.sourceKindLogseq);
-            d.setValue(cand.kind).onChange((v) => (cand.kind = v as SourceKind));
-          })
-          .addButton((b) => b.setButtonText(P.registerBtn).onClick(() => void this.registerPicked([i])))
-          .addButton((b) =>
-            b.setButtonText(P.discardPickBtn).onClick(() => {
-              this.picked.splice(i, 1);
-              this.display();
-            }),
-          );
+        picked.push({
+          name: "",
+          desc: cand.root,
+          searchable: false,
+          render: (row) => {
+            row
+              .addText((t) => t.setValue(cand.id).onChange((v) => (cand.id = v.trim())))
+              .addDropdown((d) => {
+                // bear 는 폴더가 아니므로 고른 폴더의 선택지에 오르지 않는다.
+                d.addOption("md", P.sourceKindMd).addOption("logseq", P.sourceKindLogseq);
+                d.setValue(cand.kind).onChange((v) => (cand.kind = v as SourceKind));
+              })
+              .addButton((b) => b.setButtonText(P.registerBtn).onClick(() => void this.registerPicked([i])))
+              .addButton((b) =>
+                b.setButtonText(P.discardPickBtn).onClick(() => {
+                  this.picked.splice(i, 1);
+                  this.refresh();
+                }),
+              );
+          },
+        });
       }
       if (this.picked.length > 1) {
-        new Setting(containerEl).addButton((b) =>
-          b
-            .setButtonText(P.registerAllBtn)
-            .setCta()
-            .onClick(() => void this.registerPicked(this.picked.map((_, i) => i))),
-        );
+        picked.push({
+          name: "",
+          searchable: false,
+          render: (row) => {
+            row.addButton((b) =>
+              b
+                .setButtonText(P.registerAllBtn)
+                .setCta()
+                .onClick(() => void this.registerPicked(this.picked.map((_, i) => i))),
+            );
+          },
+        });
       }
     }
 
     let srcId = "";
     let srcKind: SourceKind = "md";
     let srcRoot = "";
-    const setting = stackControls(new Setting(containerEl))
-      .setName(P.registerSourceName)
-      .setDesc(P.registerSourceDesc)
-      .addText((t) => t.setPlaceholder(P.sourceIdPlaceholder).onChange((v) => (srcId = v.trim())))
-      .addDropdown((d) => {
-        for (const k of SOURCE_KINDS) {
-          if (k === "bear" && !isMacDesktop()) continue; // macOS 밖 비노출 (AC4)
-          d.addOption(k, k === "md" ? P.sourceKindMd : k === "logseq" ? P.sourceKindLogseq : P.sourceKindBear);
+    tail.push({
+      name: P.registerSourceName,
+      desc: P.registerSourceDesc,
+      render: (row) => {
+        const setting = stackControls(row)
+          .addText((t) => t.setPlaceholder(P.sourceIdPlaceholder).onChange((v) => (srcId = v.trim())))
+          .addDropdown((d) => {
+            for (const k of SOURCE_KINDS) {
+              if (k === "bear" && !isMacDesktop()) continue; // macOS 밖 비노출 (AC4)
+              d.addOption(k, k === "md" ? P.sourceKindMd : k === "logseq" ? P.sourceKindLogseq : P.sourceKindBear);
+            }
+            d.setValue(srcKind).onChange((v) => (srcKind = v as SourceKind));
+          })
+          .addText((t) => t.setPlaceholder(P.sourceRootPlaceholder).onChange((v) => (srcRoot = v.trim())))
+          .addButton((b) =>
+            b.setButtonText(P.registerBtn).onClick(
+              () =>
+                void (async () => {
+                  try {
+                    // Bear 는 경로 생략 = 고정 센티널 — 수집 시점에 홈을 붙여 푼다.
+                    const root = srcKind === "bear" && srcRoot === "" ? BEAR_DEFAULT_ROOT : srcRoot;
+                    this.plugin.settings.sources = registerSource(this.plugin.settings.sources, {
+                      id: srcId,
+                      kind: srcKind,
+                      root,
+                    });
+                    await this.plugin.saveSettings();
+                    new Notice(fmt(P.sourceRegistered, { id: srcId }));
+                    this.refresh();
+                  } catch (e) {
+                    new Notice(fmt(P.sourceRegisterFailed, { msg: why(e) }));
+                  }
+                })(),
+            ),
+          );
+        // 폴더 선택 — 데스크톱에만 선다. 피커가 null 이면 버튼이 **아예 없고** 경로 입력만 남는다
+        // (모바일의 유일한 길이자, 원격·동기화 경로를 붙여 넣는 길이다 — Bear 비노출과 같은 꼴).
+        const picker = electronFolderPicker();
+        if (picker !== null) {
+          setting.addButton((b) =>
+            b.setButtonText(P.pickFolderBtn).onClick(
+              () =>
+                void (async () => {
+                  try {
+                    const paths = await picker.pick();
+                    if (paths.length === 0) {
+                      new Notice(P.pickedNone); // 취소도 결과다 — 아무 말이 없으면 고장으로 읽힌다
+                      return;
+                    }
+                    for (const root of paths) {
+                      // 이미 등록된 것과 **이번에 고른 것** 둘 다 피해서 id 를 짓는다 — 한 번에 여럿을
+                      // 고르면 형제끼리 부딪히는 쪽이 더 흔하다(같은 이름의 폴더 둘).
+                      const taken = [...this.plugin.settings.sources.map((s) => s.id), ...this.picked.map((c) => c.id)];
+                      this.picked.push({
+                        id: sourceIdFromFolder(root, taken),
+                        kind: guessSourceKind(await picker.childDirs(root)),
+                        root,
+                      });
+                    }
+                    this.refresh();
+                  } catch (e) {
+                    new Notice(fmt(P.pickFolderFailed, { msg: why(e) }));
+                  }
+                })(),
+            ),
+          );
         }
-        d.setValue(srcKind).onChange((v) => (srcKind = v as SourceKind));
-      })
-      .addText((t) => t.setPlaceholder(P.sourceRootPlaceholder).onChange((v) => (srcRoot = v.trim())))
-      .addButton((b) =>
-        b.setButtonText(P.registerBtn).onClick(() =>
-          void (async () => {
-            try {
-              // Bear 는 경로 생략 = 고정 센티널 — 수집 시점에 홈을 붙여 푼다.
-              const root = srcKind === "bear" && srcRoot === "" ? BEAR_DEFAULT_ROOT : srcRoot;
-              this.plugin.settings.sources = registerSource(this.plugin.settings.sources, {
-                id: srcId,
-                kind: srcKind,
-                root,
-              });
-              await this.plugin.saveSettings();
-              new Notice(fmt(P.sourceRegistered, { id: srcId }));
-              this.display();
-            } catch (e) {
-              new Notice(fmt(P.sourceRegisterFailed, { msg: why(e) }));
-            }
-          })(),
-        ),
-      );
-
-    // 폴더 선택 — 데스크톱에만 선다. 피커가 null 이면 버튼이 **아예 없고** 경로 입력만 남는다
-    // (모바일의 유일한 길이자, 원격·동기화 경로를 붙여 넣는 길이다 — Bear 비노출과 같은 꼴).
-    const picker = electronFolderPicker();
-    if (picker !== null) {
-      setting.addButton((b) =>
-        b.setButtonText(P.pickFolderBtn).onClick(() =>
-          void (async () => {
-            try {
-              const paths = await picker.pick();
-              if (paths.length === 0) {
-                new Notice(P.pickedNone); // 취소도 결과다 — 아무 말이 없으면 고장으로 읽힌다
-                return;
-              }
-              for (const root of paths) {
-                // 이미 등록된 것과 **이번에 고른 것** 둘 다 피해서 id 를 짓는다 — 한 번에 여럿을
-                // 고르면 형제끼리 부딪히는 쪽이 더 흔하다(같은 이름의 폴더 둘).
-                const taken = [
-                  ...this.plugin.settings.sources.map((s) => s.id),
-                  ...this.picked.map((c) => c.id),
-                ];
-                this.picked.push({
-                  id: sourceIdFromFolder(root, taken),
-                  kind: guessSourceKind(await picker.childDirs(root)),
-                  root,
-                });
-              }
-              this.display();
-            } catch (e) {
-              new Notice(fmt(P.pickFolderFailed, { msg: why(e) }));
-            }
-          })(),
-        ),
-      );
-    }
+      },
+    });
 
     // ---- 합성 자리 (#59) — 기계 소유물의 전용 폴더: 지정 이동은 기존 합성 노트를 함께 옮긴다 ----
     let synthDirInput = "";
-    new Setting(containerEl)
-      .setName(P.synthesisDirName)
-      .setDesc(P.synthesisDirDesc)
-      .addText((t) => t.setPlaceholder(P.synthesisDirPlaceholder).onChange((v) => (synthDirInput = v.trim())))
-      .addButton((b) =>
-        b.setButtonText(P.moveBtn).onClick(() =>
-          void (async () => {
-            try {
-              const state = await loadSynthesisState(this.plugin.io, PLUGIN_VAULT_DIR);
-              const moved = await designateSynthesisDir(this.plugin.io, PLUGIN_VAULT_DIR, state, synthDirInput);
-              await saveSynthesisState(this.plugin.io, PLUGIN_VAULT_DIR, moved);
-              new Notice(fmt(P.synthesisDirMoved, { dir: moved.dir, n: Object.keys(moved.notes).length }));
-            } catch (e) {
-              new Notice(fmt(P.synthesisDirMoveFailed, { msg: why(e) }));
-            }
-          })(),
-        ),
-      );
+    tail.push({
+      name: P.synthesisDirName,
+      desc: P.synthesisDirDesc,
+      render: (row) => {
+        row
+          .addText((t) => t.setPlaceholder(P.synthesisDirPlaceholder).onChange((v) => (synthDirInput = v.trim())))
+          .addButton((b) =>
+            b.setButtonText(P.moveBtn).onClick(
+              () =>
+                void (async () => {
+                  try {
+                    const state = await loadSynthesisState(this.plugin.io, PLUGIN_VAULT_DIR);
+                    const moved = await designateSynthesisDir(this.plugin.io, PLUGIN_VAULT_DIR, state, synthDirInput);
+                    await saveSynthesisState(this.plugin.io, PLUGIN_VAULT_DIR, moved);
+                    new Notice(fmt(P.synthesisDirMoved, { dir: moved.dir, n: Object.keys(moved.notes).length }));
+                  } catch (e) {
+                    new Notice(fmt(P.synthesisDirMoveFailed, { msg: why(e) }));
+                  }
+                })(),
+            ),
+          );
+      },
+    });
+
+    return [
+      { rows: general },
+      { heading: P.sourcesHeading, rows: sources },
+      ...(picked.length > 0 ? [{ heading: fmt(P.pickedHeading, { n: String(this.picked.length) }), rows: picked }] : []),
+      { rows: tail },
+    ];
   }
 }

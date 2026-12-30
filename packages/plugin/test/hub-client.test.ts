@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { SEED_REGISTRY } from "../src/core.js";
-import { HubClientError, hubClient, type FetchLike } from "../src/hub-client.js";
+import { HubClientError, hubClient, vaultClosed, type FetchLike } from "../src/hub-client.js";
 
 const okBody = JSON.stringify({ add: [], retract: [], proposals: [], held: [] });
 
@@ -90,7 +90,8 @@ describe("워크스페이스 문맥 (ISSUE-365)", () => {
     const { calls, fetchFn } = captureFetch(200, JSON.stringify({ title: "t", md: "m" }));
     const hub = hubClient("https://hub.test", async () => "tok", fetchFn, () => "org-1");
     await hub.extractIncremental({ registry: SEED_REGISTRY, changes: [], context: [] });
-    await hub.synthesize({ sourceId: "s", nodes: [], edges: [{ s: "a", v: "연관", o: "b" }] } as never);
+    await hub.synthesize({ sourceId: "s", nodes: [], edges: [{ s: "a", v: "연관", o: "b" }] } as never, "en");
+    expect(body(calls[1]!).lang).toBe("en"); // 정리된 노트의 언어 (ISSUE-2063)
     expect(body(calls[0]!).orgId).toBe("org-1");
     expect(body(calls[1]!).orgId).toBe("org-1");
   });
@@ -131,6 +132,14 @@ describe("워크스페이스 문맥 (ISSUE-365)", () => {
     expect(calls[0]!.init.body).toBeUndefined();
     // vaultSource(#495) 는 설정 탭 사용 조건 표시 재료 — 부재는 false 로 접힌다(아래 구세대 응답).
     expect(orgs).toEqual([{ orgId: "org-1", name: "모아요", role: "owner", vaultSource: true }]);
+  });
+
+  it("vaultClosed — 허용하지 않은 워크스페이스만 막고, 목록을 못 읽으면 막지 않는다", async () => {
+    const orgs = [{ orgId: "off", name: "a", role: "member", vaultSource: false }, { orgId: "on", name: "b", role: "member", vaultSource: true }];
+    const hub = { listWorkspaces: async () => orgs };
+    expect(await vaultClosed(hub, "off")).toBe(true);
+    expect(await vaultClosed(hub, "on")).toBe(false);
+    expect(await vaultClosed({ listWorkspaces: async () => { throw new Error("offline"); } }, "off")).toBe(false);
   });
 });
 
@@ -227,7 +236,7 @@ describe("동기화 집행 (ISSUE-372 — 출고 표면)", () => {
           JSON.stringify({ written: {}, newMappings: [], syncedLocalIds: [], removedLocalIds: [], failure: null }),
       };
     });
-    const input = { registry: { verbs: [] }, delta: { nodes: [], edges: [], removals: [] }, mapping: {} };
+    const input = { registry: SEED_REGISTRY, delta: { nodes: [], edges: [], removals: [] }, mapping: {} };
     const out = await hub.projectTo("notion", input);
     expect(calls[0]?.url).toBe("https://hub.test/v1/project/notion");
     expect(calls[0]?.body).toEqual(input);

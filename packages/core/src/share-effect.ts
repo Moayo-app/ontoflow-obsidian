@@ -20,7 +20,7 @@ function rows(store: GraphStore, sql: string): Record<string, unknown>[] {
   const stmt = store.db.prepare(sql);
   try {
     const out: Record<string, unknown>[] = [];
-    while (stmt.step()) out.push(stmt.getAsObject() as Record<string, unknown>);
+    while (stmt.step()) out.push(stmt.getAsObject());
     return out;
   } finally {
     stmt.free();

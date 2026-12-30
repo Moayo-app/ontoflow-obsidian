@@ -5,11 +5,14 @@ import type {
   PeekedInboxNote,
   ContextEdge,
   SynthesisInput,
+  SynthesisLang,
   SynthesisNote,
   IncrementalChange,
+  NotionDelta,
   NormalizationDictionary,
   PipelineIncrementalResponse,
   PipelineReindexResponse,
+  PostgresDelta,
   ProblemCode,
   Registry,
   ReindexNote,
@@ -107,9 +110,16 @@ export interface ProjectionWire {
   failure: unknown;
 }
 
+/** 동기화 한 번에 싣는 것 — 델타의 꼴은 목적지마다 다르다. */
+export interface ProjectionCall<Delta> {
+  registry: Registry;
+  delta: Delta;
+  mapping: Record<string, string>;
+}
+
 export interface HubClient extends Extractor {
   /** 합성 판정 (#59) — 소스 부분 그래프 → 정리 노트 (파일 자리 쓰기는 호출자 몫). */
-  synthesize(input: SynthesisInput): Promise<SynthesisNote>;
+  synthesize(input: SynthesisInput, lang: SynthesisLang): Promise<SynthesisNote>;
   /** 합성 API 출고 (#56·#57 쓰기 경로) — 마커는 허브가 목적지 메타로 입힌다. */
   synthesizeTo(dest: "onenote" | "evernote" | "confluence", title: string, md: string): Promise<void>;
   /** PG 정본 (#63) — 적재·반영: 자격증명은 금고의 postgres 꼴, 내용은 사용자 PG 에만 산다. */
@@ -136,8 +146,10 @@ export interface HubClient extends Extractor {
    */
   /** 인증 핑 (ISSUE-372) — 주소·토큰이 실제로 서는지 한 번의 GET 으로 확인한다(부수효과 0). */
   ping(): Promise<void>;
-  /** 동기화 집행 (ISSUE-372 — 출고 표면) — 델타·매핑을 싣고 허브 판정 결과를 받는다. 크레딧 비소비(내보내기). */
-  projectTo(dest: "notion" | "postgres", input: unknown): Promise<ProjectionWire>;
+  /** 동기화 집행 (ISSUE-372 — 출고 표면) — 델타·매핑을 싣고 허브 판정 결과를 받는다. 크레딧 비소비(내보내기).
+   * 목적지와 델타를 타입으로 묶는다 (ISSUE-2101) — 입력이 `unknown` 이던 동안 PostgreSQL 로 Notion 델타가 나갔다. */
+  projectTo(dest: "notion", input: ProjectionCall<NotionDelta>): Promise<ProjectionWire>;
+  projectTo(dest: "postgres", input: ProjectionCall<PostgresDelta>): Promise<ProjectionWire>;
   /**
    * 연결된 수집 소스 — kinds 는 종전 그대로, github 닻 목록(ISSUE-482)이 곁에 실린다.
    * canonical 은 정본 모드 신고다 (ISSUE-940) — 허브가 로컬(SQLite) 정본 계정을 개인 문맥 자동
@@ -211,7 +223,7 @@ export function hubClient(
   return {
     extractIncremental: (c) => post<PipelineIncrementalResponse>("/v1/extract/incremental", billed({ ...c })),
     extractReindex: (c) => post<PipelineReindexResponse>("/v1/extract/reindex", billed({ ...c })),
-    synthesize: (input) => post<SynthesisNote>("/v1/synthesize", billed({ input })),
+    synthesize: (input, lang) => post<SynthesisNote>("/v1/synthesize", billed({ input, lang })),
     synthesizeTo: async (dest, title, md) => {
       await post(`/v1/synthesize/${dest}`, billed({ title, md }));
     },
@@ -226,7 +238,7 @@ export function hubClient(
     ping: async () => {
       await call("GET", "/v1/account");
     },
-    projectTo: (dest, input) => post<ProjectionWire>(`/v1/project/${dest}`, input),
+    projectTo: (dest: string, input: ProjectionCall<unknown>) => post<ProjectionWire>(`/v1/project/${dest}`, input),
     ingestSources: async (canonical) => {
       const doc = await post<{ kinds?: unknown; github?: { anchors?: unknown; primary?: unknown }; indexRuns?: unknown }>(
         "/v1/ingest/sources",
@@ -255,4 +267,10 @@ export function hubClient(
       }));
     },
   };
+}
+
+/** 이 워크스페이스가 vault 노트를 받지 않는가 (ISSUE-2060) — 물어보지 못했으면 막지 않는다: 저장의 문은 허브에 있다. */
+export async function vaultClosed(hub: Pick<HubClient, "listWorkspaces">, workspaceId: string | null): Promise<boolean> {
+  const orgs = await hub.listWorkspaces().catch(() => []);
+  return orgs.some((o) => o.orgId === workspaceId && !o.vaultSource);
 }

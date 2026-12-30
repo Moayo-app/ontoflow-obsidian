@@ -7,7 +7,7 @@
 import type { ProblemCode } from "./problem-code.js";
 import initSqlJs, { type Database, type SqlJsStatic } from "sql.js";
 import { isDocumentNotePath, isTrackerNotePath, isUnshareableNotePath } from "./tracker-paths.js";
-import { FALLBACK_VERB_ID, SEED_REGISTRY, serializeRegistry, storableVerbs, verbEnum, type Registry } from "./registry.js";
+import { FALLBACK_VERB_ID, SEED_REGISTRY, serializeRegistry, storableVerbs, type Registry } from "./registry.js";
 
 export const ONTOFLOW_DIR = ".ontoflow";
 export const DB_FILE = "graph.sqlite";

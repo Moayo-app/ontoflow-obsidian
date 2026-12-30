@@ -50,7 +50,7 @@ export function parseNodeProps(text: string | null | undefined): NodeProps {
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
   const out: NodeProps = {};
-  for (const key of Object.keys(raw as Record<string, unknown>).sort()) {
+  for (const key of Object.keys(raw).sort()) {
     if (key === "") continue;
     const value = (raw as Record<string, unknown>)[key];
     if (isScalar(value)) out[key] = value;
