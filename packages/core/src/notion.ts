@@ -6,7 +6,7 @@
 // 고정 매핑 (이슈 비범위 — 커스터마이즈·템플릿 없음): 대상 페이지 아래 노드 DB·엣지 DB 둘.
 // 노드 → 노드 DB 의 행 페이지, 엣지 → 엣지 DB 의 행 + s·o Relation 속성. DB 보장·HTTP 는
 // NotionClient 어댑터 몫이고, 이 모듈은 판정(멱등·재개·보류)만 든다.
-import { superclassByVerb, type Registry } from "./registry.js";
+import type { Registry } from "./registry.js";
 import {
   edgeLocalId,
   nodeLocalId,
@@ -102,7 +102,7 @@ export function computeNotionDelta(
   registry: Registry,
   mapping: Record<string, string>,
 ): NotionDelta {
-  const superclass = superclassByVerb(registry);
+  const superclass = new Map(registry.verbs.map((v) => [v.id, v.superclass as string]));
 
   const nodes = allRows(store, "SELECT id, name, kind FROM nodes ORDER BY name").map(
     (r): NodePayload => ({
@@ -208,7 +208,7 @@ function classify(e: unknown): Classified {
 }
 
 function validateInput(input: NotionProjectionInput): void {
-  const verbs = superclassByVerb(input.registry);
+  const verbs = new Set(input.registry.verbs.map((v) => v.id));
   const unknown = [
     ...new Set(input.delta.edges.filter((e) => !verbs.has(e.verb)).map((e) => e.verb)),
   ];

@@ -46,7 +46,6 @@ export const SERVER_PROBLEMS_EN: Readonly<Record<string, string>> = {
   "request-too-large": "That is too much to send at once. Please split it into smaller parts.",
   "work-overlap": "Another change to the same data is still running. Please try again in a moment.",
   "save-conflict": "Another change was saved first. Reload and try again.",
-  "sync-plugin-outdated": "This version of the Obsidian plugin can't sync to PostgreSQL. Update the plugin, then run the sync again.",
   "server-shutting-down": "New connections are closed for the moment. Please try again later.",
   "consent-source": "Importing needs your consent to the updated sensitive-data terms first. You can agree in the OntoFlow console.",
   "consent-synthesis": "Organized notes are made by AI, so they need your sensitive-data consent first. You can agree in the OntoFlow console.",

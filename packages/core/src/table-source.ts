@@ -19,7 +19,6 @@
 //    OOXML zip 이다. 두 번째 zip 파서를 만들지 않는 것이 그 export 의 이유였다.
 import { openZip } from "./doc-text.js";
 import { sourceFormatOf } from "./formats.js";
-import { eraseUniqueIdCells } from "./unique-ids.js";
 
 /** 한 장의 표 — 셀은 **사람이 본 꼴의 문자열**이다(날짜는 ISO, 수는 그대로). */
 export interface TableSheet {
@@ -34,13 +33,11 @@ export interface TableDoc {
 /**
  * 표 파일 → 시트들. xlsx 는 zip+XML, csv·tsv 는 글자다. 던진다 — 표는 **한 장을 고르고
  * 미리 보는** 흐름이라(폴더 수백 장과 다르다) 실패를 삼키면 사용자가 까닭을 못 본다.
- * 고유식별정보는 여기서 지운다(ISSUE-2080) — 콘솔 올리기와 소스 가져오기가 함께 지나는 자리다.
  */
 export async function readTable(name: string, bytes: Uint8Array): Promise<TableDoc> {
   if (sourceFormatOf(name) !== "sheet") throw new Error("표 파일이 아닙니다 (xlsx·csv·tsv).");
   const ext = (name.split(".").pop() ?? "").toLowerCase();
-  const doc = ext === "xlsx" ? await readXlsx(bytes) : { sheets: [{ name: stripTableExt(name), rows: readSeparated(decodeTableText(bytes)) }] };
-  return { sheets: doc.sheets.map((s) => ({ name: s.name, rows: eraseUniqueIdCells(s.rows) })) };
+  return ext === "xlsx" ? readXlsx(bytes) : { sheets: [{ name: stripTableExt(name), rows: readSeparated(decodeTableText(bytes)) }] };
 }
 
 /** 파일 이름에서 표 확장자만 뗀다 — 시트 이름의 기본값 자리(csv 는 시트 이름이 없다). */

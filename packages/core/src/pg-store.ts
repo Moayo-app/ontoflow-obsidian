@@ -27,8 +27,6 @@ import type { SharedRows } from "./shared-rows.js";
 import type { ProblemKey } from "./problem-code.js";
 import { sameDecision, shownDecisions, type NoteDecision, type NoteDecisionRow } from "./note-decisions.js";
 import { CLEARED_STAT, noteName } from "./collect.js";
-import { isContactShaped } from "./hub.js";
-import { eraseUniqueIds, hasUniqueId } from "./unique-ids.js";
 import type { NodeHit } from "./node-props.js";
 import {
   clampHops,
@@ -45,10 +43,9 @@ import {
 } from "./graph-path.js";
 import { SHARE_MARK_PREFIX, shareMarksOf, shareTitlesOf, type ShareMark } from "./share-marks.js";
 import { parseNodeProps } from "./node-props.js";
-import { CONTRACT_RULES, contractVerdict } from "./contract-verdict.js";
 import { pathEvidenceSql } from "./path-name.js";
 import { isIdentifierPrefixVariant, isRootVariant, isSpellingVariant, spellingKeyOf, titleStrippedOf } from "./normalize.js";
-import { FALLBACK_VERB_ID, FALLBACK_VERB_RAWS, parseRegistry, serializeRegistry, SEED_REGISTRY, SYSTEM_META_VERBS, systemVerbForRaw, verbForRaw, verbLemma, type Registry } from "./registry.js";
+import { FALLBACK_VERB_ID, FALLBACK_VERB_RAWS, parseRegistry, serializeRegistry, SEED_REGISTRY, SYSTEM_META_VERBS, verbLemma, type Registry } from "./registry.js";
 import { findContradictions, OPPOSING_VERBS } from "./resurface.js";
 import { idFloorAt, ulid, openWorkingStore, type FileIo, type GraphStore } from "./store.js";
 
@@ -419,18 +416,6 @@ function ddl(schema: string): PgStatement[] {
     // 메모로 남길 것인가 (ISSUE-1369) — `InboxMemo` JSON. NULL 이면 남기지 않는다(콘솔 올리기 · 옛 행 · 스위치 꺼짐).
     { sql: `ALTER TABLE ${s}.canonical_inbox ADD COLUMN IF NOT EXISTS memo TEXT` },
     memoTable(s),
-    {
-      // 연결한 계정에서 확인한 회원 본인의 이름 (ISSUE-2080) — 외부 AI 읽기가 다른 사람의 이름을 가릴 때 본인만 남긴다.
-      // 여기 없으면 가린다. 덤프 밖이다 (TABLES 비포함 — 다음 가져오기가 다시 적는다).
-      sql: `CREATE TABLE IF NOT EXISTS ${s}.hub_viewer_names(name TEXT PRIMARY KEY)`,
-    },
-    {
-      // 계약 문서 판정 (ISSUE-2086) — 외부 AI 읽기가 가릴 노트다. `rules` 가 옛 판이거나 행이 없으면 외부 AI 에 답하기 전에 다시 판정한다.
-      // `place` 는 관리자가 정한 자리(JSON 배열), 모르면 NULL. note 가 빈 행은 「가져온 글의 사본을 다 보았다」는 표다.
-      // `hit` 이 합친 판정이다. `said` 는 모델의 답(1 · 0), `seen` 은 그때 읽은 글의 지문 — 읽지 않았으면 둘 다 NULL 이다.
-      sql: `CREATE TABLE IF NOT EXISTS ${s}.hub_contract_notes(
-        note TEXT PRIMARY KEY, hit INTEGER NOT NULL, rules TEXT NOT NULL, place TEXT, seen TEXT, said INTEGER)`,
-    },
     ...noteDecisionTables(s),
     {
       // 허브 구동 당김 장부 (ISSUE-494) — 플러그인의 sources.json 과 같은 몫(증분 커서 + 본문
@@ -547,8 +532,6 @@ export const SEAT_EXPORT_TABLES = [
   "canonical_inbox",
   "hub_pull_state",
   "hub_table_choices",
-  "hub_viewer_names",
-  "hub_contract_notes",
   "canonical_decisions",
   "canonical_note_decisions",
   "canonical_note_decision_removals",
@@ -1087,8 +1070,8 @@ export async function pushInbox(
   now: string,
 ): Promise<{ id: string }> {
   assertCanonicalSchema(schema);
-  const md = eraseUniqueIds(note.md);
-  if (note.title.trim().length === 0 || md.trim().length === 0) {
+  const title = note.title.trim();
+  if (title.length === 0 || note.md.trim().length === 0) {
     throw new PgStoreError(422, ["캡처의 제목·본문이 비어 있다"]);
   }
   // 본문 상한 (보안 리뷰 P6 ③) — 「캡처(수신함)는 행이 작아 [저장 용량] 문 밖이다」(server.ts
@@ -1101,13 +1084,12 @@ export async function pushInbox(
       `캡처 본문이 ${String(INBOX_MD_CHARS_CAP)}자를 넘는다 — 나눠서 보내라 (현재 ${String(note.md.length)}자)`,
     ]);
   }
-  const title = eraseUniqueIds(note.title).trim() || "무제"; // 제목이 번호뿐이었으면 남는 글이 없다 (ISSUE-2080)
   const id = crypto.randomUUID();
   await session.transact([
     ...ddl(schema), // 멱등 — 첫 캡처가 적재(탄생)보다 먼저 올 수 있다
     {
       sql: `INSERT INTO ${schema}.canonical_inbox(id, title, md, captured_at, memo) VALUES ($1,$2,$3,$4,$5)`,
-      params: [id, title.slice(0, 200), md, now, note.memo === undefined ? null : JSON.stringify(note.memo)],
+      params: [id, title.slice(0, 200), note.md, now, note.memo === undefined ? null : JSON.stringify(note.memo)],
     },
   ]);
   return { id };
@@ -1380,16 +1362,10 @@ export async function saveNoteDecisions(
 }
 
 /** 읽을 곳을 건 키는 출처 노트가 그 안인 행만 본다 (ISSUE-1311 과 같은 판정). */
-export async function loadNoteDecisionsPg(
-  session: PgCanonicalSession,
-  schema: string,
-  scope: ReadScope | null = null,
-  closed: ClosedNotes | null = null,
-): Promise<NoteDecisionRow[]> {
+export async function loadNoteDecisionsPg(session: PgCanonicalSession, schema: string, scope: ReadScope | null = null): Promise<NoteDecisionRow[]> {
   assertCanonicalSchema(schema);
   await session.transact(ddl(schema));
-  const only = [...(scope === null ? [] : [noteInScope(scope, "note")]), ...(closed === null ? [] : [`note NOT IN (${closedNotesSql(schema, closed)})`])];
-  const where = only.length === 0 ? "" : ` WHERE ${only.join(" AND ")}`;
+  const where = scope === null ? "" : ` WHERE ${noteInScope(scope, "note")}`;
   const rows = await session.query(`SELECT note, hash, items FROM ${schema}.canonical_note_decisions${where} ORDER BY note`);
   const removed = new Map<string, NoteDecision[]>();
   for (const r of await session.query(
@@ -3232,15 +3208,12 @@ export async function rootVariantsPg(
   session: PgCanonicalSession,
   schema: string,
   namesIn: readonly string[],
-  people: HiddenPeople | null = null,
-  closed: ClosedNotes | null = null,
 ): Promise<Map<string, RootVariantName[]>> {
   assertCanonicalSchema(schema);
   const names = [...new Set(namesIn)].filter((n) => titleStrippedOf(n).length >= 2).slice(0, ROOT_VARIANT_NAMES_MAX);
   const out = new Map<string, RootVariantName[]>();
   if (names.length === 0) return out;
   const s = schema;
-  const shown = readTables(s, null, people, closed); // 관계 수도 보이는 것만 센다
   const b = binder();
   // `titleStrippedOf` 의 SQL 짝 — 느슨한 거름이고 판정은 아래 isMergeableVariant 다.
   const bare = [..." 『』「」《》〈〉"].reduce((sql, ch) => `replace(${sql}, '${ch}', '')`, "lower(n.name)");
@@ -3251,14 +3224,14 @@ export async function rootVariantsPg(
     .join(" UNION ALL ");
   const rows = (await session.query(
     `WITH asked AS (${asked}),
-       bared AS MATERIALIZED (SELECT n.id, n.name, ${bare} AS bare FROM ${shown.nodes} n),
+       bared AS MATERIALIZED (SELECT n.id, n.name, ${bare} AS bare FROM ${s}.canonical_nodes n),
        hit AS (
          SELECT q.name AS asked, n.id, n.name FROM asked q JOIN bared n
            ON n.name <> q.name AND length(n.bare) >= 2
           AND (replace(n.bare, q.bare, '') <> n.bare OR replace(q.bare, n.bare, '') <> q.bare OR ${keyed("n.bare")} = q.skey)
          WHERE NOT EXISTS (SELECT 1 FROM ${s}.canonical_distinctions d
            WHERE (d.a = q.name AND d.b = n.name) OR (d.a = n.name AND d.b = q.name))),
-       ends AS (SELECT se.s AS id FROM ${shown.edges} se UNION ALL SELECT oe.o FROM ${shown.edges} oe WHERE oe.o <> oe.s),
+       ends AS (SELECT s AS id FROM ${s}.canonical_edges UNION ALL SELECT o FROM ${s}.canonical_edges WHERE o <> s),
        deg AS (SELECT id, COUNT(*) AS c FROM ends WHERE id IN (SELECT id FROM hit) GROUP BY id),
        ranked AS (
          SELECT h.asked, h.name, CAST(COALESCE(g.c, 0) AS INTEGER) AS degree,
@@ -3283,8 +3256,6 @@ export async function applyChatVerdictPg(
   verdict: ChatVerdict,
   now: string,
   scope: ReadScope | null = null,
-  people: HiddenPeople | null = null,
-  closed: ClosedNotes | null = null,
 ): Promise<ChatVerdictResult> {
   assertCanonicalSchema(schema);
   const refuse = (refusal: ChatRefusal, decisionId?: string): ChatVerdictResult => ({
@@ -3308,10 +3279,7 @@ export async function applyChatVerdictPg(
   if (used >= CHAT_DECISION_DAILY_MAX) return refuse("daily-limit");
 
   // 범위를 건 키 (ISSUE-1311) — 범위 밖은 「없다」와 같은 답이다. 이름 합치기는 범위 밖 관계까지 옮겨서 받지 않는다.
-  const outside = async (note: string | null | undefined): Promise<boolean> =>
-    (scope !== null && !noteVisible(scope, note ?? null)) || (await noteClosed(session, schema, closed, note));
-  const hidden = async (names: readonly string[]): Promise<boolean> =>
-    (people !== null && (await namesHiddenPerson(session, schema, people, names))) || (await namesOnlyClosed(session, schema, closed, names));
+  const closed = (note: string | null | undefined): boolean => scope !== null && !noteVisible(scope, note ?? null);
   if (verdict.action === "undo") {
     const own = (
       await session.query(
@@ -3319,8 +3287,7 @@ export async function applyChatVerdictPg(
         [verdict.decisionId],
       )
     )[0] as { kind: DecisionKind; head: string; doc: string } | undefined;
-    if (own === undefined || (await outside((JSON.parse(own.head) as DecisionHead).note))) return refuse("not-found");
-    if (await hidden(Object.values(JSON.parse(own.head) as Record<string, unknown>).filter((v) => typeof v === "string"))) return refuse("not-found");
+    if (own === undefined || closed((JSON.parse(own.head) as DecisionHead).note)) return refuse("not-found");
     // 정한 뒤에 공유했으면 되돌리기도 다른 멤버가 보는 것을 바꾼다.
     if (own.kind === "merge") {
       const { target } = JSON.parse(own.doc) as MergeDoc;
@@ -3339,8 +3306,7 @@ export async function applyChatVerdictPg(
     return { ok: true, decisionId: verdict.decisionId, kind: result.kind, head: result.head, undone: true, stale: result.stale };
   }
 
-  if (verdict.action === "merge" ? scope !== null : await outside(verdict.note)) return refuse("not-found");
-  if (await hidden(verdict.action === "merge" ? verdict.names : [verdict.s, verdict.o])) return refuse("not-found");
+  if (verdict.action === "merge" ? scope !== null : closed(verdict.note)) return refuse("not-found");
   if (verdict.action === "merge") return chatMerge(session, schema, verdict, now, rev, undone, refuse);
 
   const { note } = verdict;
@@ -3576,139 +3542,28 @@ function noteInScope(scope: ReadScope, col: string): string {
   return any.length === 0 ? "1 = 0" : `(${any.join(" OR ")})`;
 }
 
-/** 가릴 계약 문서 (ISSUE-2086) — 표시된 노트에서 관리자가 연 자리의 것을 뺀 나머지다. `open` 은 표의 `place` 값 그대로다. */
-export interface ClosedNotes {
-  open: readonly string[];
-}
-
-function closedNotesSql(schema: string, closed: ClosedNotes): string {
-  const open = closed.open.length === 0 ? "" : ` AND (cm.place IS NULL OR cm.place NOT IN (${closed.open.map(quoted).join(", ")}))`;
-  return `SELECT cm.note FROM ${schema}.hub_contract_notes cm WHERE cm.hit = 1${open}`;
-}
-
-/** 이 노트가 가려졌는가. */
-async function noteClosed(session: PgCanonicalSession, schema: string, closed: ClosedNotes | null, note: string | null | undefined): Promise<boolean> {
-  if (closed === null || note === null || note === undefined) return false;
-  return (await session.query(`SELECT 1 AS hit WHERE $1 IN (${closedNotesSql(schema, closed)})`, [note])).length > 0;
-}
-
-/** 이 이름들 가운데 가린 노트에서만 나온 것이 있는가 — 대화로 관계를 고치는 길이 읽기와 같은 답을 한다. */
-async function namesOnlyClosed(session: PgCanonicalSession, schema: string, closed: ClosedNotes | null, names: readonly string[]): Promise<boolean> {
-  if (closed === null || names.length === 0) return false;
-  const b = binder();
-  const list = (): string => names.map((n) => b.p(n.trim())).join(", ");
-  const found = `SELECT n.id FROM ${schema}.canonical_nodes n
-     WHERE n.name IN (${list()}) OR n.id IN (SELECT a.node_id FROM ${schema}.canonical_aliases a WHERE a.alias IN (${list()}))`;
-  const seen = readTables(schema, null, null, closed).nodes;
-  return (await session.query(`SELECT f.id FROM (${found}) f WHERE f.id NOT IN (SELECT v.id FROM ${seen} v) LIMIT 1`, b.params)).length > 0;
-}
-
-/** 가릴 사람을 찾는 열쇠 (ISSUE-2080) — 작성 · 담당 · 코멘트 줄이 관계로 설 때 쓰인 동사들이다. */
-export type HiddenPeople = readonly string[];
-
-/**
- * 개인 노트를 외부 AI 에 읽힐 때 가릴 사람을 정한다 (ISSUE-2080). 사용자가 그 줄을 다른 동사로 정했으면 그 동사,
- * 자동 관계를 껐으면 미분류 연관으로 서 있다.
- */
-export async function hiddenPeoplePg(session: PgCanonicalSession, schema: string): Promise<HiddenPeople> {
-  const registry = parseRegistry(await loadRegistryYmlFromPg(session, schema));
-  return [
-    ...new Set([
-      ...SYSTEM_META_VERBS.map((v) => v.id),
-      ...SYSTEM_META_VERBS.flatMap((v) => v.raws ?? []).map((raw) => (verbForRaw(registry, raw) ?? systemVerbForRaw(registry, raw))?.id ?? FALLBACK_VERB_ID),
-    ]),
-  ];
-}
-
-/** 가릴 사람의 노드 id — 가져온 글의 작성 · 담당 · 코멘트 줄에서 온 사람 가운데 본인이 아닌 사람. 본문에서 뽑은 지은이는 들지 않는다. */
-function hiddenPeopleSql(schema: string, verbs: HiddenPeople): string {
-  return `SELECT pe.o FROM ${schema}.canonical_edges pe
-    WHERE pe.origin = 'wikilink' AND replace(pe.src_note, ':/', '') <> pe.src_note AND pe.v IN (${verbs.map(quoted).join(", ")})
-      AND pe.o NOT IN (SELECT me.id FROM ${schema}.canonical_nodes me WHERE me.name IN (SELECT name FROM ${schema}.hub_viewer_names)
-        UNION SELECT ma.node_id FROM ${schema}.canonical_aliases ma WHERE ma.alias IN (SELECT name FROM ${schema}.hub_viewer_names))`;
-}
-
-/** 이 이름들 가운데 가린 사람이 있는가 — 대화로 관계를 고치는 길이 읽기와 같은 답을 한다. */
-async function namesHiddenPerson(session: PgCanonicalSession, schema: string, people: HiddenPeople, names: readonly string[]): Promise<boolean> {
-  if (names.length === 0) return false;
-  const b = binder();
-  const list = (): string => names.map((n) => b.p(n.trim())).join(", ");
-  const rows = await session.query(
-    `SELECT n.id FROM ${schema}.canonical_nodes n
-     WHERE (n.name IN (${list()}) OR n.id IN (SELECT a.node_id FROM ${schema}.canonical_aliases a WHERE a.alias IN (${list()})))
-       AND n.id IN (${hiddenPeopleSql(schema, people)}) LIMIT 1`,
-    b.params,
-  );
-  return rows.length > 0;
-}
-
-/** 확인한 본인 이름을 더한다 — 지우지 않는다(연결마다 이름이 다를 수 있다). */
-export async function addViewerNamesPg(session: PgCanonicalSession, schema: string, names: readonly string[]): Promise<void> {
-  assertCanonicalSchema(schema);
-  if (names.length === 0) return;
-  await session.transact([
-    ...ddl(schema),
-    ...names.map((name) => ({ sql: `INSERT INTO ${schema}.hub_viewer_names(name) VALUES ($1) ON CONFLICT (name) DO NOTHING`, params: [name] })),
-  ]);
-}
-
-/** 외부 AI 에 보내도 되는 근거 줄인가 (ISSUE-2080) — 연락처 · 고유식별정보가 든 줄은 어느 층이든, 가져온 글의 줄은 개인 층에서 빠진다. */
-export function excerptForExternalAi(excerpt: string | null, note: string | null, personal: boolean): string | null {
-  if (excerpt === null || isContactShaped(excerpt) || hasUniqueId(excerpt)) return null;
-  return personal && note !== null && note.includes(":/") && !note.startsWith("capture:/") ? null : excerpt;
-}
-
-type ReadTables = { edges: string; nodes: string; aliases: string };
-
-/** 가린 노트의 관계와, 그 노트에서만 나온 이름을 뺀다. 보이는 관계에도 선 이름은 남고 노트의 경로만 빠진다. */
-function withoutClosed(all: ReadTables, from: ReadTables, shut: string): ReadTables {
-  const edges = `(SELECT * FROM ${from.edges} ce WHERE ce.src_note IS NULL OR ce.src_note NOT IN (${shut}))`;
-  const touched = `SELECT tn.id FROM ${all.nodes} tn WHERE tn.path IN (${shut})
-      UNION SELECT te.s FROM ${all.edges} te WHERE te.src_note IN (${shut}) UNION SELECT te.o FROM ${all.edges} te WHERE te.src_note IN (${shut})`;
-  const shown = (id: string): string => `(${id} NOT IN (${touched}) OR EXISTS (SELECT 1 FROM ${edges} ke WHERE ke.s = ${id} OR ke.o = ${id}))`;
-  return {
-    edges,
-    nodes: `(SELECT cn.id, cn.name, cn.kind, CASE WHEN cn.path IN (${shut}) THEN NULL ELSE cn.path END AS path, cn.props
-      FROM ${from.nodes} cn WHERE ${shown("cn.id")})`,
-    aliases: `(SELECT * FROM ${from.aliases} ca WHERE ${shown("ca.node_id")})`,
-  };
-}
-
 /**
  * 읽기가 보는 표 셋 — 범위가 없으면 정본 표 그대로, 있으면 걸러진 표다. 읽기 질의는 표 이름을 여기서만 받는다.
  * 노드는 보이는 관계가 있을 때만 선다. 별칭 · 속성은 어느 노트에서 왔는지 기록이 없어 범위 안에서는 싣지 않는다.
  */
-function readTables(
-  schema: string,
-  scope: ReadScope | null,
-  people: HiddenPeople | null = null,
-  closed: ClosedNotes | null = null,
-): { edges: string; nodes: string; aliases: string } {
-  const all = { edges: `${schema}.canonical_edges`, nodes: `${schema}.canonical_nodes`, aliases: `${schema}.canonical_aliases` };
-  const hidden = people === null ? "" : hiddenPeopleSql(schema, people);
-  const named =
-    people === null
-      ? all
-      : {
-          edges: `(SELECT * FROM ${all.edges} WHERE s NOT IN (${hidden}) AND o NOT IN (${hidden}))`,
-          nodes: `(SELECT * FROM ${all.nodes} WHERE id NOT IN (${hidden}))`,
-          aliases: `(SELECT * FROM ${all.aliases} WHERE node_id NOT IN (${hidden}))`,
-        };
-  const { edges, nodes, aliases } = closed === null ? named : withoutClosed(all, named, closedNotesSql(schema, closed));
+function readTables(schema: string, scope: ReadScope | null): { edges: string; nodes: string; aliases: string } {
+  const edges = `${schema}.canonical_edges`;
+  const nodes = `${schema}.canonical_nodes`;
+  const aliases = `${schema}.canonical_aliases`;
   if (scope === null) return { edges, nodes, aliases };
   return {
-    edges: `(SELECT * FROM ${edges} se WHERE ${noteInScope(scope, "src_note")})`,
+    edges: `(SELECT * FROM ${edges} WHERE ${noteInScope(scope, "src_note")})`,
     nodes: `(SELECT vn.id, vn.name, vn.kind, CASE WHEN ${noteInScope(scope, "vn.path")} THEN vn.path ELSE NULL END AS path, CAST('{}' AS TEXT) AS props
       FROM ${nodes} vn WHERE EXISTS (SELECT 1 FROM ${edges} ve WHERE (ve.s = vn.id OR ve.o = vn.id) AND ${noteInScope(scope, "ve.src_note")}))`,
-    aliases: `(SELECT node_id, alias FROM ${aliases} sa WHERE 1 = 0)`,
+    aliases: `(SELECT node_id, alias FROM ${aliases} WHERE 1 = 0)`,
   };
 }
 
 /** 보이는 관계에 쓰인 동사 — 사용자가 더한 동사 이름은 노트에서 온 말이라 범위 안의 것만 내보낸다. */
-export async function listVisibleVerbsPg(session: PgCanonicalSession, schema: string, scope: ReadScope | null, closed: ClosedNotes | null = null): Promise<ReadonlySet<string>> {
+export async function listVisibleVerbsPg(session: PgCanonicalSession, schema: string, scope: ReadScope): Promise<ReadonlySet<string>> {
   assertCanonicalSchema(schema);
   await ensureCanonicalSchema(session, schema);
-  const rows = await session.query(`SELECT DISTINCT e.v FROM ${readTables(schema, scope, null, closed).edges} e`);
+  const rows = await session.query(`SELECT DISTINCT e.v FROM ${readTables(schema, scope).edges} e`);
   return new Set(rows.map((r) => String(r.v)));
 }
 
@@ -3718,186 +3573,6 @@ export async function listEdgeNotesPg(session: PgCanonicalSession, schema: strin
   await ensureCanonicalSchema(session, schema);
   const rows = await session.query(`SELECT DISTINCT src_note FROM ${schema}.canonical_edges WHERE src_note IS NOT NULL`);
   return rows.map((r) => String(r.src_note));
-}
-
-// ---- 계약 문서 판정의 자리 (ISSUE-2086) — 무엇이 계약 문서인지는 contract-notes.ts, 언제 판정하는지는 허브가 정한다 ----
-
-export interface ContractMark {
-  note: string;
-  /** 규칙의 판정. */
-  hit: boolean;
-  /** 지금 글의 지문(`contractTextMark`) — 글을 모르면 없다. */
-  mark?: string;
-  /** 관리자가 정한 자리 — 원자 목록의 JSON. 모르면 null 이고, 그 노트는 어느 자리를 열어도 가려진다. */
-  place: string | null;
-}
-
-/** 아직 남아 있는 노트 — 관계나 경로, 메모로 서 있다. */
-const standingNotesSql = (schema: string): string =>
-  `SELECT src_note AS note FROM ${schema}.canonical_edges WHERE src_note <> ''
-   UNION SELECT path FROM ${schema}.canonical_nodes WHERE path <> ''
-   UNION SELECT note FROM ${schema}.canonical_memos`;
-
-/** 다 보았다는 표 — `ContractMark` 의 note 가 될 수 없는 빈 이름이다. */
-const CONTRACT_SWEPT = "";
-
-interface ContractRow {
-  hit: number;
-  rules: string;
-  place: string | null;
-  seen: string | null;
-  said: number | null;
-}
-
-async function contractRows(session: PgCanonicalSession, schema: string): Promise<Map<string, ContractRow>> {
-  const rows = await session.query(`SELECT note, hit, rules, place, seen, said FROM ${schema}.hub_contract_notes`);
-  return new Map(
-    rows.map((r) => [
-      String(r.note),
-      { hit: Number(r.hit), rules: String(r.rules), place: (r.place ?? null) as string | null, seen: (r.seen ?? null) as string | null, said: r.said === null ? null : Number(r.said) },
-    ]),
-  );
-}
-
-/** 달라진 행만 쓰는 문장. */
-function contractWrites(schema: string, had: ReadonlyMap<string, ContractRow>, wanted: ReadonlyMap<string, ContractRow>): PgStatement[] {
-  const cells = (r: ContractRow): unknown[] => [r.hit, r.rules, r.place, r.seen, r.said];
-  const changed = [...wanted].filter(([note, r]) => !had.has(note) || JSON.stringify(cells(had.get(note)!)) !== JSON.stringify(cells(r)));
-  const statements: PgStatement[] = [];
-  for (let i = 0; i < changed.length; i += 200) {
-    const b = binder();
-    const rows = changed
-      .slice(i, i + 200)
-      .map(([note, r]) => `(${b.p(note)}, ${String(r.hit)}, ${b.p(r.rules)}, ${b.p(r.place)}, ${b.p(r.seen)}, ${r.said === null ? "CAST(NULL AS INTEGER)" : String(r.said)})`);
-    statements.push({
-      sql: `INSERT INTO ${schema}.hub_contract_notes(note, hit, rules, place, seen, said) VALUES ${rows.join(", ")}
-        ON CONFLICT (note) DO UPDATE SET hit = EXCLUDED.hit, rules = EXCLUDED.rules, place = EXCLUDED.place, seen = EXCLUDED.seen, said = EXCLUDED.said`,
-      params: b.params,
-    });
-  }
-  return statements;
-}
-
-/**
- * 규칙의 판정을 적는다. 모델이 읽은 답은 글이 그대로일 때만 함께 쓴다 — 글이 바뀌었으면, 맞다던 것은 다시 읽을 때까지 두고 아니라던 것은 버린다.
- * `swept` 는 `marks` 가 가져온 글의 사본 전부라는 뜻이다: 그렇게 적고, 사라진 노트의 판정을 지운다.
- */
-export async function saveContractMarksPg(session: PgCanonicalSession, schema: string, marks: readonly ContractMark[], swept: boolean): Promise<void> {
-  assertCanonicalSchema(schema);
-  await ensureCanonicalSchema(session, schema);
-  const had = await contractRows(session, schema);
-  const wanted = new Map<string, ContractRow>();
-  for (const m of marks) {
-    const old = had.get(m.note);
-    const keep = old !== undefined && old.said !== null && (m.mark === undefined || m.mark === old.seen || old.said === 1);
-    const said = keep ? old.said : null;
-    wanted.set(m.note, {
-      hit: contractVerdict(m.hit, said === null ? null : said === 1) ? 1 : 0,
-      rules: CONTRACT_RULES,
-      place: m.place,
-      seen: keep ? old.seen : null,
-      said,
-    });
-  }
-  if (swept) wanted.set(CONTRACT_SWEPT, { hit: 0, rules: CONTRACT_RULES, place: null, seen: null, said: null });
-  const statements = contractWrites(schema, had, wanted);
-  if (swept && [...had.keys()].some((note) => !wanted.has(note))) {
-    const b = binder();
-    const kept = [...wanted.keys()].map((n) => b.p(n));
-    // 이번에 본 것이 자리표 상한을 넘으면 다음에 지운다.
-    if (kept.length < 30_000) {
-      statements.push({ sql: `DELETE FROM ${schema}.hub_contract_notes WHERE note NOT IN (${kept.join(", ")}) AND note NOT IN (${standingNotesSql(schema)})`, params: b.params });
-    }
-  }
-  if (statements.length > 0) await session.transact(statements);
-}
-
-/** 모델이 이미 읽은 글의 지문. */
-export async function contractSeenPg(session: PgCanonicalSession, schema: string): Promise<ReadonlyMap<string, string>> {
-  assertCanonicalSchema(schema);
-  await ensureCanonicalSchema(session, schema);
-  return new Map([...(await contractRows(session, schema))].flatMap(([note, r]) => (r.seen === null ? [] : [[note, r.seen] as const])));
-}
-
-/** 모델이 읽은 답을 적는다. `rule` 은 같은 글을 규칙으로 본 것이다. */
-export async function saveContractReadsPg(session: PgCanonicalSession, schema: string, reads: readonly { note: string; mark: string; said: boolean; rule: boolean }[]): Promise<void> {
-  if (reads.length === 0) return;
-  assertCanonicalSchema(schema);
-  await ensureCanonicalSchema(session, schema);
-  const had = await contractRows(session, schema);
-  const wanted = new Map<string, ContractRow>();
-  for (const r of reads) {
-    wanted.set(r.note, {
-      hit: contractVerdict(r.rule, r.said) ? 1 : 0,
-      rules: CONTRACT_RULES,
-      place: had.get(r.note)?.place ?? null,
-      seen: r.mark,
-      said: r.said ? 1 : 0,
-    });
-  }
-  const statements = contractWrites(schema, had, wanted);
-  if (statements.length > 0) await session.transact(statements);
-}
-
-export interface UnjudgedNote {
-  note: string;
-  excerpts: string;
-  /** 옛 판이 맞다고 보았는가, 그때의 자리. */
-  wasHit: boolean;
-  place: string | null;
-}
-
-/** 아직 판정하지 않은 노트와 그 근거 줄. `swept` 가 거짓이면 가져온 글의 사본도 아직 다 보지 않았다. */
-export async function unjudgedNotesPg(session: PgCanonicalSession, schema: string): Promise<{ swept: boolean; notes: UnjudgedNote[] }> {
-  assertCanonicalSchema(schema);
-  await ensureCanonicalSchema(session, schema);
-  const judged = `SELECT cm.note FROM ${schema}.hub_contract_notes cm WHERE cm.rules = $1`;
-  const [rows, lines, sweep] = await Promise.all([
-    session.query(
-      `SELECT x.note, old.hit AS old_hit, old.place AS old_place
-       FROM (${standingNotesSql(schema)}) x LEFT JOIN ${schema}.hub_contract_notes old ON old.note = x.note
-       WHERE x.note NOT IN (${judged})`,
-      [CONTRACT_RULES],
-    ),
-    session.query(`SELECT DISTINCT e.src_note, e.excerpt FROM ${schema}.canonical_edges e WHERE e.excerpt <> '' AND e.src_note NOT IN (${judged})`, [CONTRACT_RULES]),
-    session.query(`${judged} AND cm.note = $2`, [CONTRACT_RULES, CONTRACT_SWEPT]),
-  ]);
-  const excerpts = new Map<string, string[]>();
-  for (const l of lines) excerpts.set(String(l.src_note), [...(excerpts.get(String(l.src_note)) ?? []), String(l.excerpt)]);
-  return {
-    swept: sweep.length > 0,
-    notes: rows.map((r) => ({
-      note: String(r.note),
-      excerpts: (excerpts.get(String(r.note)) ?? []).join("\n"),
-      wasHit: Number(r.old_hit ?? 0) === 1,
-      place: (r.old_place ?? null) as string | null,
-    })),
-  };
-}
-
-/** 표시된 노트들이 온 자리 — 없으면 가릴 것이 없다. */
-export async function contractPlacesPg(session: PgCanonicalSession, schema: string): Promise<(string | null)[]> {
-  assertCanonicalSchema(schema);
-  const rows = await session.query(`SELECT DISTINCT place FROM ${schema}.hub_contract_notes WHERE hit = 1`);
-  return rows.map((r) => (r.place === null ? null : String(r.place)));
-}
-
-/** 표시된 vault 노트에서 나온 관계의 id — 플러그인이 노트 이름을 바꿔 올리면 새 경로에도 표시를 잇는다. */
-export async function contractEdgesPg(session: PgCanonicalSession, schema: string): Promise<Map<string, string>> {
-  assertCanonicalSchema(schema);
-  await ensureCanonicalSchema(session, schema);
-  const rows = await session.query(
-    `SELECT e.id, e.src_note FROM ${schema}.canonical_edges e JOIN ${schema}.hub_contract_notes cm ON cm.note = e.src_note WHERE cm.hit = 1`,
-  );
-  return new Map(rows.map((r) => [String(r.id), String(r.src_note)]));
-}
-
-/** 표시된 노트와 그 자리 — 그래프나 메모에 아직 있는 것만이다. */
-export async function contractNotesPg(session: PgCanonicalSession, schema: string): Promise<{ note: string; place: string | null }[]> {
-  assertCanonicalSchema(schema);
-  await ensureCanonicalSchema(session, schema);
-  const rows = await session.query(`SELECT note, place FROM ${schema}.hub_contract_notes WHERE hit = 1 AND note IN (${standingNotesSql(schema)}) ORDER BY note`);
-  return rows.map((r) => ({ note: String(r.note), place: r.place === null ? null : String(r.place) }));
 }
 
 /**
@@ -3910,15 +3585,13 @@ export async function searchNodesPg(
   query: string,
   limit = 20,
   scope: ReadScope | null = null,
-  people: HiddenPeople | null = null,
-  closed: ClosedNotes | null = null,
 ): Promise<NodeHit[]> {
   assertCanonicalSchema(schema);
   const q = query.trim();
   // NUL 은 PostgreSQL 의 글자가 아니다 — 그런 이름은 있을 수 없으므로 묻지 않고 빈 결과다 (ISSUE-1871).
   if (q.length === 0 || q.includes("\0")) return [];
   await ensureCanonicalSchema(session, schema);
-  const t = readTables(schema, scope, people, closed);
+  const t = readTables(schema, scope);
   const like = `%${escapeLike(q)}%`;
   const b = binder();
   const rows = await session.query(
@@ -4095,12 +3768,10 @@ export async function loadNeighborhoodDump(
   schema: string,
   name: string,
   scope: ReadScope | null = null,
-  people: HiddenPeople | null = null,
-  closed: ClosedNotes | null = null,
 ): Promise<CanonicalDump> {
   assertCanonicalSchema(schema);
   await ensureCanonicalSchema(session, schema);
-  const t = readTables(schema, scope, people, closed);
+  const t = readTables(schema, scope);
   const h = await head(session, schema);
   const id = await nodeIdOf(session, t, name.trim());
   if (id === null) return partialDump(session, h, t, null, null);
@@ -4210,15 +3881,13 @@ export async function loadNoteSubgraphDump(
   schema: string,
   notePath: string,
   scope: ReadScope | null = null,
-  people: HiddenPeople | null = null,
-  closed: ClosedNotes | null = null,
 ): Promise<CanonicalDump> {
   assertCanonicalSchema(schema);
   await ensureCanonicalSchema(session, schema);
-  const t = readTables(schema, scope, people, closed);
+  const t = readTables(schema, scope);
   const E = t.edges;
   const h = await head(session, schema);
-  if ((scope !== null && !noteVisible(scope, notePath)) || (await noteClosed(session, schema, closed, notePath))) return partialDump(session, h, t, null, null);
+  if (scope !== null && !noteVisible(scope, notePath)) return partialDump(session, h, t, null, null);
   const node =
     ((await session.query(`SELECT id FROM ${t.nodes} n WHERE path = $1`, [notePath]))[0] as Row | undefined) ??
     ((await session.query(`SELECT id FROM ${t.nodes} n WHERE name = $1`, [noteName(notePath)]))[0] as
@@ -4249,12 +3918,10 @@ export async function pathsBetweenPg(
   b: string,
   opts: PathOptions = {},
   scope: ReadScope | null = null,
-  people: HiddenPeople | null = null,
-  closed: ClosedNotes | null = null,
 ): Promise<PathsBetween> {
   assertCanonicalSchema(schema);
   await ensureCanonicalSchema(session, schema);
-  const t = readTables(schema, scope, people, closed);
+  const t = readTables(schema, scope);
   const maxHops = clampHops(opts.maxHops);
   const find = async (name: string): Promise<{ id: string; name: string } | null> => {
     const q = name.trim();
@@ -4580,8 +4247,6 @@ export interface NoteTextAccess {
   sources: readonly { id: string; copiesOf: string }[];
   /** 범위를 건 AI 연결 키의 허용 목록. null 이면 제한이 없다. */
   scope: ReadScope | null;
-  /** 가릴 계약 문서 (ISSUE-2086). */
-  closed?: ClosedNotes | null;
 }
 
 const COMMENTS_FROM = "\n## 코멘트\n";
@@ -4593,10 +4258,6 @@ const FENCE = "LIMIT 1000000000 OFFSET 0";
 type Binder = ReturnType<typeof binder>;
 export type NoteTextRow = { note: string; at: unknown; body: string | null; exact?: number; total?: number };
 
-const textLimits = (schema: string, access: NoteTextAccess, col: string): string =>
-  (access.scope === null ? "" : `AND ${noteInScope(access.scope, col)} `) +
-  (access.closed === undefined || access.closed === null ? "" : `AND ${col} NOT IN (${closedNotesSql(schema, access.closed)})`);
-
 /** 읽어도 되는 가져온 글 — note · at(원본 수정 시각 ms) · body. `doc` 은 수집 상태 문서의 SQL 이다. */
 function noteCopies(schema: string, access: NoteTextAccess, b: Binder, doc: string): string {
   // 마지막 가져오기 뒤에 새로 받은 원문(`fresh` — ISSUE-2008)이 있으면 그것이 이긴다. 노트 경로는 소스 id 로 시작해 소스끼리 겹치지 않는다.
@@ -4604,7 +4265,7 @@ function noteCopies(schema: string, access: NoteTextAccess, b: Binder, doc: stri
   const nl = b.p("\n");
   const mark = b.p(COMMENTS_FROM);
   const raw = "(f.value ->> 'body')";
-  const scoped = textLimits(schema, access, "f.key");
+  const scoped = access.scope === null ? "" : `AND ${noteInScope(access.scope, "f.key")}`;
   const within = (files: string): string =>
     `FROM ${schema}.hub_pull_state p, json_each(CAST(${doc} AS json) -> 'sources') s, json_each(${files}) f WHERE p.id = 1 AND (${open})`;
   const text = `SELECT f.key AS note, CAST(f.value ->> 'mtime' AS DOUBLE PRECISION) AS at,
@@ -4619,7 +4280,7 @@ function noteCopies(schema: string, access: NoteTextAccess, b: Binder, doc: stri
 
 const chatMemos = (schema: string, access: NoteTextAccess, b: Binder): string =>
   `SELECT note, at, '# ' || title || ${b.p("\n\n")} || md AS body FROM ${schema}.canonical_memos
-    WHERE ${CHAT_MEMOS} ${textLimits(schema, access, "note")}`;
+    WHERE ${CHAT_MEMOS} ${access.scope === null ? "" : `AND ${noteInScope(access.scope, "note")}`}`;
 
 /**
  * JSON 글자값에는 PostgreSQL 의 글이 될 수 없는 것(NUL · 짝 없는 서로게이트)이 들 수 있고, 그런 글 하나가 검색 전체를 멈춘다. 그때만

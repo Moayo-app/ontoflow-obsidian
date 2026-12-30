@@ -6,7 +6,7 @@
 // 콘솔 내보내기(#618)가 서는 때 함께 판정한다: 같은 그래프를 Relate(Neo4j 임베디드)·Aura 로
 // 그대로 여는 길이고, 우리가 그 엔진을 돌리지 않으므로 상시 돌봄 외부 표면 +0 이다(텍스트 생성).
 // ⚠️ 후보 기록이지 집합 변경이 아니다 — 판정 ① 로 v1 집합은 무변이고 형식은 지금 둘이다.
-import { SYSTEM_META_VERBS, superclassByVerb, type Registry } from "./registry.js";
+import { SYSTEM_META_VERBS, type Registry } from "./registry.js";
 import { StoreError, type GraphStore } from "./store.js";
 
 // `of:` 네임스페이스 — 단일 상수 (이슈 AC5). ⭕ **확정** (ISSUE-1105 · Henry 2026-12-04): 옛 자리표시
@@ -95,7 +95,10 @@ function snapshot(store: GraphStore): { nodes: NodeRow[]; edges: EdgeRow[] } {
 
 // 정본과 등록부가 갈라졌다면(참조 동사 실종) 내보내기는 보고하고 선다 — 임의 보정 0.
 function superclassOf(registry: Registry, verbs: Set<string>): Map<string, string> {
-  const map = superclassByVerb(registry);
+  // system 동사(#1044)는 등록부에 적히지 않는다 — 그 관계가 선 그래프의 내보내기가 여기서 멈췄다
+  // (ISSUE-1105). 정본 저장 검증(`storableVerbs`)과 같은 집합을 받되, 사용자 등록부가 이긴다.
+  const map = new Map<string, string>(SYSTEM_META_VERBS.map((v) => [v.id, v.superclass]));
+  for (const v of registry.verbs) map.set(v.id, v.superclass);
   const missing = [...verbs].filter((v) => !map.has(v));
   if (missing.length > 0) {
     throw new StoreError(missing.map((v) => `정본의 동사가 등록부에 없다: ${v}`));

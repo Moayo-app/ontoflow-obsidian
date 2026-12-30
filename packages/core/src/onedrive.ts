@@ -175,8 +175,6 @@ export interface OneDrivePull {
   skippedBinaries: number;
   /** 이 연결의 나를 알았는가 (ISSUE-1189). */
   viewerKnown?: boolean;
-  /** 원본에서 확인한 이 연결의 내 이름 (ISSUE-2080) — 허브가 개인 데이터베이스에 적고 응답에서 뗀다. */
-  viewerName?: string;
   /** 사람에게 한 줄씩 말할 것 (ISSUE-1270) — 상한을 넘어 들이지 않은 Loop 파일 · 글자를 찾지 못한 쪽이 있는 PDF(ISSUE-2004). 없으면 싣지 않는다. */
   notices?: string[];
 }
@@ -198,7 +196,6 @@ export async function pullOneDriveChanges(
   const notices: string[] = [];
   const emptyPages: PdfEmptyPages[] = [];
   let skippedBinaries = 0;
-  let viewerName: string | null = null;
   const me = await viewerIdOf(client);
   const stack: { id: string; depth: number }[] = [{ id: root.itemId, depth: 0 }];
   while (stack.length > 0) {
@@ -269,7 +266,6 @@ export async function pullOneDriveChanges(
       }
       // 참여 꼴 (ISSUE-1189) — 만든 사람 = 강. 댓글을 읽지 않는 소스라 그 밖은 「없음」으로 확정한다.
       const participation = participationOf(me, [entry.createdById], []);
-      if (participation === "strong") viewerName ??= entry.owner ?? null;
       files.push({
         id: entry.id,
         title: oneDriveTitle(entry.name),
@@ -285,7 +281,6 @@ export async function pullOneDriveChanges(
     files,
     skippedBinaries,
     viewerKnown: me !== null,
-    ...(viewerName === null ? {} : { viewerName }),
     ...(notices.length === 0 ? {} : { notices }),
   };
 }

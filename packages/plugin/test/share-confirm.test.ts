@@ -34,7 +34,7 @@ describe("공유 확인창 (ISSUE-1770)", () => {
 
   it("공유 명령은 확인창을 지나고, 표시는 「공유하기」를 누른 뒤에만 선다", () => {
     const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
-    expect(main).toMatch(/id: "share-active-note",\s+name: P\.cmdShareNote,\s+callback: \(\) => void this\.confirmShare\(\)/);
+    expect(main).toMatch(/id: "share-active-note",\s+name: P\.cmdShareNote,\s+callback: \(\) => this\.confirmShare\(\)/);
     expect(main.match(/setShare\([^)]*, true\)/g)).toHaveLength(2); // 거부 사유를 묻는 길 하나 · 확인창의 단추 하나
     expect(main).toMatch(/if \(effect === null\) void this\.setShare\(target\.note, true\);\s+else new ShareConfirmModal\(/);
   });

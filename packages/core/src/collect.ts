@@ -13,7 +13,6 @@
 import type { ProblemCode } from "./problem-code.js";
 import { createPatch } from "diff";
 import { FALLBACK_VERB_ID } from "./registry.js";
-import { eraseUniqueIds } from "./unique-ids.js";
 import { ONTOFLOW_DIR, resolveHome, type EdgeRetract, type EdgeWrite, type FileIo, type NoteDeparture } from "./store.js";
 
 export const COLLECT_STATE_FILE = "collect.json";
@@ -400,7 +399,7 @@ export function collectWrite(
   // 기계 저작 문서(합성 산출)는 수집 대상 밖이다 (AC3). 추적 중이었다면(사용자 노트가 마커를
   // 얻은 드문 경우 — 마커째 복제 등) 추적과 엣지를 끊는다: 산출은 삭제 한 건뿐, 본문은 0.
   if (isMachineAuthored(content)) return collectDelete(state, path);
-  const body = eraseUniqueIds(stripProjection(content)); // 고유식별정보는 저장하기 전에 지운다 (ISSUE-2080)
+  const body = stripProjection(content);
   // 보류 표지(ISSUE-1139)가 선 항목은 없던 것으로 본다 — 본문이 같아도 created 로 다시 추출한다.
   const kept = state.files[path];
   const prev = kept !== undefined && isHeldStat(kept) ? undefined : kept;
@@ -411,7 +410,7 @@ export function collectWrite(
   return {
     note: path,
     kind: prev ? "modified" : "created",
-    diff: createPatch(path, cleared ? "" : eraseUniqueIds(prev?.body ?? ""), body),
+    diff: createPatch(path, cleared ? "" : (prev?.body ?? ""), body),
     ...linkDelta(name, path, prev ? extractWikilinks(prev.body) : [], extractWikilinks(body), wikilinkExcerpts(body)),
   };
 }
@@ -423,7 +422,7 @@ export function wikilinkAddsOf(path: string, body: string): EdgeWrite[] {
 
 /** 노트 전문을 새로 본 것으로 — 보류 큐에 전문째 다시 세울 때 쓴다. 보류 큐는 추출 몫만 들므로 링크는 싣지 않는다. */
 export function wholeNoteChange(path: string, body: string): CollectedChange {
-  return { note: path, kind: "created", diff: createPatch(path, "", eraseUniqueIds(body)), wikilinkAdds: [], wikilinkRetracts: [], typingProposals: [] };
+  return { note: path, kind: "created", diff: createPatch(path, "", body), wikilinkAdds: [], wikilinkRetracts: [], typingProposals: [] };
 }
 
 /** 삭제 수집 — 엣지 철회는 디프가 아니라 정본의 retractNote(AC12 규칙) 몫이라 디프 없이 알린다. */
@@ -455,7 +454,7 @@ export function collectRename(
       : null;
   }
   if (!prev) return collectWrite(state, to, content, stat, excluded);
-  const body = eraseUniqueIds(stripProjection(content));
+  const body = stripProjection(content);
   state.files[to] = { mtime: stat.mtime, size: stat.size, body };
   const oldLinks = extractWikilinks(prev.body);
   const newLinks = extractWikilinks(body);
@@ -467,7 +466,7 @@ export function collectRename(
     note: to,
     kind: "renamed",
     renamedFrom: from,
-    diff: prev.body === body ? null : createPatch(to, eraseUniqueIds(prev.body), body),
+    diff: prev.body === body ? null : createPatch(to, prev.body, body),
     wikilinkAdds: adds,
     wikilinkRetracts: oldLinks.map((o) => ({ s: noteName(from), v: FALLBACK_VERB_ID, o, note: from })),
     typingProposals: adds
