@@ -167,7 +167,7 @@ export const REPO_SOURCE_KINDS: readonly string[] = ["github", "gitlab"];
  * 연결 제안은 보류라(#849) 받침이 생길 길도 없다 — 공백이 묻는 것은 사람이 답할 수 없는 질문이다.
  * 분해 진단(insight-breakdown)의 「저장소」 갈래는 REPO_SOURCE_KINDS 그대로다(캘린더는 메타 합성 소스 갈래).
  */
-export const HIGH_GAP_FLOOR_SOURCE_KINDS: readonly string[] = [...REPO_SOURCE_KINDS, "gcal"];
+export const HIGH_GAP_FLOOR_SOURCE_KINDS: readonly string[] = [...REPO_SOURCE_KINDS, "gcal", "mscal"];
 /** 높은 문턱 소스 출처뿐인 노드의 얇은출처 문턱 — 항목 하나가 관계 여럿을 싣는 꼴이 정상이라 노트류(5)보다 높다. */
 export const GAP_HUB_DEGREE_REPO = 20;
 /** 섬 판정 — 본 그래프가 이만큼 자랐을 때, 이 이하 크기의 성분은 섬이다. */

@@ -16,12 +16,15 @@ export function dateIn(text: string): string | null {
 }
 
 const DATE_LABEL = /^\s*(?:[-*]\s+)?\**(?:날짜|일시|회의\s?일시|회의일|작성일|date|created|created[-_ ]at)\**\s*[:：]/i;
+/** 회사 메일의 노트가 스스로 적는 머리 줄 (company-mail.ts). */
+const MAIL_SENT = /^보낸 날: /;
 const HEAD_LINES = 15;
 
 /** 노트의 정한 날 — 글머리(첫 15줄)의 날짜 칸 → 파일 이름의 날짜. 없으면 null(모른다). */
 export function noteDecidedOn(note: string, body: string): string | null {
+  const mail = note.startsWith("msmail:/");
   for (const line of body.split("\n").slice(0, HEAD_LINES)) {
-    const day = DATE_LABEL.test(line) ? dateIn(line) : null;
+    const day = DATE_LABEL.test(line) || (mail && MAIL_SENT.test(line)) ? dateIn(line) : null;
     if (day !== null) return day;
   }
   return dateIn(note.split("/").at(-1) ?? "");

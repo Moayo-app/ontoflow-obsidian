@@ -57,6 +57,8 @@ export interface CollectState {
    * 소스만 읽는다. 없으면 관리자 연결로 받았거나 어느 연결의 것인지 모르는 사본이다.
    */
   copiesOf?: string;
+  /** 원본에서 마지막으로 확인된 날(`YYYY-MM-DD` · ISSUE-2090) — 답이 온 가져오기만 적는다. 같은 이슈로 이어진 지식이 오래된 사본을 거른다. */
+  checkedOn?: string;
   /**
    * 마지막 가져오기 뒤에 새로 받은 원문 (ISSUE-2008) — `files` 와 다른 것만 든다. ⛔ `files` 에 섞지 않는다: 그것은 「추출까지 끝난
    * 본문」이라, 거기 적으면 다음 가져오기가 바뀐 것이 없다고 읽어 그래프에 영영 반영되지 않는다. 원문 찾기만 이것을 먼저 읽고,
@@ -81,6 +83,8 @@ export interface CollectState {
   nestedRead?: Record<string, number>;
   /** 수정되지 않았는데 우리가 다시 읽은 Notion 페이지 — 페이지 id → 수정 시각 (ISSUE-2002). 그 판의 추출은 크레딧이 0 이다. */
   nestedReread?: Record<string, number>;
+  /** 회사 메일의 답장 → 그 답장이 가리키는 메일 (ISSUE-2097 · 둘 다 메일의 열쇠). 둘 다 노트로 있을 때만 적는다. */
+  replies?: Record<string, string>;
 }
 
 /** 새로 받은 글 하나 — 본문이 없으면 `files` 의 것과 같다(고친 시각만 다르다). `gone` 은 원본에서 사라졌거나 더는 볼 수 없는 글이다. */

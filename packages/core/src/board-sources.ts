@@ -11,7 +11,8 @@ import { participationOf, viewerIdOf, type Participation } from "./tracker-parti
 import { keptEntryStats, sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceIssueComment, type SourceReader } from "./sources.js";
 import { assertPersonalSolo, type PersonalSoloFacts } from "./personal-solo.js";
 
-export const BOARD_KINDS = ["trello", "dooray", "clickup", "teams"] as const;
+/** `msmail`(회사 메일 · ISSUE-2091)은 당김 묶음의 꼴만 같다 — 모으는 규칙은 company-mail.ts 에 있다. */
+export const BOARD_KINDS = ["trello", "dooray", "clickup", "teams", "msmail"] as const;
 export type BoardKind = (typeof BOARD_KINDS)[number];
 
 export function isBoardKind(v: string): v is BoardKind {
@@ -42,6 +43,7 @@ const ANCHOR_SHAPE: Readonly<Record<BoardKind, RegExp>> = {
   dooray: /^\d{1,32}$/,
   clickup: /^\d{1,32}$/,
   teams: /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:19:[\w-]{1,128}@thread\.(?:tacv2|skype)$/,
+  msmail: /^mailbox$/, // 메일함 전체 — 뺄 곳은 자격증명이 든다(mail-skips.ts)
 };
 
 export function parseBoardAnchor(kind: BoardKind, raw: string): string | null {
@@ -109,6 +111,8 @@ export interface BoardPull {
   othersSkipped?: number;
   /** 읽지 않고 그대로 두는 항목 — 전에 가져온 것은 지우지 않는다. */
   kept?: string[];
+  /** 회사 메일만 — 답장과 그 답장이 가리키는 메일 (ISSUE-2097). */
+  replies?: Record<string, string>;
 }
 
 export interface BoardKnown {

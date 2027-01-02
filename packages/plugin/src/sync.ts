@@ -6,6 +6,7 @@ import { reportCopy } from "./locale-text.js";
 import { PLUGIN_STRINGS, type PluginLocale } from "./strings.js";
 import type { ByoEndpoint } from "./settings.js";
 import { loadRegistryFile, saveRegistryFile } from "./registry-io.js";
+import { PERSONAL_MOVES, pendingMoves, queueMoves, settleMoves } from "./note-moves.js";
 import {
   captureToInbox,
   saveResurfaceState,
@@ -85,6 +86,7 @@ import {
   type GraphStore,
   type HeldNote,
   type MergeProposal,
+  type NoteMove,
   type PromotionCandidate,
   type PatchResult,
   type Registry,
@@ -252,8 +254,10 @@ export async function flushPgCanonical(
   store: GraphStore,
   rev: number,
 ): Promise<number> {
+  const moved = await pendingMoves(io, vaultDir, PERSONAL_MOVES); // 덤프보다 먼저 읽는다 — 그 뒤의 이름 변경은 다음 반영의 몫이다
   const registry = await loadRegistryFile(io, vaultDir);
-  const { rev: next } = await hub.canonicalFlush(dumpCanonical(store, registry, rev));
+  const { rev: next } = await hub.canonicalFlush(dumpCanonical(store, registry, rev), moved);
+  await settleMoves(io, vaultDir, PERSONAL_MOVES, moved);
   return next;
 }
 
@@ -451,12 +455,13 @@ export async function projectWorkspace(
   registry: Registry,
   base: CanonicalDump | null,
   owns: (note: string) => boolean,
+  moved: readonly NoteMove[] = [],
 ): Promise<CanonicalDump> {
   let current = base ?? (await hub.workspaceLoad());
   for (let reloads = 0; ; reloads += 1) {
     const merged = mergeProjectionDump(current, dumpCanonical(store, registry, current.rev), owns);
     try {
-      const { rev } = await hub.workspaceFlush(merged);
+      const { rev } = await hub.workspaceFlush(merged, moved);
       return { ...merged, rev };
     } catch (e) {
       if (!isRevConflict(e) || reloads >= CONFLICT_RETRIES) throw e;
@@ -649,6 +654,8 @@ export async function applyLocal(
   registry: Registry,
   collected: readonly CollectedChange[],
   vacated: readonly string[] = [],
+  /** 이름 변경을 알릴 자리 (ISSUE-1683) — 개인 데이터베이스 · 워크스페이스. */
+  tellMoves: readonly string[] = [],
 ): Promise<LocalEffects> {
   const unshared = await dropNoteShares(store, [...vacatedPaths(collected), ...vacated]);
   // 소스 메타 줄 해석 (ISSUE-856) — 확정 원문은 그 동사로 직발행(타이핑 제안 0), 미확정은 현행
@@ -656,6 +663,7 @@ export async function applyLocal(
   const { changes, observations } = resolveSourceMeta(collected, registry);
   // 떠난 경로를 먼저 비우고 새 관계를 올린다 — 올릴 것은 전부 지금 서 있는 노트의 것이다(settleChanges).
   const departures = departuresOf(changes);
+  await queueMoves(io, vaultDir, tellMoves, departures);
   await departNotes(store, departures);
   if (departures.length > 0) await departQueues(io, vaultDir, departures);
   const retractedNotes = departures.flatMap((d) => (d.to === null ? [d.from] : []));

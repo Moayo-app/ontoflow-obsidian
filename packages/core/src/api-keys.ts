@@ -58,6 +58,21 @@ export interface McpKeyAccess {
 
 export interface McpKey extends HubApiKey {
   access: McpKeyAccess;
+  /** 개인 데이터베이스의 키 — 무엇이 AI 회사로 가는지 확인한 때와 그 문장의 판 (변호사 답 2026-12-29). 그 전에 만든 키에는 없다. */
+  confirmed?: { at: string; terms: string };
+}
+
+/**
+ * AI 의 로그인 연결 (ISSUE-2079) — 멤버가 회사의 AI 에서 로그인해 만든 연결. `hash` 는 갱신 토큰의 해시이고 `label` 은
+ * AI 의 이름이다. 판정은 `org-ai.ts` 에 산다. Bearer 로 오는 것은 갱신 토큰이 아니라 한 시간짜리 접속 토큰이다.
+ */
+export interface AiLogin extends HubApiKey {
+  orgId: string;
+  /** 관리자가 고를 때 선 연결 아이디 — 그 AI 를 빼면 이 연결도 닫힌다. */
+  clientId: string;
+  /** 멤버가 회사 계정이라고 확인한 때와 그 문장의 판. */
+  confirmedAt: string;
+  terms: string;
 }
 
 /** 콘솔이 보는 꼴 — 해시는 내부값이라 응답에 싣지 않는다 (패스키 뷰와 같은 규율). */

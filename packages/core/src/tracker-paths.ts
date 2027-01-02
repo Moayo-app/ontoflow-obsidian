@@ -11,7 +11,7 @@
 
 // Google Calendar (ISSUE-1281) 도 여기 선다 — 캘린더는 사람마다의 것이라 조직 금고 길이 없고, 공유 표시도 거부한다
 // (캘린더 권한을 우리가 다시 구현하지 않는다).
-const TRACKER_SOURCE_IDS: readonly string[] = ["gitlab", "github", "linear", "asana", "jira", "confluence", "gcal", "trello", "dooray", "clickup", "teams"];
+const TRACKER_SOURCE_IDS: readonly string[] = ["gitlab", "github", "linear", "asana", "jira", "confluence", "gcal", "mscal", "trello", "dooray", "clickup", "teams", "msmail"];
 
 /**
  * 수집 상태의 소스 id 가 워크스페이스 문맥에서 본인 금고로 당기는 소스의 것인가 (ISSUE-1174).
@@ -43,6 +43,15 @@ export function isDocumentNotePath(note: string): boolean {
  * Google 의 Limited Use 는 집계 · 파생 데이터까지 덮고, 모델 개선에 쓰는 것을 금지한다.
  */
 export const isDriveNotePath = (note: string): boolean => sourceIdOfNote(note) === "gdrive";
+
+/**
+ * 회사 메일의 첨부 문서에서 만든 노트인가 (ISSUE-2091) — 항목 id 의 앞글자로 가른다(company-mail.ts). 계약 문서가 아니어도 외부 AI 로
+ * 나가지 않는다.
+ */
+export const isMailAttachmentNote = (note: string): boolean => /^msmail:\/[mb]a-/.test(note);
+
+/** 노트 id 에서 메일의 열쇠 — 본인이 보이게 받은 메일의 본문만. 첨부와 숨은 참조 사본은 null 이다. */
+export const mailNoteKey = (note: string): string | null => /(?:^|:\/)m-([0-9a-f]{24})(?![0-9a-f])/.exec(note)?.[1] ?? null;
 
 /** 공유로 나가지 않는 노트 경로 — 트래커 유래와 문서류 유래 (ISSUE-1176 · ISSUE-1188). */
 export function isUnshareableNotePath(note: string): boolean {

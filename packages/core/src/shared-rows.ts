@@ -32,3 +32,20 @@ export interface SharedRows {
   /** 콘솔에서 공유한 캡처의 제목 (ISSUE-1769) — `shareTitlesOf`. */
   titles?: ReadonlyMap<string, string>;
 }
+
+/** 같은 이슈로 이어진 지식의 재료 (ISSUE-2090) — 이름과 근거 문장이 든 채라 `projectIssueLinks` 를 지나야 나간다. */
+export interface PeerIssueRow {
+  /** `schemas` 의 자리. */
+  m: number;
+  id: string;
+  s: string;
+  sName: string;
+  v: string;
+  o: string;
+  oName: string;
+  confidence: number;
+  fallback: number;
+  by: string;
+  note: string;
+  excerpt: string;
+}

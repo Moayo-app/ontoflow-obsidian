@@ -12,14 +12,19 @@
 //       조직 금고 길이 없다: 캘린더는 사람마다의 것이다).
 //    ④ 설명이 비고 다른 참석자가 없는 일정(개인 블록 — 「집중」 · 「점심」)은 들이지 않는다(건너뛴 수로만).
 //
+// ⭐ 본인의 기본 캘린더만 읽는다(변호사 답 2026-12-30). 동료가 공유해 준 캘린더는 읽지 않지만, 초대를 받아 내 캘린더에 들어온
+//    일정은 주최자가 남이어도 내 일정이다(Henry 2026-12-30). 워크스페이스로는 `skipsAtWork` 의 일정을 뺀다 — 개인은 거르지 않는다.
+//
 // ⭐ 증분: `syncToken` 은 **싼 무변 판정**에만 쓴다(Drive 의 변경 수 · Dropbox 의 continue 와 같은 결). 무엇이든
 //    바뀌었으면 창 전체를 다시 목록으로 받아 수정 시각(`updated`)이 known 과 다른 일정만 본문을 싣는다 — 목록이
 //    곧 존재의 정본이라 취소 · 창 밖으로 나간 일정은 목록에서 빠져 지워진다(AC4). 토큰이 만료되면(410) 지름길
 //    없이 전량으로 접는다(AC5 — 목록이 정본이라 잘못 지울 길이 없다).
 import type { CollectState, VaultFileStat } from "./collect.js";
+import { OWN_CALENDAR } from "./calendar-ids.js";
 import { oneNoteHtmlToMd } from "./onenote.js";
 import { GCAL_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 import { participationOf, selfIf, VIEWER_SELF, type Participation } from "./tracker-participation.js";
+import { privateEventTitle } from "./private-title.js";
 import { sourceEntryPath, sourceIssueMd, sourceKnownStats, wikiSafeName, type SourceReader } from "./sources.js";
 
 export class GcalError extends Error {
@@ -57,20 +62,6 @@ export class GcalApiError extends Error {
 /** 후퇴 대상 — 스로틀 429 · 과부하 503. 권한 403 · 토큰 만료 410 은 재시도가 무의미하다. */
 export function isGcalBackoffTarget(e: unknown): boolean {
   return e instanceof GcalApiError && (e.status === 429 || e.status === 503);
-}
-
-// ---- 닻 — 캘린더 id ----
-//
-// `primary` 는 Google 이 받는 별칭이다(그 계정의 기본 캘린더). 워크스페이스 프리셋에 `primary` 를 두면 멤버마다
-// **자기** 기본 캘린더가 된다 — 캘린더 id(=이메일)를 관리자가 멤버마다 알 필요가 없다.
-// 다른 캘린더 id 는 `…@group.calendar.google.com` 꼴이다. 꼴 검사는 URL 경로 주입을 막는 문이기도 하다.
-
-const CALENDAR_ID_SHAPE = /^[A-Za-z0-9._%+\-#@]{1,254}$/;
-
-/** 꼴 밖이면 null — 호출자가 422 로 세운다. */
-export function parseGcalCalendarId(raw: string): string | null {
-  const id = raw.trim();
-  return CALENDAR_ID_SHAPE.test(id) ? id : null;
 }
 
 // ---- 클라이언트 경계 — 읽기 연산뿐이다 ----
@@ -113,6 +104,10 @@ export interface GcalEvent {
   updated?: string;
   organizer?: GcalPerson;
   attendees?: GcalPerson[];
+  /** 본인이 비공개로 표시한 일정. */
+  hidden?: boolean;
+  /** 부재중 · 근무지 표시처럼 회의가 아닌 일정. */
+  away?: boolean;
 }
 
 export interface GcalEventsPage {
@@ -146,13 +141,13 @@ export function gcalTitle(event: Pick<GcalEvent, "summary">): string {
   return t === "" ? "제목 없는 일정" : t;
 }
 
-/** 표시 이름이 있는 사람만 (판정 ①) — 회의실 · 장비 제외. 이메일은 꼴에 없다. */
+/** 표시 이름이 있는 사람만 (판정 ①) — 회의실 · 장비 제외. 이름 자리에 이메일 주소가 온 사람도 뺀다(ISSUE-2071). */
 function namesOf(people: readonly GcalPerson[]): string[] {
   const out: string[] = [];
   for (const p of people) {
     if (p.resource === true) continue;
     const name = wikiSafeName(p.displayName ?? "");
-    if (name !== "" && !out.includes(name)) out.push(name);
+    if (name !== "" && !/\S@\S/.test(name) && !out.includes(name)) out.push(name);
   }
   return out;
 }
@@ -166,6 +161,16 @@ function hasOthers(event: GcalEvent): boolean {
 /** 개인 블록 (판정 ④) — 설명이 비고 다른 사람이 없다. */
 export function isPersonalBlock(event: GcalEvent): boolean {
   return (event.description ?? "").trim() === "" && !hasOthers(event);
+}
+
+/**
+ * 워크스페이스로 들이지 않는 일정 — 비공개 · 부재중 · 나 혼자인 일정(설명이 있어도) · 내가 거절한 초대 · 민감한 낱말이 든 제목.
+ * 수락했거나 아직 답하지 않은 초대는 주최자가 누구든 남는다.
+ */
+export function skipsAtWork(event: GcalEvent): boolean {
+  if (event.hidden === true || event.away === true || !hasOthers(event)) return true;
+  if ((event.attendees ?? []).some((p) => p.self === true && p.responseStatus === "declined")) return true;
+  return privateEventTitle(event.summary ?? "");
 }
 
 /** 시각 줄 — 같은 날이면 `2026-11-03 10:00–11:00 (+09:00)`, 종일이면 `2026-11-03 (종일)`. */
@@ -235,7 +240,7 @@ export type GcalPull =
       /** 다음 무변 판정의 재료 — Google 이 주지 않으면 null(다음 당김도 전량 목록이다). */
       cursor: string | null;
       events: GcalPulledEvent[];
-      /** 들이지 않은 일정 수(개인 블록) — 제목 · 내용은 나르지 않는다. */
+      /** 들이지 않은 일정 수(개인 블록 · 워크스페이스에서 뺀 일정) — 제목 · 내용은 나르지 않는다. */
       skippedBinaries: number;
       viewerKnown: true;
     };
@@ -267,12 +272,13 @@ async function allPages(
 
 export async function pullGcalChanges(
   client: GcalIngestClient,
-  calendarIdRaw: string,
+  calendarId: string,
   known: GcalKnown,
   nowMs: number,
+  /** 워크스페이스로 가져오는가 — `skipsAtWork` 의 일정을 더 뺀다. */
+  atWork = false,
 ): Promise<GcalPull> {
-  const calendarId = parseGcalCalendarId(calendarIdRaw);
-  if (calendarId === null) throw new GcalError(["가져올 캘린더의 꼴이 어긋난다 — 다시 연결해 주세요"]);
+  if (calendarId !== OWN_CALENDAR) throw new GcalError(["본인의 기본 캘린더만 가져온다 — 다시 연결해 주세요"]);
   // 싼 무변 판정 — 바뀐 것이 0 이면 창 목록을 받지 않는다. 만료(410)면 전량으로 접는다(AC5).
   let deltaToken: string | null = null;
   if (known.cursor !== null) {
@@ -293,7 +299,7 @@ export async function pullGcalChanges(
   for (const event of listed.items) {
     if (typeof event.id !== "string" || event.id === "") throw new GcalError(["일정 id 가 없다: 목록 응답이 어긋난다"]);
     if (event.status === "cancelled") continue; // 목록에서 빠진 것과 같다 — 지워진다(AC4)
-    if (isPersonalBlock(event)) {
+    if (isPersonalBlock(event) || (atWork && skipsAtWork(event))) {
       skipped += 1;
       continue;
     }

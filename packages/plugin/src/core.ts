@@ -29,6 +29,7 @@ export {
   loadProjection,
   recordProjectionResult,
   vaultRelative,
+  ulid,
 } from "../../core/src/store.js";
 // 동기화(투영) 집행 재료 (ISSUE-372) — 델타는 로컬 정본에서 뜨고, 판정은 허브가 진다.
 export { computeNotionDelta } from "../../core/src/notion.js";
@@ -51,6 +52,8 @@ export type {
 // API 소스 오케스트레이션 (ISSUE-364) — 분모는 허브 금고의 연결, 전송은 주입(main 이 조립).
 export { collectApiSource, collectGitHubSources, isApiSourceKind, removedByAccessLoss } from "../../core/src/api-sources.js";
 export type { ApiSourceKind, IngestPull } from "../../core/src/api-sources.js";
+
+export type { NoteMove } from "../../core/src/note-moves.js";
 
 export { designateHome } from "../../core/src/home.js";
 export type { DesignateResult } from "../../core/src/home.js";
@@ -141,13 +144,16 @@ export { openSqlDatabase } from "../../core/src/store.js";
 export {
   SYNTHESIS_DIR,
   SynthesisError,
+  confluenceSynthesisPage,
   designateSynthesisDir,
+  loadConfluencePage,
   loadSynthesisState,
+  saveConfluencePage,
   saveSynthesisState,
   synthesisInputFor,
   writeSynthesisNote,
 } from "../../core/src/synthesis.js";
-export type { SynthesisInput, SynthesisLang, SynthesisNote, SynthesisState } from "../../core/src/synthesis.js";
+export type { ConfluenceSynthesisPage, SynthesisInput, SynthesisLang, SynthesisNote, SynthesisState } from "../../core/src/synthesis.js";
 
 export {
   OnboardingError,

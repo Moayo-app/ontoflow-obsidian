@@ -57,7 +57,9 @@ export const API_SOURCE_KINDS = [
   "trello",
   "dooray",
   "clickup",
+  "mscal", // Outlook 캘린더 (ISSUE-2071) — 노트 꼴은 gcal 과 같고 커서가 없다.
   "teams", // ISSUE-1404 — 같은 수집기. 커서는 마지막으로 확인한 날이다(하루 한 번).
+  "msmail", // ISSUE-2091 — 회사 메일(Outlook)
 ] as const;
 export type ApiSourceKind = (typeof API_SOURCE_KINDS)[number];
 
@@ -76,6 +78,7 @@ export const INGEST_DESTINATION_KINDS: Readonly<Record<string, readonly ApiSourc
   gdrive: ["gdrive"],
   onedrive: ["onedrive"],
   gcal: ["gcal"],
+  mscal: ["mscal"],
   dropbox: ["dropbox"],
   gitlab: ["gitlab"],
   linear: ["linear"],
@@ -86,6 +89,7 @@ export const INGEST_DESTINATION_KINDS: Readonly<Record<string, readonly ApiSourc
   dooray: ["dooray"],
   clickup: ["clickup"],
   teams: ["teams"],
+  msmail: ["msmail"],
 };
 
 /** 주입되는 전송 — 허브 `POST /v1/ingest/<kind>` 한 번: known 을 싣고 pull 결과(JSON)를 받는다.
@@ -100,6 +104,11 @@ interface Adapter {
 const BOARD_ADAPTER: Adapter = {
   known: (state, id) => boardKnownOf(state, id),
   reader: (doc, state, id) => boardPulledReader(doc as Parameters<typeof boardPulledReader>[0], state, id),
+};
+
+const CALENDAR_ADAPTER: Adapter = {
+  known: (state, id) => gcalKnownOf(state, id),
+  reader: (doc) => gcalPulledReader(doc as Parameters<typeof gcalPulledReader>[0]),
 };
 
 // 응답은 각 어댑터의 *Pull 꼴(JSON 왕복 안전)이다 — 여기서의 cast 는 그 계약의 표면화일 뿐,
@@ -121,10 +130,8 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
     known: (state, id) => gdriveKnownOf(state, id),
     reader: (doc) => gdrivePulledReader(doc as Parameters<typeof gdrivePulledReader>[0]),
   },
-  gcal: {
-    known: (state, id) => gcalKnownOf(state, id),
-    reader: (doc) => gcalPulledReader(doc as Parameters<typeof gcalPulledReader>[0]),
-  },
+  gcal: CALENDAR_ADAPTER,
+  mscal: CALENDAR_ADAPTER,
   onedrive: {
     known: (state, id) => oneDriveKnownOf(state, id),
     reader: (doc) => oneDrivePulledReader(doc as Parameters<typeof oneDrivePulledReader>[0]),
@@ -161,6 +168,7 @@ const ADAPTERS: Readonly<Record<ApiSourceKind, Adapter>> = {
   dooray: BOARD_ADAPTER,
   clickup: BOARD_ADAPTER,
   teams: BOARD_ADAPTER,
+  msmail: BOARD_ADAPTER,
 };
 
 /**
@@ -280,9 +288,12 @@ export async function collectApiSource(
   else delete state.cursorTarget;
   // 사본의 표지 (ISSUE-2006) — 답이 온 당김만 여기 닿는다: 실패한 당김은 옛 표지를 남겨 새 연결이 옛 사본을 읽지 못한다.
   const copiesOf = (doc as { copiesOf?: unknown }).copiesOf;
-  const remarked = state.copiesOf !== copiesOf;
+  const checkedOn = (doc as { checkedOn?: unknown }).checkedOn;
+  const remarked = state.copiesOf !== copiesOf || state.checkedOn !== checkedOn;
   if (typeof copiesOf === "string") state.copiesOf = copiesOf;
   else delete state.copiesOf;
+  if (typeof checkedOn === "string") state.checkedOn = checkedOn;
+  else delete state.checkedOn;
   delete state.fresh; // 이번 대조가 더 새것이다 (ISSUE-2008) — 「바뀐 것 없음」도 마지막 가져오기와 같다는 답이다
   // 무변 묶음 (증분의 싼 문 — ISSUE-482 에서 공통화): reader 는 무변을 명시 거부하므로(빈 목록
   // = 전체 삭제 오판 방지) 여기서 변경 0 으로 닫는다 — 파일 상태 무변, reconcile 비진입.
@@ -315,6 +326,9 @@ export async function collectApiSource(
   if (typeof nextCursor === "string") state.cursor = nextCursor;
   else if (CURSOR_KINDS.has(kind)) delete state.cursor;
   delete state.cursorSkips;
+  const replies = (doc as { replies?: unknown }).replies;
+  if (typeof replies === "object" && replies !== null) state.replies = replies as Record<string, string>;
+  else delete state.replies;
   // 접근권 상실의 기억 (ISSUE-1228) — 잃은 묶음이면 적고, 전체 대조가 평소대로 끝났으면(다시 보인다) 지운다.
   const lost = (doc as { accessLost?: unknown }).accessLost === true;
   if (lost) state.accessLost = true;

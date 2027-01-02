@@ -76,7 +76,7 @@ export function ticketKeyOfNote(note: string): string | null {
  * 지자 판정에도 쓰이지 않는다(AC4). Confluence · GitLab 위키는 이 목록 밖이다(종전대로 보유).
  */
 // Google Calendar (ISSUE-1281) — 일정도 참여로 센다: 주최자 · 참석자 = 강 · 그 밖 = 없음.
-const DOCUMENT_SOURCE_IDS: readonly string[] = ["notion", "gdrive", "onedrive", "dropbox", "onenote", "evernote", "gcal"];
+const DOCUMENT_SOURCE_IDS: readonly string[] = ["notion", "gdrive", "onedrive", "dropbox", "onenote", "evernote", "gcal", "mscal"];
 
 /** 노트 경로가 문서류 소스의 것이면 참여 장부의 열쇠를, 아니면 null 을 돌려준다. */
 export function documentKeyOfNote(note: string): string | null {

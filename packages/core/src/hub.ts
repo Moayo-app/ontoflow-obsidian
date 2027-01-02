@@ -81,11 +81,6 @@ export interface EngineCall {
 
 export interface Engine {
   complete(call: EngineCall): Promise<string>;
-  /**
-   * 이 노트의 추출에 쓸 엔진 (ISSUE-1917) — 없으면 자기 자신이다. 추출만 부른다: 정규화 · 승격 같은 다른 호출은
-   * 늘 `complete` 로 바로 간다. 우리 서빙의 어댑터만 구현한다 — 사용자 엔드포인트(BYO)에는 없다.
-   */
-  forNote?(note: string): Engine;
 }
 
 // 싱킹 off 가 계약이다 — 미명시·true 는 거부한다 (AC7).
@@ -475,17 +470,111 @@ export function estimateTokens(text: string): number {
 
 class SplitError extends Error {}
 
+// ---- 줄 하나가 예산을 넘을 때 (ISSUE-809) ----
+
+const SENTENCE_CUT = /[.!?…]+["'”’」』)\]]*\s+|[。！？]+[”’」』）]*\s*/g;
+const WORD_CUT = /\s+|[、，]/g;
+
+/** `end` 가 맞은 자리의 바로 뒤에서 자른다 — 이어 붙이면 원문 그대로다. */
+function cutAfter(text: string, end: RegExp): string[] {
+  const parts: string[] = [];
+  let from = 0;
+  for (const m of text.matchAll(end)) {
+    const to = m.index + m[0].length;
+    parts.push(text.slice(from, to));
+    from = to;
+  }
+  if (from < text.length) parts.push(text.slice(from));
+  return parts;
+}
+
+/** 이웃한 조각을 `room` 안에서 이어 붙인다. 혼자서도 넘는 조각은 `tooBig` 이 더 나누거나 던진다. */
+function joinWithin(parts: readonly string[], room: number, tooBig: (part: string) => string[]): string[] {
+  const out: string[] = [];
+  let current = "";
+  for (const part of parts.flatMap((p) => (estimateTokens(p) <= room ? [p] : tooBig(p)))) {
+    if (current !== "" && estimateTokens(current + part) > room) {
+      out.push(current);
+      current = "";
+    }
+    current += part;
+  }
+  if (current !== "") out.push(current);
+  return out.map((p) => p.trim()).filter((p) => p !== "");
+}
+
+/** 예산을 넘는 줄 하나를 나누는 법. 나눌 수 없으면 `SplitError` 다. */
+type BreakLine = (line: string, room: number) => string[];
+
+const cannotBreak: BreakLine = (_line, room) => {
+  throw new SplitError(`줄 하나가 예산(${room})을 넘는다 — 더 나눌 수 없다`);
+};
+const bySentences: BreakLine = (line, room) => joinWithin(cutAfter(line, SENTENCE_CUT), room, (s) => cannotBreak(s, room));
+// 문장도 넘으면 낱말 사이에서 나눈다. 빈칸 없이 예산을 넘는 덩어리(base64 · 압축된 코드)는 글이 아니다 — 나눠 보내면
+// 뽑을 관계도 없이 엔진과 크레딧만 쓴다. 그 노트는 지금처럼 들이지 않고 알린다.
+const byWords: BreakLine = (line, room) =>
+  joinWithin(cutAfter(line, SENTENCE_CUT), room, (s) => joinWithin(cutAfter(s, WORD_CUT), room, (w) => cannotBreak(w, room)));
+
+/** 디프의 줄 — 첫 글자(`+` · `-` · 빈칸)를 조각마다 다시 붙인다. */
+const signed = (breakLine: BreakLine): BreakLine => (line, room) =>
+  breakLine(line.slice(1), room - 1).map((p) => `${line.slice(0, 1)}${p}`);
+
+/**
+ * 긴 줄을 고친 헝크를 문장 단위로 다시 견준다 (ISSUE-809). 한 낱말만 고쳐도 디프는 옛 줄 전체와 새 줄 전체를 싣는다.
+ * 그대로 나누면 옛 줄만 든 조각이 지워지지도 않은 관계를 철회한다. 양쪽에 다 있는 문장은 빼고, 바뀐 문장 바로 옆의 것만
+ * 문맥 줄로 남긴다.
+ */
+function diffBySentence(lines: readonly string[], room: number): string[] {
+  const sentences = (sign: string) =>
+    lines.filter((l) => l.startsWith(sign)).flatMap((l) => cutAfter(l.slice(1), SENTENCE_CUT).map((s) => s.trim()));
+  const count = (list: readonly string[]): Map<string, number> => {
+    const n = new Map<string, number>();
+    for (const s of list) n.set(s, (n.get(s) ?? 0) + 1);
+    return n;
+  };
+  const left = { "-": count(sentences("+")), "+": count(sentences("-")) };
+  return lines.flatMap((line) => {
+    const sign = line.slice(0, 1);
+    if (sign !== "-" && sign !== "+") return [line];
+    const parts = cutAfter(line.slice(1), SENTENCE_CUT).map((text) => {
+      const key = text.trim();
+      const n = left[sign].get(key) ?? 0;
+      if (n > 0) left[sign].set(key, n - 1);
+      return { text, same: n > 0 };
+    });
+    const out: string[] = [];
+    let run = "";
+    for (const [i, part] of parts.entries()) {
+      if (!part.same) {
+        run += part.text;
+        continue;
+      }
+      if (run !== "") out.push(`${sign}${run.trim()}`);
+      run = "";
+      const beside = parts[i - 1]?.same === false || parts[i + 1]?.same === false;
+      if (sign === "+" && beside && estimateTokens(part.text) <= room / 4) out.push(` ${part.text.trim()}`);
+    }
+    if (run !== "") out.push(`${sign}${run.trim()}`);
+    return out;
+  });
+}
+
 // unified diff 를 예산 안에 나눈다 — 분할 단위: 헝크 → 줄 → 포기 (ISSUE-1085).
 // 새로 들어오거나 크게 바뀐 노트는 diff 전체가 헝크 하나다. 헝크 경계로만 나누면 그 노트가 예산을 넘는
 // 순간 영구 보류였다(실측 2026-12-04: 최장 줄 297~1,206자인 노트 7건). 헝크 하나가 넘으면 줄 단위로 한 번
 // 더 나누고 조각마다 헝크 머리 줄(`@@ …`)을 다시 붙인다 — 번호는 원 헝크의 것 그대로다(추출은 +/- 줄의
 // 뜻을 읽는다). 파일 머리는 packUnits 가 조각마다 붙인다. 헝크가 없는 입력(수신함 캡처 본문 — diff 가
-// 아니다)은 본문 분할로 간다. 줄 하나가 예산을 넘을 때만 분할 실패다.
+// 아니다)은 본문 분할로 간다. 줄 하나가 예산을 넘으면 문장 · 낱말 사이에서 나눈다 (ISSUE-809).
+// 바뀐 문장이 하나도 없는 디프(줄바꿈만 옮긴 것)는 빈 목록이다 — 물을 것이 없다.
 export function splitDiff(diff: string, budget: number): string[] {
+  return splitDiffBy(diff, budget, byWords);
+}
+
+function splitDiffBy(diff: string, budget: number, breakLine: BreakLine): string[] {
   if (estimateTokens(diff) <= budget) return [diff];
   const lines = diff.split("\n");
   const firstHunk = lines.findIndex((l) => l.startsWith("@@"));
-  if (firstHunk < 0) return splitBody(diff, budget);
+  if (firstHunk < 0) return splitBodyBy(diff, budget, breakLine);
   const header = lines.slice(0, firstHunk).join("\n");
   const hunks: string[] = [];
   let current: string | null = null;
@@ -501,20 +590,28 @@ export function splitDiff(diff: string, budget: number): string[] {
   const room = budget - (header.length > 0 ? header.length + 1 : 0);
   const units = hunks.flatMap((h) => {
     if (estimateTokens(h) <= room) return [h];
-    const [at, ...rest] = h.split("\n");
-    return packLines(rest, [at as string], [], room);
+    const [at = "", ...all] = h.split("\n");
+    const lineRoom = room - estimateTokens(at) - 1;
+    const rest = all.filter((l) => !(l.startsWith(" ") && estimateTokens(l) > lineRoom)); // 바뀌지 않은 긴 줄은 묻지 않는다
+    const edited = rest.some((l) => estimateTokens(l) > lineRoom) && ["-", "+"].every((sign) => rest.some((l) => l.startsWith(sign)));
+    const changed = edited ? diffBySentence(rest, lineRoom) : rest;
+    return changed.some((l) => /^[-+]/.test(l)) ? packLines(changed, [at], [], room, signed(breakLine)) : [];
   });
   return packUnits(units, header, budget, "헝크");
 }
 
-// 전문을 예산 안에 나눈다 — 분할 단위 셋: 문단(빈 줄) → 줄 → 포기 (ISSUE-1060).
+// 전문을 예산 안에 나눈다 — 분할 단위: 문단(빈 줄) → 줄 (ISSUE-1060) → 문장 → 낱말 (ISSUE-809).
 // 빈 줄 없이 이어진 덩어리(표·코드 블록·긴 목록)가 예산을 넘으면 줄 단위로 한 번 더 나눈다.
 // 표는 머리 줄 둘(제목 줄 + 구분 줄)을 덩어리마다 다시 붙이고, 코드 블록은 펜스를 덩어리마다
-// 닫고 다시 연다. 줄 하나가 예산을 넘을 때만 분할 실패(= 영구 보류, ISSUE-852)다.
+// 닫고 다시 연다. 빈칸 없이 예산을 넘는 덩어리만 분할 실패(= 영구 보류, ISSUE-852)다.
 export function splitBody(body: string, budget: number): string[] {
+  return splitBodyBy(body, budget, byWords);
+}
+
+function splitBodyBy(body: string, budget: number, breakLine: BreakLine): string[] {
   if (estimateTokens(body) <= budget) return [body];
   const paragraphs = body.split(/\n{2,}/).filter((p) => p.trim().length > 0);
-  const units = paragraphs.flatMap((p) => (estimateTokens(p) <= budget ? [p] : splitBlock(p, budget)));
+  const units = paragraphs.flatMap((p) => (estimateTokens(p) <= budget ? [p] : splitBlock(p, budget, breakLine)));
   return packUnits(units, "", budget, "문단");
 }
 
@@ -522,12 +619,12 @@ const TABLE_SEPARATOR = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const FENCE_OPEN = /^\s*(`{3,}|~{3,})/;
 
 // 예산을 넘는 한 덩어리를 줄 단위로 나눈다. 덩어리마다 표 머리 줄 · 코드 펜스를 다시 씌운다.
-function splitBlock(block: string, budget: number): string[] {
+function splitBlock(block: string, budget: number, breakLine: BreakLine): string[] {
   const lines = block.split("\n");
   const first = lines[0] ?? "";
   const second = lines[1] ?? "";
   if (first.trimStart().startsWith("|") && second.includes("-") && TABLE_SEPARATOR.test(second)) {
-    return packLines(lines.slice(2), [first, second], [], budget);
+    return packLines(lines.slice(2), [first, second], [], budget, breakLine);
   }
   const fence = FENCE_OPEN.exec(first);
   if (fence !== null) {
@@ -535,19 +632,19 @@ function splitBlock(block: string, budget: number): string[] {
     const rest = lines.slice(1);
     const last = rest[rest.length - 1];
     const closed = last !== undefined && last.trim().startsWith(marker) && last.trim().replace(/[`~]/g, "") === "";
-    return packLines(closed ? rest.slice(0, -1) : rest, [first], [marker], budget);
+    return packLines(closed ? rest.slice(0, -1) : rest, [first], [marker], budget, breakLine);
   }
-  return packLines(lines, [], [], budget);
+  return packLines(lines, [], [], budget, breakLine);
 }
 
-function packLines(lines: string[], header: string[], footer: string[], budget: number): string[] {
+function packLines(lines: string[], header: string[], footer: string[], budget: number, breakLine: BreakLine): string[] {
   const wrap = (body: string[]): string => [...header, ...body, ...footer].join("\n");
+  const room = budget - estimateTokens(wrap([""]));
+  // 머리 줄이 예산의 절반을 넘으면 조각마다 머리 줄만 되풀이해 보내게 된다 — 나누지 않는다.
+  const fit = room < budget / 2 ? cannotBreak : breakLine;
   const chunks: string[] = [];
   let current: string[] = [];
-  for (const line of lines) {
-    if (estimateTokens(wrap([line])) > budget) {
-      throw new SplitError(`줄 하나가 예산(${budget})을 넘는다 — 더 나눌 수 없다`);
-    }
+  for (const line of lines.flatMap((l) => (estimateTokens(l) <= room ? [l] : fit(l, room)))) {
     if (current.length > 0 && estimateTokens(wrap([...current, line])) > budget) {
       chunks.push(wrap(current));
       current = [];
@@ -730,23 +827,69 @@ export function registryWithCandidates(registry: Registry, candidates: readonly 
   return added.length === 0 ? registry : { ...registry, verbs: [...registry.verbs, ...added] };
 }
 
+/**
+ * 지시문에 싣는 기존 관계의 글자 상한 (ISSUE-2023) — 관계가 많은 노트(운영 실측: 225개 · 약 9,000자)는 본문 없이도
+ * 문맥 8,192토큰을 넘어 엔진이 400 으로 거절했고, 그 노트는 가져올 때마다 보류됐다(2026-12-22 부터).
+ * 본문 6,000자 · 지시문 약 800토큰 · 답 2,000토큰을 빼고 남는 자리다.
+ */
+export const EXTRACT_MAX_CONTEXT_CHARS = 2400;
+
+const contextLine = (e: ContextEdge): string => `- (${e.s}) -[${e.v}]-> (${e.o})`;
+
+/**
+ * 상한 안에 들 기존 관계를 고른다 — 이 조각의 글에 두 이름이 다 나오는 관계, 하나가 나오는 관계, 나머지 순이다.
+ * 고른 것은 원래 순서로 싣는다. 상한 안이면 그대로다(지시문이 글자까지 같다). 빠진 관계도 「이미 알려진 것」으로
+ * 걸러지는 것은 같다(mergeOutputs 는 노트의 기존 관계 전부를 본다).
+ */
+export function contextForChunk(context: readonly ContextEdge[], chunk: string, maxChars = EXTRACT_MAX_CONTEXT_CHARS): ContextEdge[] {
+  const size = (e: ContextEdge): number => contextLine(e).length + 1;
+  if (context.reduce((n, e) => n + size(e), 0) <= maxChars) return [...context];
+  const near = (e: ContextEdge): number => (chunk.includes(e.s) ? 1 : 0) + (chunk.includes(e.o) ? 1 : 0);
+  const ranked = [...context].sort((a, b) => near(b) - near(a)); // 동률은 입력 순서(안정 정렬)
+  const kept = new Set<ContextEdge>();
+  let left = maxChars;
+  for (const e of ranked) {
+    if (size(e) > left) continue;
+    kept.add(e);
+    left -= size(e);
+  }
+  return context.filter((e) => kept.has(e));
+}
+
 function contextBlock(context: readonly ContextEdge[]): string {
   if (context.length === 0) return "이미 알려진 엣지: 없음";
-  const lines = context.map((e) => `- (${e.s}) -[${e.v}]-> (${e.o})`).join("\n");
+  const lines = context.map(contextLine).join("\n");
   return `이미 알려진 엣지 (이 노트 출처):\n${lines}`;
 }
+
+/** 두 이름이 모두 앞선 메일에만 있는 관계는 그 메일의 것이다 — 답장의 관계로 다시 내지 않는다 (ISSUE-2097). */
+function ownEdgesOnly(out: EngineOutput, thread: string, text: string): EngineOutput {
+  if (thread === "") return out;
+  const own = (e: { s?: string; o?: string }): boolean => [e.s, e.o].some((name) => name !== undefined && text.includes(name));
+  return { ...out, edges: out.edges.filter(own), proposals: out.proposals.filter((p) => (p.s === undefined && p.o === undefined) || own(p)) };
+}
+
+/** 답장이 가리키는 말의 이름을 찾을 재료 (ISSUE-2097) — 앞선 메일이 없으면 아무것도 붙지 않는다(지시문이 글자까지 같다). */
+const threadBlock = (thread: string): string[] =>
+  thread === ""
+    ? []
+    : [
+        `앞서 오간 메일 (참고용 — 여기에만 적힌 관계는 내지 않는다. 대상 노트가 「그 안」·「말씀하신 것」처럼 가리키기만 한 것의 이름을 여기서 찾아 끝점에 쓴다):\n${thread}`,
+      ];
 
 export function buildIncrementalPrompt(
   note: string,
   diffChunk: string,
   context: readonly ContextEdge[],
   registry: Registry,
+  thread = "",
 ): string {
   return [
     "너는 노트의 관계 서술을 닫힌 동사의 그래프로 추출한다. 출력은 JSON 하나 — {edges, retracts, proposals}.",
     registryBlock(registry),
     rulesBlock("incremental"),
-    contextBlock(context),
+    contextBlock(contextForChunk(context, diffChunk)),
+    ...threadBlock(thread),
     `대상 노트: ${note}`,
     `디프:\n${diffChunk}`,
     extraRulesBlock(), // ⚠️ 맨 끝 — 측정된 자리다 (extraRulesBlock 머리주석)
@@ -759,11 +902,13 @@ export function buildReindexPrompt(
   registry: Registry,
   /** A/B 후보의 추가 규칙 (ISSUE-1262) — 하네스만 넘긴다. 서빙 길은 넘기지 않는다. */
   candidateRules: readonly string[] = [],
+  thread = "",
 ): string {
   return [
     "너는 노트의 관계 서술을 닫힌 동사의 그래프로 추출한다. 출력은 JSON 하나 — {edges, retracts, proposals}.",
     registryBlock(registry),
     rulesBlock("reindex"),
+    ...threadBlock(thread),
     `대상 노트: ${note}`,
     `본문:\n${bodyChunk}`,
     extraRulesBlock(candidateRules), // ⚠️ 맨 끝 — 측정된 자리다 (extraRulesBlock 머리주석)
@@ -797,7 +942,7 @@ export interface HeldNote {
   reason: string;
   /**
    * 영구 보류 (ISSUE-852) — 같은 입력이면 다음에도 반드시 같은 보류가 서는 결정론 사유
-   * (분할 실패 꼴: 문단·헝크 하나가 예산을 넘는다). 재시도가 결과를 바꾸지 못하므로 호출 측의
+   * (분할 실패 꼴: 빈칸 없이 이어진 덩어리가 예산을 넘는다). 재시도가 결과를 바꾸지 못하므로 호출 측의
    * 재시도 길(보류 소스 커서 백지 — ISSUE-503)에서 빠져야 한다 — 안 빼면 보류 1건이 그 소스
    * **전량** 재수집·재추출을 당김마다 부른다. 미설정 = 일시(전송 502·엔진 거절 꼴) — 현행
    * 재시도 유지. ⚠️ additive 만 — 이 꼴은 플러그인도 소비한다: 기존 필드의 변경·제거 금지.
@@ -894,10 +1039,12 @@ async function callEngine(engine: Engine, prompt: string, registry: Registry): P
 type Bisect = (chunk: string) => string[];
 
 // 반에서 시작해 조금씩 크게 나눠 본다 — 문단 하나가 절반을 넘으면 반으로는 나눌 수 없지만 그 문단을 떼어 낼 수는 있다.
-function bisectBy(split: (text: string, budget: number) => string[], chunk: string): string[] {
-  for (const share of [1 / 2, 2 / 3, 4 / 5]) {
+// 줄 사이에서 나눌 수 없으면 문장 사이에서 나눈다 (ISSUE-809) — 줄바꿈 없는 긴 글이 여기로 온다. 문장 안은 자르지 않는다.
+function bisectBy(split: (text: string, budget: number, breakLine: BreakLine) => string[], chunk: string): string[] {
+  const tries = [cannotBreak, bySentences].flatMap((breakLine) => [1 / 2, 2 / 3, 4 / 5].map((share) => ({ breakLine, share })));
+  for (const { breakLine, share } of tries) {
     try {
-      const parts = split(chunk, Math.ceil(estimateTokens(chunk) * share));
+      const parts = split(chunk, Math.ceil(estimateTokens(chunk) * share), breakLine);
       if (parts.length > 1) return parts;
     } catch (e) {
       if (!(e instanceof SplitError)) throw e;
@@ -906,7 +1053,7 @@ function bisectBy(split: (text: string, budget: number) => string[], chunk: stri
   return [];
 }
 
-const bisectBody: Bisect = (chunk) => bisectBy(splitBody, chunk);
+const bisectBody: Bisect = (chunk) => bisectBy(splitBodyBy, chunk);
 
 // 디프는 헝크 사이에서 먼저 나눈다. 지운 줄이 있는 헝크는 나누지 않는다 — 고친 문장의 옛 줄과 새 줄이 다른 조각에 가면
 // 앞 조각이 멀쩡한 관계를 철회하고, 뒤 조각의 같은 관계는 「이미 있는 관계」로 걸러져 사라진다.
@@ -919,7 +1066,7 @@ const bisectDiff: Bisect = (chunk) => {
   if (middle !== undefined) {
     return [lines.slice(0, middle).join("\n"), [...lines.slice(0, first), ...lines.slice(middle)].join("\n")];
   }
-  return lines.slice(first).some((l) => l.startsWith("-")) ? [] : bisectBy(splitDiff, chunk);
+  return lines.slice(first).some((l) => l.startsWith("-")) ? [] : bisectBy(splitDiffBy, chunk);
 };
 
 /**
@@ -1010,28 +1157,6 @@ export async function mapNotePool<T, R>(
   return results;
 }
 
-/**
- * 다른 엔진으로 가는 노트를 뒤로 미뤄 돌린다 (ISSUE-1919) — 결과의 순서는 입력 그대로다.
- * 엔진 둘이 GPU 한 장에서 번갈아 뜨므로, 섞인 순서대로 돌리면 노트마다 엔진을 바꾼다(한 번에 6분). `forNote` 가 없는
- * 엔진(사용자 엔드포인트 · 스위치가 꺼진 우리 서빙)은 입력 순서 그대로다.
- */
-async function mapNotesByEngine<T, R>(
-  engine: Engine,
-  items: readonly T[],
-  noteOf: (item: T) => string,
-  concurrency: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const forNote = engine.forNote?.bind(engine);
-  if (forNote === undefined) return mapNotePool(items, concurrency, fn);
-  const indexed = items.map((item, i) => ({ item, i, later: forNote(noteOf(item)) !== engine }));
-  const order = [...indexed.filter((x) => !x.later), ...indexed.filter((x) => x.later)];
-  const done = await mapNotePool(order, concurrency, (x) => fn(x.item));
-  const results = new Array<R>(items.length);
-  order.forEach((x, k) => (results[x.i] = done[k] as R));
-  return results;
-}
-
 export async function extractIncremental(
   engine: Engine,
   request: IncrementalRequest,
@@ -1042,6 +1167,8 @@ export async function extractIncremental(
    * record(#575 단독 규율)와 BYO(남의 끝점)는 이 인자를 넘기지 않아 직렬 그대로다.
    */
   concurrency?: number,
+  /** 노트마다의 앞선 메일 (ISSUE-2097) — 허브의 가져오기만 넘긴다. 요청 본문에서 오지 않는다(크레딧을 세지 않는 글이다). */
+  threads?: ReadonlyMap<string, string>,
 ): Promise<IncrementalResponse> {
   validateRegistry(request.registry);
   const budget = request.budget ?? DEFAULT_CONTEXT_BUDGET;
@@ -1058,9 +1185,10 @@ export async function extractIncremental(
   // 노트 하나의 추출 — 청크는 노트 안 직렬이다 (AC2: 뒤 청크의 retract 의미 보존).
   const extractNote = async (change: IncrementalChange): Promise<NoteResult> => {
     const context = (request.context ?? []).filter((e) => e.note === change.note);
+    const thread = threads?.get(change.note) ?? "";
     let chunks: string[];
     try {
-      chunks = splitDiff(eraseUniqueIds(change.diff), budget); // 옛 플러그인이 보낸 글에서도 지운다 (ISSUE-2080)
+      chunks = splitDiff(eraseUniqueIds(change.diff), budget - estimateTokens(thread)); // 옛 플러그인이 보낸 글에서도 지운다 (ISSUE-2080)
     } catch (e) {
       return { held: heldFromSplitFailure(change.note, e) }; // 분할 실패 = 영구 (ISSUE-852)
     }
@@ -1069,13 +1197,13 @@ export async function extractIncremental(
     try {
       for (const chunk of chunks) {
         const outs = await extractChunk(
-          engine.forNote?.(change.note) ?? engine,
+          engine,
           request.registry,
           chunk,
-          (part) => buildIncrementalPrompt(change.note, part, context, request.registry),
+          (part) => buildIncrementalPrompt(change.note, part, context, request.registry, thread),
           bisectDiff,
         );
-        for (const out of outs) outputs.push(dropSplitCauses(restoreOutputBrackets(out, change.diff), change.diff, change.note));
+        for (const out of outs) outputs.push(dropSplitCauses(restoreOutputBrackets(ownEdgesOnly(out, thread, change.diff), `${thread}\n${change.diff}`), change.diff, change.note));
       }
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
@@ -1085,7 +1213,7 @@ export async function extractIncremental(
     return { outputs, context };
   };
 
-  const results = await mapNotesByEngine(engine, changes, (c) => c.note, clampExtractConcurrency(concurrency, 1), async (change) => {
+  const results = await mapNotePool(changes, clampExtractConcurrency(concurrency, 1), async (change) => {
     const result = await extractNote(change);
     tick(); // 닫힘(진행 보고)은 완료 순 — 병합은 아래에서 입력 순으로 수렴한다
     return result;
@@ -1199,6 +1327,8 @@ export async function extractReindex(
   concurrency?: number,
   /** A/B 후보의 추가 규칙 (ISSUE-1262) — **품질 하네스만 넘긴다.** 요청 본문에서 오지 않는다(지시문 주입 길이 된다). */
   candidateRules?: readonly string[],
+  /** 노트마다의 앞선 메일 (ISSUE-2097) — `extractIncremental` 과 같다. */
+  threads?: ReadonlyMap<string, string>,
 ): Promise<ReindexResponse> {
   validateRegistry(request.registry);
   const budget = request.budget ?? DEFAULT_CONTEXT_BUDGET;
@@ -1221,9 +1351,10 @@ export async function extractReindex(
   type NoteResult = { held: HeldNote } | { outputs: EngineOutput[] };
   // 노트 하나의 추출 — 청크는 노트 안 직렬이다 (AC2).
   const extractNote = async ({ note, body }: ReindexNote): Promise<NoteResult> => {
+    const thread = threads?.get(note) ?? "";
     let chunks: string[];
     try {
-      chunks = splitBody(body, budget);
+      chunks = splitBody(body, budget - estimateTokens(thread));
     } catch (e) {
       return { held: heldFromSplitFailure(note, e) }; // 분할 실패 = 영구 (ISSUE-852)
     }
@@ -1232,13 +1363,13 @@ export async function extractReindex(
     try {
       for (const chunk of chunks) {
         const outs = await extractChunk(
-          engine.forNote?.(note) ?? engine,
+          engine,
           request.registry,
           chunk,
-          (part) => buildReindexPrompt(note, part, request.registry, candidateRules),
+          (part) => buildReindexPrompt(note, part, request.registry, candidateRules, thread),
           bisectBody,
         );
-        for (const out of outs) outputs.push(dropSplitCauses(restoreOutputBrackets(out, body), body, note));
+        for (const out of outs) outputs.push(dropSplitCauses(restoreOutputBrackets(ownEdgesOnly(out, thread, body), `${thread}\n${body}`), body, note));
       }
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
@@ -1247,7 +1378,7 @@ export async function extractReindex(
     return { outputs };
   };
 
-  const results = await mapNotesByEngine(engine, notes, (n) => n.note, clampExtractConcurrency(concurrency, 1), async (noteInput) => {
+  const results = await mapNotePool(notes, clampExtractConcurrency(concurrency, 1), async (noteInput) => {
     const result = await extractNote(noteInput);
     tick(); // 닫힘(진행 보고)은 완료 순 — 병합은 아래에서 입력 순으로 수렴한다
     return result;

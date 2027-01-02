@@ -20,6 +20,7 @@ import type { CollectState, VaultFileStat } from "./collect.js";
 import { participationOf, type Participation } from "./tracker-participation.js";
 import { keptEntryStats, sourceEntryPath, sourceIssueMd, sourceKnownStats, type SourceReader } from "./sources.js";
 import { assertPersonalSolo, type PersonalSoloFacts } from "./personal-solo.js";
+import type { ConfluenceSynthesisPage } from "./synthesis.js";
 import { ATLASSIAN_ALLOWED_SCOPES } from "./oauth-scopes.js"; // 잎 — 금고 본체를 번들로 끌고 가지 않는다
 
 export class AtlassianError extends Error {
@@ -281,7 +282,58 @@ export function synthesisPageAdf(md: string): string {
 
 export interface AtlassianSynthesisClient {
   /** 공간 키 아래 페이지 생성 — ADF 본문 그대로 싣는다. 공간 해석(키→id)·전송은 어댑터 몫이다. */
-  createPage(spaceKey: string, title: string, adf: string): Promise<{ id: string }>;
+  createPage(spaceKey: string, title: string, adf: string): Promise<{ id: string; version: number }>;
+  /** 지금 연결된 사이트의 id. */
+  site(): Promise<string>;
+  /** 본문 바꿔 쓰기 — `version` 은 지금 버전 + 1 이어야 한다. */
+  updatePage(id: string, title: string, adf: string, version: number): Promise<void>;
+  /** 제목만 바꾸고 지금 버전을 돌려준다 — 읽기 권한 없이 버전을 아는 길이다. */
+  retitlePage(id: string, title: string): Promise<{ version: number }>;
+}
+
+/**
+ * 정리된 노트를 페이지 하나에 쓴다 (ISSUE-2075) — 전에 만든 페이지가 있으면 고쳐 쓰고, 없거나 지워졌으면 새로 만든다.
+ * 사람이 그 페이지를 고쳤으면 적어 둔 버전이 어긋난다. 그때는 제목 바꾸기의 답으로 지금 버전을 알아낸다.
+ */
+export async function deliverConfluenceSynthesis(
+  client: AtlassianSynthesisClient,
+  space: string,
+  title: string,
+  md: string,
+  prev: ConfluenceSynthesisPage | null,
+): Promise<ConfluenceSynthesisPage> {
+  const adf = synthesisPageAdf(md);
+  const site = await client.site();
+  const own = prev !== null && prev.site === site && prev.space === space ? prev : null;
+  const status = (e: unknown) => (e instanceof AtlassianApiError ? e.status : null);
+  const overwrite = async (page: ConfluenceSynthesisPage, name: string): Promise<ConfluenceSynthesisPage> => {
+    let version = page.version + 1;
+    try {
+      await client.updatePage(page.id, name, adf, version);
+    } catch (e) {
+      if (status(e) !== 400 && status(e) !== 409) throw e;
+      version = (await client.retitlePage(page.id, name)).version + 1;
+      await client.updatePage(page.id, name, adf, version);
+    }
+    return { ...page, version };
+  };
+  const write = async (name: string): Promise<ConfluenceSynthesisPage> => {
+    if (own !== null) {
+      try {
+        return await overwrite(own, name);
+      } catch (e) {
+        if (status(e) !== 404) throw e;
+      }
+    }
+    return { site, space, ...(await client.createPage(space, name, adf)) };
+  };
+  try {
+    return await write(title);
+  } catch (e) {
+    // 한 공간에 같은 제목의 페이지는 둘일 수 없다.
+    if (status(e) !== 400) throw e;
+    return write(`${title} (OntoFlow)`);
+  }
 }
 
 // ---- 내용 스탬프 (FNV-1a 32bit) — #312 위키와 같은 결: 결정적·무변 재수집 0 ----

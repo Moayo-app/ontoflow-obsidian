@@ -2,6 +2,8 @@
 // 이 모듈은 로그를 쓰지 않고, 오류에 토큰도 응답 원문도 되비치지 않는다 (AC5).
 import type {
   CanonicalDump,
+  NoteMove,
+  ConfluenceSynthesisPage,
   PeekedInboxNote,
   ContextEdge,
   SynthesisInput,
@@ -18,7 +20,7 @@ import type {
   ReindexNote,
   ProblemKey,
 } from "./core.js";
-import { problemKeysOf } from "./core.js";
+import { confluenceSynthesisPage, problemKeysOf } from "./core.js";
 import type { PluginProblemCode } from "./plugin-error.js";
 import type { CanonicalMode } from "./settings.js";
 
@@ -121,10 +123,12 @@ export interface HubClient extends Extractor {
   /** 합성 판정 (#59) — 소스 부분 그래프 → 정리 노트 (파일 자리 쓰기는 호출자 몫). */
   synthesize(input: SynthesisInput, lang: SynthesisLang): Promise<SynthesisNote>;
   /** 합성 API 출고 (#56·#57 쓰기 경로) — 마커는 허브가 목적지 메타로 입힌다. */
-  synthesizeTo(dest: "onenote" | "evernote" | "confluence", title: string, md: string): Promise<void>;
+  /** `page` 는 전에 만든 Confluence 페이지다 (ISSUE-2075) — 고쳐 쓴 페이지를 돌려준다. 다른 목적지와 옛 허브는 null. */
+  synthesizeTo(dest: "onenote" | "evernote" | "confluence", title: string, md: string, page?: ConfluenceSynthesisPage | null): Promise<ConfluenceSynthesisPage | null>;
   /** PG 정본 (#63) — 적재·반영: 자격증명은 금고의 postgres 꼴, 내용은 사용자 PG 에만 산다. */
   canonicalLoad(): Promise<CanonicalDump>;
-  canonicalFlush(dump: CanonicalDump): Promise<{ rev: number }>;
+  /** `moved` 는 지난 반영 뒤 이름이 바뀐 노트다 (ISSUE-1683) — 덤프는 상태라 그 사실을 싣지 못한다. 옛 허브는 무시한다. */
+  canonicalFlush(dump: CanonicalDump, moved?: readonly NoteMove[]): Promise<{ rev: number }>;
   /**
    * PG 수집함 2단 드레인 (#81 · #439 ③) — 받기(peek)는 지우지 않고 id 를 함께 돌려주고,
    * 삭제 확인(ack)은 vault 파일로 확정한 id 만 든다: 응답 유실·파일 쓰기 실패에도 소실 0.
@@ -137,7 +141,7 @@ export interface HubClient extends Extractor {
    * 찾기가 공유 표시만 읽는 재료다. 워크스페이스 미선택이면 호출 전에 명시 오류로 선다.
    */
   workspaceLoad(): Promise<CanonicalDump>;
-  workspaceFlush(dump: CanonicalDump): Promise<{ rev: number }>;
+  workspaceFlush(dump: CanonicalDump, moved?: readonly NoteMove[]): Promise<{ rev: number }>;
   /** 내 워크스페이스 목록 (#295 꼴 승계) — 설정 탭 전환기의 재료. */
   listWorkspaces(): Promise<WorkspaceSummary[]>;
   /**
@@ -224,17 +228,17 @@ export function hubClient(
     extractIncremental: (c) => post<PipelineIncrementalResponse>("/v1/extract/incremental", billed({ ...c })),
     extractReindex: (c) => post<PipelineReindexResponse>("/v1/extract/reindex", billed({ ...c })),
     synthesize: (input, lang) => post<SynthesisNote>("/v1/synthesize", billed({ input, lang })),
-    synthesizeTo: async (dest, title, md) => {
-      await post(`/v1/synthesize/${dest}`, billed({ title, md }));
-    },
+    synthesizeTo: async (dest, title, md, page = null) =>
+      confluenceSynthesisPage(await post(`/v1/synthesize/${dest}`, billed(page === null ? { title, md } : { title, md, page }))),
     canonicalLoad: () => post<CanonicalDump>("/v1/canonical/pg/load", {}),
-    canonicalFlush: (dump) => post<{ rev: number }>("/v1/canonical/pg/flush", { dump }),
+    canonicalFlush: (dump, moved = []) => post<{ rev: number }>("/v1/canonical/pg/flush", { dump, ...(moved.length === 0 ? {} : { moved }) }),
     canonicalPeekInbox: () => post<{ notes: PeekedInboxNote[] }>("/v1/canonical/pg/inbox/peek", {}),
     canonicalAckInbox: async (ids) => {
       await post("/v1/canonical/pg/inbox/ack", { ids: [...ids] });
     },
     workspaceLoad: () => post<CanonicalDump>("/v1/canonical/pg/load", { orgId: requireWorkspace() }),
-    workspaceFlush: (dump) => post<{ rev: number }>("/v1/canonical/pg/flush", { orgId: requireWorkspace(), dump }),
+    workspaceFlush: (dump, moved = []) =>
+      post<{ rev: number }>("/v1/canonical/pg/flush", { orgId: requireWorkspace(), dump, ...(moved.length === 0 ? {} : { moved }) }),
     ping: async () => {
       await call("GET", "/v1/account");
     },

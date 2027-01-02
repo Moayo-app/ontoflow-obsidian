@@ -23,9 +23,9 @@
 // noteName — 투영(project.ts)의 「경로 → 노트 이름」과 같은 식이다. 정본 경계는 투영 모듈을 모르므로 수집 쪽 것을 쓴다
 // (두 식이 갈리면 부분 적재 등가 시험이 선다 — 이름으로 찾는 노트).
 import type { SqlValue } from "sql.js";
-import type { SharedRows } from "./shared-rows.js";
+import type { PeerIssueRow, SharedRows } from "./shared-rows.js";
 import type { ProblemKey } from "./problem-code.js";
-import { sameDecision, shownDecisions, type NoteDecision, type NoteDecisionRow } from "./note-decisions.js";
+import { sameDecision, shownDecisions, whyOnlyPrint, withoutGoneMails, withoutPurged, withoutWhy, type NoteDecision, type NoteDecisionRow } from "./note-decisions.js";
 import { CLEARED_STAT, noteName } from "./collect.js";
 import { isContactShaped } from "./hub.js";
 import { eraseUniqueIds, hasUniqueId } from "./unique-ids.js";
@@ -45,6 +45,7 @@ import {
 } from "./graph-path.js";
 import { SHARE_MARK_PREFIX, shareMarksOf, shareTitlesOf, type ShareMark } from "./share-marks.js";
 import { parseNodeProps } from "./node-props.js";
+import { movedPath, type NoteMove } from "./note-moves.js";
 import { CONTRACT_RULES, contractVerdict } from "./contract-verdict.js";
 import { pathEvidenceSql } from "./path-name.js";
 import { isIdentifierPrefixVariant, isRootVariant, isSpellingVariant, spellingKeyOf, titleStrippedOf } from "./normalize.js";
@@ -681,6 +682,8 @@ export async function flushCanonicalToPg(
   dump: CanonicalDump,
   /** 같은 트랜잭션에 실을 문장 — 평결과 그 기록이 그래프와 함께 서거나 함께 물러난다 (ISSUE-1315). */
   extra: readonly PgStatement[] = [],
+  /** 지난 저장 뒤 이름이 바뀐 노트 (ISSUE-1683) — 걷은 관계의 기록이 새 이름을 따라간다. */
+  moved: readonly NoteMove[] = [],
 ): Promise<{ rev: number; blocked: number }> {
   assertCanonicalSchema(schema);
   if (dump.schema !== CANONICAL_DUMP_SCHEMA) {
@@ -689,7 +692,8 @@ export async function flushCanonicalToPg(
   assertCanonicalRows(dump); // 받는 문에서 거절해야 읽기 화면 전부가 인질이 되지 않는다 (ISSUE-569)
   const s = schema;
   const next = dump.rev + 1;
-  const kept = await withoutRetracted(session, schema, dump);
+  const retracted = await liveRetractions(session, schema, dump, moved);
+  const kept = await withoutRetracted(session, schema, dump, retracted.docs, moved);
   const statements = canonicalReplaceStatements(schema, await withKeptExcerpts(session, schema, kept), next);
   // 가드 — 첫 flush(rev 0·meta 비어 있음)는 부재 허용, 그 뒤는 rev 일치가 조건이다.
   const guard: PgStatement =
@@ -698,7 +702,7 @@ export async function flushCanonicalToPg(
           sql: `SELECT 1 AS ok WHERE NOT EXISTS (SELECT 1 FROM ${s}.canonical_meta WHERE key = 'rev' AND value <> '0')`,
         }
       : { sql: `SELECT 1 AS ok FROM ${s}.canonical_meta WHERE key = 'rev' AND value = $1`, params: [String(dump.rev)] };
-  await session.transact([...statements, ...extra], guard);
+  await session.transact([...statements, ...retracted.statements, ...extra], guard);
   return { rev: next, blocked: dump.edges.length - kept.edges.length };
 }
 
@@ -876,7 +880,9 @@ export async function flushCanonicalDeltaToPg(
   // 걷어 둔 관계 — 새 관계와 끝점 · 동사 · 출처가 달라진 관계만 묻는다. 그대로인 관계는 이미 서 있는 행이라 막히지 않는다.
   const wasEdge = new Map(base.edges.map((e) => [e.id, logicalKey(e)]));
   const fresh = dump.edges.filter((e) => wasEdge.get(e.id) !== logicalKey(e));
-  const allowed = new Set(fresh.length === 0 ? fresh : (await withoutRetracted(session, schema, { ...dump, edges: fresh })).edges);
+  const allowed = new Set(
+    fresh.length === 0 ? fresh : (await withoutRetracted(session, schema, { ...dump, edges: fresh }, (await liveRetractions(session, schema, dump)).docs)).edges,
+  );
   const blockedIds = new Set(fresh.filter((e) => !allowed.has(e)).map((e) => e.id));
   // 발췌 잇기 — 전량 치환이 PG 에서 읽던 「같은 논리 관계의 발췌」를 base 에서 읽는다(가드가 둘이 같음을 보증한다).
   const excerptKey = (e: { s: string; v: string; o: string; src_note: string | null }): string => `${e.s}\u0000${e.v}\u0000${e.o}\u0000${e.src_note ?? ""}`;
@@ -923,6 +929,56 @@ export async function flushCanonicalDeltaToPg(
 }
 
 /**
+ * 살아 있는 철회를 읽고, 이름이 바뀐 노트의 것은 새 이름으로 옮긴다 (ISSUE-1683). 옮긴 기록은 그래프와 한 트랜잭션에 선다.
+ * 같은 묶음이 다시 오면, 비운 이름을 다른 노트가 쓴 경우 엉뚱한 노트로 옮겨 간다 — 지금 선 이름에서 떠나는 이름 변경의 id 를
+ * 기록에 남겨 건너뛴다(그 이름에 오기 전의 일이다). 위키링크 관계의 주어는 노트 이름이라 함께 바꾼다(`departNotes` 와 같은 규칙).
+ */
+async function liveRetractions(
+  session: PgCanonicalSession,
+  schema: string,
+  dump: CanonicalDump,
+  moved: readonly NoteMove[] = [],
+): Promise<{ docs: VerdictDoc[]; statements: PgStatement[] }> {
+  if (dump.rev === 0) return { docs: [], statements: [] }; // 첫 flush — 스키마도 판단도 아직 없다
+  await session.transact([decisionTable(schema)]);
+  const rows = (await session.query(
+    `SELECT id, head, doc FROM ${schema}.canonical_decisions WHERE kind = 'retract' AND undone_at IS NULL`,
+  )) as { id: string; head: string; doc: string }[];
+  const statements: PgStatement[] = [];
+  const docs = rows.map((row) => {
+    let doc = JSON.parse(row.doc) as VerdictDoc;
+    let head = JSON.parse(row.head) as DecisionHead;
+    const seen = new Set(doc.moves);
+    let changed = false;
+    for (const m of moved) {
+      if (seen.has(m.id) || !doc.removed.some((e) => e.src_note === m.from)) continue;
+      changed = true;
+      const was = noteName(m.from);
+      const now = noteName(m.to);
+      const linked = doc.removed.some((e) => e.src_note === m.from && e.origin === "wikilink" && e.sn === was);
+      if (head.note === m.from) head = { ...head, note: m.to, ...(linked && head.s === was ? { s: now } : {}) };
+      doc = {
+        ...doc,
+        removed: doc.removed.map((e) =>
+          e.src_note !== m.from
+            ? e
+            : { ...e, src_note: m.to, ...(e.origin === "wikilink" && e.sn === was && was !== now ? { s: "", sn: now } : {}) }, // 새 이름의 노드는 이름으로 찾는다
+        ),
+      };
+    }
+    if (!changed) return doc;
+    const { removed } = doc;
+    doc = { ...doc, moves: moved.filter((m) => removed.some((e) => e.src_note === m.from)).map((m) => m.id) };
+    statements.push({
+      sql: `UPDATE ${schema}.canonical_decisions SET head = $1, doc = $2 WHERE id = $3`,
+      params: [JSON.stringify(head), JSON.stringify(doc), row.id],
+    });
+    return doc;
+  });
+  return { docs, statements };
+}
+
+/**
  * 걷은 관계는 다시 서지 않는다 (ISSUE-1305) — 판단 기록의 살아 있는 철회(콘솔 · 대화)와 같은 주장의 자동 관계가 **새로**
  * 들어오면 뺀다. 되돌리면 그 행이 닫혀 막는 것도 풀린다. 사람이 정한 관계와 다른 노트의 같은 주장은 지나가고, 이미 서
  * 있는 행은 지우지 않는다(합치기가 옮겨 온 관계를 지우면 합치기 되돌리기가 그것을 잃는다).
@@ -937,13 +993,14 @@ export async function flushCanonicalDeltaToPg(
  *   남긴 쪽이다 — 평결 기록은 걷은 쪽만 싣는다).
  * 읽기가 가드 밖인 것은 `withKeptExcerpts` 와 같다 — 그 사이 선 판단은 rev 를 올려 이 쓰기를 409 로 꺾는다.
  */
-async function withoutRetracted(session: PgCanonicalSession, schema: string, dump: CanonicalDump): Promise<CanonicalDump> {
-  if (dump.rev === 0) return dump; // 첫 flush — 스키마도 판단도 아직 없다
-  await session.transact([decisionTable(schema)]);
-  const rows = (await session.query(
-    `SELECT doc FROM ${schema}.canonical_decisions WHERE kind = 'retract' AND undone_at IS NULL`,
-  )) as { doc: string }[];
-  if (rows.length === 0) return dump;
+async function withoutRetracted(
+  session: PgCanonicalSession,
+  schema: string,
+  dump: CanonicalDump,
+  docs: readonly VerdictDoc[],
+  moved: readonly NoteMove[] = [],
+): Promise<CanonicalDump> {
+  if (docs.length === 0) return dump;
   const ids = new Set(dump.nodes.map((n) => n.id));
   const nameOf = new Map(dump.nodes.map((n) => [n.id, n.name]));
   const byName = new Map([...dump.aliases.map((a) => [a.alias, a.node_id] as const), ...dump.nodes.map((n) => [n.name, n.id] as const)]);
@@ -956,8 +1013,7 @@ async function withoutRetracted(session: PgCanonicalSession, schema: string, dum
   const system = new Set(SYSTEM_META_VERBS.map((v) => v.id));
   type Claim = { s: string; o: string; v: string; note: string | null; verdict: boolean };
   const byNote = new Map<string | null, Claim[]>();
-  const all: Claim[] = rows.flatMap((r) => {
-    const doc = JSON.parse(r.doc) as VerdictDoc;
+  const all: Claim[] = docs.flatMap((doc) => {
     return doc.removed.map((e) => {
       const s = end(e.s, e.sn);
       const o = end(e.o, e.on);
@@ -992,7 +1048,13 @@ async function withoutRetracted(session: PgCanonicalSession, schema: string, dum
   };
   const back = dump.edges.filter((e) => e.by === "auto" && blocks(e));
   if (back.length === 0) return dump;
-  const standing = new Set((await edgesTouching(session, schema, [...new Set(back.map((e) => e.s))])).map(logicalKey));
+  // 이름만 바뀐 노트의 관계는 이미 서 있던 행이다 — 옛 이름으로 선 것도 새 이름으로 견준다 (ISSUE-1683).
+  const standing = new Set(
+    (await edgesTouching(session, schema, [...new Set(back.map((e) => e.s))])).flatMap((e) => [
+      logicalKey(e),
+      logicalKey({ ...e, src_note: movedPath(e.src_note, moved) }),
+    ]),
+  );
   const blocked = new Set(back.filter((e) => !standing.has(logicalKey(e))));
   return { ...dump, edges: dump.edges.filter((e) => !blocked.has(e)) };
 }
@@ -1294,6 +1356,20 @@ export async function memosByNotePg(
   return new Map(rows.map((r) => [r.note, r]));
 }
 
+/** 이 노트들에서 따온 근거 문장을 지운다 (ISSUE-2006 — 연결을 해제한 소스). 관계는 남고, 사람이 정한 관계에서도 문장은 빠진다. */
+export async function clearExcerptsPg(session: PgCanonicalSession, schema: string, notes: readonly string[]): Promise<void> {
+  assertCanonicalSchema(schema);
+  for (let i = 0; i < notes.length; i += 1000) {
+    const params = notes.slice(i, i + 1000);
+    const marks = params.map((_, n) => `$${String(n + 1)}`).join(", ");
+    await session.transact([
+      ...ddl(schema),
+      { sql: `UPDATE ${schema}.canonical_edges SET excerpt = NULL WHERE excerpt IS NOT NULL AND src_note IN (${marks})`, params },
+      { sql: `UPDATE ${schema}.canonical_typing_proposals SET excerpt = NULL WHERE excerpt IS NOT NULL AND note IN (${marks})`, params },
+    ]);
+  }
+}
+
 /**
  * 메모 지우기 — 그 노트에서 자동으로 나온 관계와 아직 답하지 않은 질문을 함께 걷는다(`retractNote` 와 같은 규율).
  * 사람이 정한 관계는 출처를 잃은 채 남고, 메모에서 따온 발췌는 지운다.
@@ -1314,6 +1390,52 @@ export async function deleteMemoPg(session: PgCanonicalSession, schema: string, 
     bumpRev(schema),
   ]);
   return true;
+}
+
+/**
+ * 회사 메일에서 한 사람 지우기 (ISSUE-2091) — 그 이름이 든 메일 노트를 통째로 걷고, 이어진 데 없이 남은 그 이름의 노드를 지운다.
+ * 걷은 메일은 다음 가져오기가 이름을 뺀 글로 다시 읽는다. 다른 소스의 노트에서 나온 관계는 건드리지 않는다.
+ */
+export async function eraseMailPersonPg(session: PgCanonicalSession, schema: string, found: readonly string[], name: string): Promise<string[]> {
+  assertCanonicalSchema(schema);
+  await session.transact(ddl(schema));
+  const like = `%${escapeLike(name)}%`;
+  // 본문 사본을 이미 비운 메일은 남은 관계의 이름과 근거 문장으로 찾는다.
+  const left = await session.query(
+    `SELECT DISTINCT e.src_note AS note FROM ${schema}.canonical_edges e
+     JOIN ${schema}.canonical_nodes a ON a.id = e.s JOIN ${schema}.canonical_nodes b ON b.id = e.o
+     WHERE e.src_note LIKE 'msmail:/%' AND (a.name LIKE $1 ESCAPE '\\' OR b.name LIKE $1 ESCAPE '\\' OR e.excerpt LIKE $1 ESCAPE '\\')`,
+    [like],
+  );
+  const notes = [...new Set([...found, ...left.map((r) => String(r.note))])];
+  const orphan = `SELECT id FROM ${schema}.canonical_nodes n WHERE n.name LIKE $1 ESCAPE '\\'
+    AND NOT EXISTS (SELECT 1 FROM ${schema}.canonical_edges e WHERE e.s = n.id OR e.o = n.id)`;
+  const statements: PgStatement[] = [];
+  for (let i = 0; i < notes.length; i += 1000) {
+    const params = notes.slice(i, i + 1000);
+    const marks = params.map((_, n) => `$${String(n + 1)}`).join(", ");
+    statements.push(
+      { sql: `DELETE FROM ${schema}.canonical_edges WHERE src_note IN (${marks})`, params },
+      { sql: `DELETE FROM ${schema}.canonical_typing_proposals WHERE note IN (${marks})`, params },
+      { sql: `DELETE FROM ${schema}.canonical_verb_proposal_pairs WHERE note IN (${marks})`, params },
+      { sql: `DELETE FROM ${schema}.hub_contract_notes WHERE note IN (${marks})`, params },
+    );
+  }
+  await session.transact([
+    ...statements,
+    { sql: `DELETE FROM ${schema}.canonical_decisions WHERE doc LIKE $1 ESCAPE '\\' AND doc LIKE '%msmail:/%'`, params: [like] },
+    // 정한 것의 근거 문장 — 비워 두면 다음 가져오기가 이름을 뺀 글로 다시 읽는다. 답장의 기록에는 앞선 메일의 문장도 들어 있다 (ISSUE-2097).
+    { sql: `UPDATE ${schema}.canonical_note_decisions SET items = '[]', hash = '' WHERE note LIKE 'msmail:/%' AND items LIKE $1 ESCAPE '\\'`, params: [like] },
+    {
+      sql: `DELETE FROM ${schema}.canonical_note_decision_removals
+        WHERE note LIKE 'msmail:/%' AND (topic LIKE $1 ESCAPE '\\' OR value LIKE $1 ESCAPE '\\' OR quote LIKE $1 ESCAPE '\\')`,
+      params: [like],
+    },
+    { sql: `DELETE FROM ${schema}.canonical_aliases WHERE node_id IN (${orphan})`, params: [like] },
+    { sql: `DELETE FROM ${schema}.canonical_nodes WHERE id IN (${orphan})`, params: [like] },
+    bumpRev(schema),
+  ]);
+  return notes;
 }
 
 // ---- 노트에서 정한 것 (ISSUE-1443) — 노트 한 장이 한 행이다. 남긴 메모처럼 덤프 밖이라 이관과 반출이 따로 나른다.
@@ -1402,6 +1524,8 @@ export async function loadNoteDecisionsPg(
   for (const r of await session.query(`SELECT note, print FROM ${schema}.canonical_note_decision_purges${where} ORDER BY note, print`)) {
     purged.set(String(r.note), [...(purged.get(String(r.note)) ?? []), String(r.print)]);
   }
+  // 앞선 메일의 문장이 든 기록은 그 메일이 가려져 있으면 함께 가린다 (ISSUE-2097).
+  const shut = closed === null ? null : new Set((await session.query(closedNotesSql(schema, closed))).map((r) => String(r.note)));
   return rows.map((r) => {
     const note = String(r.note);
     const gone = removed.get(note);
@@ -1409,7 +1533,7 @@ export async function loadNoteDecisionsPg(
     return {
       note,
       hash: String(r.hash),
-      items: JSON.parse(String(r.items)) as NoteDecision[],
+      items: (JSON.parse(String(r.items)) as NoteDecision[]).filter((d) => shut === null || !(d.from ?? []).some((n) => shut.has(n))),
       ...(gone === undefined ? {} : { removed: gone }),
       ...(prints === undefined ? {} : { purged: prints }),
     };
@@ -1422,10 +1546,13 @@ export async function withoutPurgedPg(session: PgCanonicalSession, schema: strin
   if (row.items.length === 0) return row;
   const rows = await session.query(`SELECT print FROM ${schema}.canonical_note_decision_purges WHERE note = $1`, [row.note]);
   const prints = new Set([...blocked, ...rows.map((r) => String(r.print))]);
-  return { ...row, items: row.items.filter((d) => d.print === undefined || !prints.has(d.print)) };
+  return { ...row, items: withoutPurged(row.items, prints) };
 }
 
-/** 맞는 기록을 되돌릴 사본 없이 지운다 — 이미 지워 둔 것까지. 남는 것은 문장의 지문뿐이다. */
+/**
+ * 맞는 기록을 되돌릴 사본 없이 지운다 — 이미 지워 둔 것까지. 남는 것은 문장의 지문뿐이다.
+ * 찾은 말이 이유에만 있으면 이유만 지우고 정한 것은 남긴다(ISSUE-2077).
+ */
 export async function purgeNoteDecisionsPg(
   session: PgCanonicalSession,
   schema: string,
@@ -1434,21 +1561,62 @@ export async function purgeNoteDecisionsPg(
   let count = 0;
   for (const row of await loadNoteDecisionsPg(session, schema)) {
     const removed = row.removed ?? [];
-    const gone = [...shownDecisions(row), ...removed].filter((d) => match(d, row.note));
-    if (gone.length === 0) continue;
+    const gone = [...shownDecisions(row), ...removed].filter((d) => match(withoutWhy(d), row.note));
     // 지움 표시와 짝인 원래 기록도 함께 간다 — 남으면 표시가 사라진 순간 다시 보인다.
-    const items = row.items.filter((d) => !gone.some((g) => sameDecision(g, d)));
+    const kept = row.items.filter((d) => !gone.some((g) => sameDecision(g, d)));
+    // 지운 표시가 붙은 기록의 이유까지 본다 — 표시를 되돌리면 다시 보인다.
+    const reasons = kept.filter((d) => d.why !== undefined && match(d, row.note));
+    if (gone.length + reasons.length === 0) continue;
+    const items = kept.map((d) => (reasons.includes(d) ? withoutWhy(d) : d));
     const copies = removed.filter((r) => gone.some((g) => sameDecision(g, r)));
-    const dropped = [...row.items.filter((d) => !items.includes(d)), ...copies];
-    const prints = new Set(dropped.flatMap((d) => (d.print === undefined ? [] : [d.print])));
+    const dropped = [...row.items.filter((d) => !kept.includes(d)), ...copies];
+    // 함께 지운 기록의 이유에도 찾은 말이 있으면 그 문장도 막는다 — 다른 기록의 이유로 돌아오지 않는다.
+    const named = dropped.filter((d) => d.why !== undefined && match({ topic: "", value: "", quote: d.why, on: null }, ""));
+    const prints = new Set([...dropped.flatMap((d) => [d.print, d.offerPrint]), ...[...reasons, ...named].map((d) => d.whyPrint)].filter((p) => p !== undefined));
     await session.transact([
       upsertNoteDecisions(schema, { ...row, items }),
       ...copies.map((d) => deleteRemoval(schema, row.note, d)),
       ...[...prints].map((print) => insertPurge(schema, row.note, print)),
     ]);
-    count += gone.length;
+    count += gone.length + reasons.length;
   }
   return count;
+}
+
+/** 이유만 지운다 (ISSUE-2077) — 정한 것은 남고, 노트를 다시 읽어도 그 문장은 이유로 돌아오지 않는다. 보이는 기록에 이유가 없으면 false 다. */
+export async function dropDecisionWhyPg(
+  session: PgCanonicalSession,
+  schema: string,
+  target: { note: string; topic: string; value: string },
+): Promise<boolean> {
+  const row = (await loadNoteDecisionsPg(session, schema)).find((r) => r.note === target.note);
+  const d = row === undefined ? undefined : shownDecisions(row).find((x) => x.topic === target.topic && x.value === target.value);
+  if (row === undefined || d?.why === undefined || d.whyPrint === undefined) return false;
+  const print = whyOnlyPrint(d.whyPrint);
+  await session.transact([upsertNoteDecisions(schema, { ...row, items: withoutPurged(row.items, new Set([print])) }), insertPurge(schema, row.note, print)]);
+  return true;
+}
+
+/**
+ * 앞선 메일이 없어진 기록을 지운다 (ISSUE-2097) — 사용자가 지워 둔 표시도 그 문장을 쥐고 있으면 함께다. 답장은 다음에 다시 읽힌다.
+ */
+export async function dropGoneMailDecisionsPg(session: PgCanonicalSession, schema: string, live: ReadonlySet<string>): Promise<void> {
+  for (const row of await loadNoteDecisionsPg(session, schema)) {
+    const next = withoutGoneMails(row, live);
+    if (next === null) continue;
+    const gone = row.items.filter((d) => !next.items.includes(d));
+    await session.transact([
+      upsertNoteDecisions(schema, next),
+      ...(row.removed ?? []).filter((r) => gone.some((g) => sameDecision(g, r))).map((d) => deleteRemoval(schema, row.note, d)),
+    ]);
+  }
+}
+
+/** 외부 AI 에 보내지 않는 글로 판정된 노트 전부 — 관리자가 연 자리의 것까지. */
+export async function contractHitsPg(session: PgCanonicalSession, schema: string): Promise<ReadonlySet<string>> {
+  assertCanonicalSchema(schema);
+  await ensureCanonicalSchema(session, schema);
+  return new Set([...(await contractRows(session, schema))].filter(([, r]) => r.hit === 1).map(([note]) => note));
 }
 
 /** 기록이 있는 노트 — 쓴 적 없는 데이터베이스에 표를 세우지 않는다. */
@@ -2625,6 +2793,8 @@ interface VerdictDoc extends EdgeChange {
   findingKey?: string;
   typings?: { s: string; o: string; note: string }[];
   verb?: string | null;
+  /** 이미 지난 노트 이름 변경의 id (ISSUE-1683) — 같은 묶음이 다시 와도 적용하지 않는다. */
+  moves?: string[];
 }
 interface MergeDoc {
   source: CanonicalDump["nodes"][number];
@@ -4566,6 +4736,57 @@ async function sharedRowsChunk(session: PgCanonicalSession, schemas: readonly st
     r.aliases.sort(by((a) => `${a.node_id}\u0000${a.alias}`));
   }
   return rows;
+}
+
+// ---- 같은 이슈로 이어진 지식 (ISSUE-2090) — 동료의 스키마 여럿을 읽는다. 거르는 것은 issue-links.ts 다 ----
+
+const NOTES_PER_QUERY = 500;
+/** 한 질의에 건너오는 줄의 합 — 동료 수로 나눈다. 넘으면 사용자가 확정한 관계가 먼저 온다. */
+const ISSUE_ROWS_PER_QUERY = 10_000;
+
+/**
+ * 동료의 스키마마다 이 노트들에서 나온 관계를 읽는다. 이름과 근거 문장은 판정의 재료이고 `projectIssueLinks` 를 지난 것만 나간다.
+ * DDL 도 쓰기도 없다. 아직 스키마가 없는 동료는 건너뛴다.
+ */
+export async function loadPeerIssueRowsPg(session: PgCanonicalSession, schemas: readonly string[], notes: readonly string[]): Promise<PeerIssueRow[]> {
+  for (const s of schemas) assertCanonicalSchema(s);
+  if (schemas.length === 0 || notes.length === 0) return [];
+  const found = new Set(
+    (
+      await session.query(
+        `SELECT table_schema AS sch FROM information_schema.tables
+         WHERE table_name = 'canonical_edges' AND table_schema IN (${schemas.map((_, i) => `$${String(i + 1)}`).join(", ")})`,
+        [...schemas],
+      )
+    ).map((r) => String(r.sch)),
+  );
+  const live = schemas.flatMap((s, m) => (found.has(s) ? [{ s, m }] : []));
+  if (live.length === 0) return [];
+  const most = Math.max(100, Math.floor(ISSUE_ROWS_PER_QUERY / live.length));
+  const out: PeerIssueRow[] = [];
+  for (let at = 0; at < notes.length; at += NOTES_PER_QUERY) {
+    const part = notes.slice(at, at + NOTES_PER_QUERY);
+    const marks = part.map((_, i) => `$${String(i + 1)}`).join(", ");
+    const rows = await session.query(
+      live
+        .map(
+          ({ s, m }) => `SELECT ${String(m)} AS m, x.* FROM (
+            SELECT e.id, e.s, sn.name AS s_name, e.v, e.o, n2.name AS o_name, e.confidence, e.fallback, e.by, e.src_note AS note, e.excerpt
+            FROM ${s}.canonical_edges e JOIN ${s}.canonical_nodes sn ON sn.id = e.s JOIN ${s}.canonical_nodes n2 ON n2.id = e.o
+            WHERE e.src_lost = 0 AND e.excerpt IS NOT NULL AND e.src_note IN (${marks})
+            ORDER BY CASE WHEN e.by = 'user' THEN 0 ELSE 1 END, e.id LIMIT ${String(most)}) x`,
+        )
+        .join(" UNION ALL "),
+      [...part],
+    );
+    for (const r of rows) {
+      out.push({
+        m: Number(r.m), id: String(r.id), s: String(r.s), sName: String(r.s_name), v: String(r.v), o: String(r.o), oName: String(r.o_name),
+        confidence: Number(r.confidence), fallback: Number(r.fallback), by: String(r.by), note: String(r.note), excerpt: String(r.excerpt),
+      });
+    }
+  }
+  return out;
 }
 
 // ---- 가져온 글의 원문 (ISSUE-2006) — 수집 상태에 든 본문과 대화 메모를 그 자리에서 찾는다. 새로 저장하는 것은 없다.

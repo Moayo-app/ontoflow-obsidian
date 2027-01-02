@@ -46,6 +46,39 @@ export function saveSynthesisLang(store: GraphStore, lang: SynthesisLang): void 
   store.db.run("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [LANG_KEY, lang]);
 }
 
+// ---- 우리가 만든 Confluence 페이지 (ISSUE-2075) ----
+
+/** 다음 동기화가 새로 만들지 않고 고쳐 쓸 페이지. 번호는 사이트마다 따로라 사이트까지 같아야 같은 페이지다. */
+export interface ConfluenceSynthesisPage {
+  site: string;
+  space: string;
+  id: string;
+  version: number;
+}
+
+export function confluenceSynthesisPage(value: unknown): ConfluenceSynthesisPage | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { site, space, id, version } = value as Record<string, unknown>;
+  if (typeof site !== "string" || typeof space !== "string" || typeof id !== "string" || !/^\d+$/.test(id)) return null;
+  return typeof version === "number" && Number.isInteger(version) && version > 0 ? { site, space, id, version } : null;
+}
+
+const CONFLUENCE_PAGE_KEY = "synthesis_page_confluence";
+
+/** 사용자 데이터베이스에 적어 둔 페이지 — 허브에는 남기지 않는다. */
+export function loadConfluencePage(store: GraphStore): ConfluenceSynthesisPage | null {
+  const raw = all(store, "SELECT value FROM meta WHERE key = ?", [CONFLUENCE_PAGE_KEY])[0]?.value;
+  try {
+    return typeof raw === "string" ? confluenceSynthesisPage(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveConfluencePage(store: GraphStore, page: ConfluenceSynthesisPage): void {
+  store.db.run("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [CONFLUENCE_PAGE_KEY, JSON.stringify(page)]);
+}
+
 // ---- 소스 부분 그래프 (합성 트리거의 입력 — 수집 소스 단위) ----
 
 export interface SynthesisEdge {
@@ -202,7 +235,7 @@ export const SYNTHESIS_SCHEMA: Record<string, unknown> = {
  * (추출 PROMPT_VERSION 과 같은 기구). 소급은 재색인이 아니라 **다음 합성의 자연 덮어쓰기**다 —
  * 소스별 고정 경로(AC4)라 버전 업 뒤 첫 동기화가 구판을 덮는다.
  */
-export const SYNTHESIS_PROMPT_VERSION = "s2"; // 영어 지시문이 더해졌다 (ISSUE-2063) — 한국어 자구는 s1 그대로다
+export const SYNTHESIS_PROMPT_VERSION = "s3"; // 큰 그래프를 조각으로 나눠 쓰고 묶는 지시문이 더해졌다 (ISSUE-2023) — 조각 하나의 지시문은 s2 그대로다
 
 const SYNTHESIS_HEAD: Record<SynthesisLang, (sourceId: string) => string[]> = {
   ko: (sourceId) => [
@@ -236,8 +269,14 @@ export interface SynthesisNote {
   md: string;
 }
 
-// 엔진 출력 → 결정적 md. 구조 위반은 명시 오류다 — 임의 보정 0.
-export function decideSynthesis(engineText: string, input: SynthesisInput): SynthesisNote {
+interface SynthesisDoc {
+  title: string;
+  summary: string;
+  sections: { heading: string; bullets: string[] }[];
+}
+
+// 엔진 출력 → 구조. 구조 위반은 명시 오류다 — 임의 보정 0.
+function parseSynthesisDoc(engineText: string): SynthesisDoc {
   let parsed: unknown;
   try {
     parsed = JSON.parse(engineText);
@@ -261,18 +300,159 @@ export function decideSynthesis(engineText: string, input: SynthesisInput): Synt
     }
   }
   if (problems.length > 0) throw new SynthesisError(problems);
+  return {
+    title: (doc.title as string).trim(),
+    summary: (doc.summary as string).trim(),
+    sections: (sections as { heading: string; bullets: string[] }[]).map((s) => ({
+      heading: s.heading.trim(),
+      bullets: s.bullets.map((b) => b.trim()),
+    })),
+  };
+}
+
+function renderSynthesisDoc(doc: SynthesisDoc): SynthesisNote {
   const body = [
-    `# ${(doc.title as string).trim()}`,
+    `# ${doc.title}`,
     "",
-    (doc.summary as string).trim(),
-    ...(sections as { heading: string; bullets: string[] }[]).flatMap((s) => [
-      "",
-      `## ${s.heading.trim()}`,
-      ...s.bullets.map((b) => `- ${b.trim()}`),
-    ]),
+    doc.summary,
+    ...doc.sections.flatMap((s) => ["", `## ${s.heading}`, ...s.bullets.map((b) => `- ${b}`)]),
     "",
   ].join("\n");
-  return { title: (doc.title as string).trim(), md: body };
+  return { title: doc.title, md: body };
+}
+
+// 엔진 출력 → 결정적 md. 구조 위반은 명시 오류다 — 임의 보정 0.
+export function decideSynthesis(engineText: string, _input: SynthesisInput): SynthesisNote {
+  return renderSynthesisDoc(parseSynthesisDoc(engineText));
+}
+
+/**
+ * 한 번에 엔진에 보내는 관계 수 (ISSUE-2023) — 한 모델은 관계 96개를 한 번에 받으면 같은 줄을 되풀이하다 끝맺지 못했다.
+ * 48개씩은 네 번 모두 기준을 넘었고 64개부터 지어낸 이름과 빠진 관계가 나왔다(실측은 합성 픽스처 README).
+ */
+export const SYNTHESIS_MAX_EDGES_PER_CALL = 48;
+
+/** 관계가 많으면 같은 크기의 조각으로 나눈다 — 입력 순서(주어 이름 순)를 지켜 같은 이름의 관계가 한 조각에 모인다. */
+export function splitSynthesisInput(input: SynthesisInput, max = SYNTHESIS_MAX_EDGES_PER_CALL): SynthesisInput[] {
+  if (input.edges.length <= max) return [input];
+  const n = input.edges.length;
+  const count = Math.ceil(n / max);
+  const parts: SynthesisInput[] = [];
+  for (let i = 0; i < count; i++) {
+    const edges = input.edges.slice(Math.floor((i * n) / count), Math.floor(((i + 1) * n) / count));
+    parts.push({ sourceId: input.sourceId, nodes: [...new Set(edges.flatMap((e) => [e.s, e.o]))].sort(), edges });
+  }
+  return parts;
+}
+
+/** 나눠 쓴 조각을 한 노트로 묶을 때의 제목·요약 스키마. 섹션은 조각의 것을 그대로 잇는다. */
+export const SYNTHESIS_JOIN_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    title: { type: "string", minLength: 1, maxLength: 120 },
+    summary: { type: "string", minLength: 1 },
+  },
+  required: ["title", "summary"],
+  additionalProperties: false,
+};
+
+const SYNTHESIS_JOIN_HEAD: Record<SynthesisLang, string[]> = {
+  ko: [
+    "당신은 나눠 쓴 정리 노트를 한 노트로 묶는 서기다. 아래는 같은 소스를 조각으로 나눠 쓴 노트의 제목과 요약이다.",
+    "전체를 아우르는 제목 하나와 두세 문장의 한국어 요약을 쓴다. 규칙: ① [[ ]] 위키링크는 아래에 있는 것만 글자 그대로",
+    "쓴다 ② 아래에 없는 사실을 지어내지 않는다.",
+  ],
+  en: [
+    "You are a clerk who joins a note that was written in parts. Below are the titles and summaries of the parts, all from",
+    "one source. Write one title for the whole note and a summary of two or three sentences in English. Rules: ① Use only",
+    "the [[ ]] wikilinks that appear below, copied exactly ② Do not make up facts that are not below.",
+  ],
+};
+
+export function buildSynthesisJoinCall(docs: readonly { title: string; summary: string }[], lang: SynthesisLang): EngineCall {
+  const parts = docs.flatMap((d, i) => ["", `## ${i + 1}. ${d.title}`, d.summary]);
+  return { model: ENGINE_MODEL, think: false, temperature: 0, prompt: [...SYNTHESIS_JOIN_HEAD[lang], ...parts].join("\n"), schema: SYNTHESIS_JOIN_SCHEMA };
+}
+
+async function joinSynthesisDocs(engine: Engine, docs: readonly SynthesisDoc[], lang: SynthesisLang): Promise<SynthesisDoc> {
+  const call = buildSynthesisJoinCall(docs, lang);
+  assertEngineContract(call as unknown as Record<string, unknown>);
+  const text = await engine.complete(call);
+  let head: { title?: unknown; summary?: unknown };
+  try {
+    head = JSON.parse(text) as typeof head;
+  } catch (e) {
+    throw new SynthesisError([`엔진 출력이 JSON 이 아닙니다 (${(e as Error).name})`]); // 입력 조각을 싣지 않는다 — parseSynthesisDoc 와 같다
+  }
+  if (typeof head.title !== "string" || head.title.trim() === "" || typeof head.summary !== "string" || head.summary.trim() === "") {
+    throw new SynthesisError(["묶은 노트의 제목이나 요약이 없습니다"]);
+  }
+  // 같은 머리글의 섹션은 하나로 모은다 — 조각마다 「인과」가 따로 서지 않게.
+  const sections: SynthesisDoc["sections"] = [];
+  for (const s of docs.flatMap((d) => d.sections)) {
+    const same = sections.find((x) => x.heading === s.heading);
+    if (same) same.bullets.push(...s.bullets);
+    else sections.push({ heading: s.heading, bullets: [...s.bullets] });
+  }
+  return { title: head.title.trim(), summary: head.summary.trim(), sections };
+}
+
+const FINAL_CONSONANT = (name: string): boolean | null => {
+  const ch = name.at(-1) ?? "";
+  const code = ch.charCodeAt(0);
+  if (code >= 0xac00 && code <= 0xd7a3) return (code - 0xac00) % 28 !== 0;
+  if (/[0-9]/.test(ch)) return "013678".includes(ch);
+  return null; // 한글 · 숫자가 아니면 받침을 모른다 — 두 꼴을 함께 적는다
+};
+
+const particle = (name: string, withFinal: string, without: string): string => {
+  const f = FINAL_CONSONANT(name);
+  return f === null ? `${withFinal}(${without})` : f ? withFinal : without;
+};
+
+/** 관계 줄을 그대로 옮긴 불릿(`[[A]] —causes→ [[B]]`)을 문장으로 바꾼다 — 닫힌 동사와 system 동사만. 모르는 동사는 그대로 둔다. */
+const RELATION_SENTENCE: Record<SynthesisLang, Record<string, (a: string, b: string, an: string, bn: string) => string>> = {
+  ko: {
+    "is-a": (a, b, an) => `${a}${particle(an, "은", "는")} ${b}의 한 종류다.`,
+    "instance-of": (a, b, an) => `${a}${particle(an, "은", "는")} ${b}의 사례다.`,
+    "part-of": (a, b, an) => `${a}${particle(an, "은", "는")} ${b}의 일부다.`,
+    causes: (a, b, an, bn) => `${a}${particle(an, "은", "는")} ${b}${particle(bn, "을", "를")} 일으킨다.`,
+    supports: (a, b, an, bn) => `${a}${particle(an, "은", "는")} ${b}${particle(bn, "을", "를")} 뒷받침한다.`,
+    refutes: (a, b, an, bn) => `${a}${particle(an, "은", "는")} ${b}${particle(bn, "을", "를")} 반박한다.`,
+    precedes: (a, b, an) => `${a}${particle(an, "은", "는")} ${b}보다 먼저다.`,
+    "related-to": (a, b, an, bn) => `${a}${particle(an, "은", "는")} ${b}${particle(bn, "과", "와")} 관련이 있다.`,
+    "authored-by": (a, b, _an, bn) => `${a}의 작성자는 ${b}${particle(bn, "이다", "다")}.`,
+    "assigned-to": (a, b, _an, bn) => `${a}의 담당자는 ${b}${particle(bn, "이다", "다")}.`,
+  },
+  en: {
+    "is-a": (a, b) => `${a} is a kind of ${b}.`,
+    "instance-of": (a, b) => `${a} is an example of ${b}.`,
+    "part-of": (a, b) => `${a} is part of ${b}.`,
+    causes: (a, b) => `${a} causes ${b}.`,
+    supports: (a, b) => `${a} supports ${b}.`,
+    refutes: (a, b) => `${a} refutes ${b}.`,
+    precedes: (a, b) => `${a} comes before ${b}.`,
+    "related-to": (a, b) => `${a} is related to ${b}.`,
+    "authored-by": (a, b) => `${a} was written by ${b}.`,
+    "assigned-to": (a, b) => `${a} is assigned to ${b}.`,
+  },
+};
+
+const RELATION_LINE = /^(\[\[([^[\]]+)\]\])\s*[—–-]+\s*([a-z]+(?:-[a-z]+)*)\s*(?:→|->)\s*(\[\[([^[\]]+)\]\])\s*(?:\([^)]*\))?\s*[.。]?$/;
+
+/**
+ * 관계 줄을 그대로 옮긴 불릿을 그 언어의 문장으로 바꾼다 (ISSUE-2023) — 한 모델은 작은 한국어 그래프에서 입력 줄
+ * (`[[A]] —causes→ [[B]]`)을 불릿에 그대로 옮겼고, 한국어 노트에 영어 동사 id 가 남았다. 이름은 글자 그대로 둔다.
+ * 이 그래프에 있는 동사만 바꾼다 — 사용자의 글에 우연히 같은 꼴이 있어도 건드리지 않는다.
+ */
+export function plainRelationBullets(bullets: readonly string[], input: SynthesisInput, lang: SynthesisLang): string[] {
+  const verbs = new Set(input.edges.map((e) => e.v));
+  return bullets.map((b) => {
+    const m = RELATION_LINE.exec(b);
+    const [, a, an, v, c, cn] = m ?? [];
+    const sentence = v !== undefined && verbs.has(v) ? RELATION_SENTENCE[lang][v] : undefined;
+    return sentence === undefined || a === undefined || c === undefined ? b : sentence(a, c, an ?? "", cn ?? "");
+  });
 }
 
 /**
@@ -284,11 +464,22 @@ export function plainEnglishVerbs(text: string, input: SynthesisInput): string {
   return text.replace(/\[\[[^[\]]*\]\]|[\w-]+/g, (m) => (ids.has(m) ? m.replaceAll("-", " ") : m));
 }
 
-/** 합성 한 판 — 계약 검사(AC6)를 지나 엔진을 부르고 구조를 검증한다. 허브 면에서 돈다. */
+/**
+ * 합성 한 판 — 계약 검사(AC6)를 지나 엔진을 부르고 구조를 검증한다. 허브 면에서 돈다.
+ * 관계가 `SYNTHESIS_MAX_EDGES_PER_CALL` 을 넘으면 조각마다 쓰고, 제목과 요약만 한 번 더 물어 한 노트로 묶는다 (ISSUE-2023).
+ */
 export async function synthesizeNote(engine: Engine, input: SynthesisInput, lang: SynthesisLang): Promise<SynthesisNote> {
-  const call = buildSynthesisCall(input, lang);
-  assertEngineContract(call as unknown as Record<string, unknown>); // think off·스키마 강제 — 미명시·true 는 선다
-  const note = decideSynthesis(await engine.complete(call), input);
+  const docs: SynthesisDoc[] = [];
+  for (const part of splitSynthesisInput(input)) {
+    const call = buildSynthesisCall(part, lang);
+    assertEngineContract(call as unknown as Record<string, unknown>); // think off·스키마 강제 — 미명시·true 는 선다
+    docs.push(parseSynthesisDoc(await engine.complete(call)));
+  }
+  const joined = docs.length === 1 ? (docs[0] as SynthesisDoc) : await joinSynthesisDocs(engine, docs, lang);
+  const note = renderSynthesisDoc({
+    ...joined,
+    sections: joined.sections.map((s) => ({ ...s, bullets: plainRelationBullets(s.bullets, input, lang) })),
+  });
   return lang === "en" ? { title: plainEnglishVerbs(note.title, input), md: plainEnglishVerbs(note.md, input) } : note;
 }
 

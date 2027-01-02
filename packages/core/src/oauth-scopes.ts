@@ -15,6 +15,16 @@ export const GDRIVE_ALLOWED_SCOPES = ["https://www.googleapis.com/auth/drive.rea
  */
 export const GCAL_ALLOWED_SCOPES = ["https://www.googleapis.com/auth/calendar.events.readonly"] as const;
 /**
+ * 캘린더를 연결할 때 계정 이메일을 확인하는 권한 (ISSUE-2071) — 도메인 규칙의 재료다. 민감하지 않은 범위이고 금고 선언에는
+ * 싣지 않는다(일정 읽기만 선언이다).
+ */
+export const GOOGLE_EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email";
+/**
+ * Outlook 캘린더 수집(ISSUE-2071)의 허용 스코프 — 일정 읽기 하나 + 내 계정(도메인 규칙 · 참여 판정) + refresh 재료.
+ * 설명까지 읽어야 해서 `Calendars.ReadBasic` 이 아니다. 공유받은 캘린더(`Calendars.Read.Shared`) · 쓰기는 요청 밖이다.
+ */
+export const MSCAL_ALLOWED_SCOPES = ["offline_access", "Calendars.Read", "User.Read"] as const;
+/**
  * OneDrive·SharePoint 수집(ISSUE-1127)의 허용 스코프 — 읽기 둘 + refresh 재료. `Files.Read.All` 은 사용자가
  * 열 수 있는 파일(SharePoint 라이브러리 포함)의 읽기, `Sites.Read.All` 은 고를 사이트 목록의 읽기다.
  * 둘 다 위임 권한이라 **그 사용자가 이미 볼 수 있는 것**을 넘지 않는다. 쓰기 급(ReadWrite)은 요청 밖이다.
@@ -37,6 +47,8 @@ export const TRELLO_ALLOWED_SCOPES = ["read:board:trello", "offline_access"] as 
  * 전부 위임 권한이라 그 사용자가 볼 수 있는 채널을 넘지 않는다. `ChannelMessage.Read.All` 과 `ChannelMember.Read.All` 은 고객사 관리자 승인이 필요하다.
  */
 export const TEAMS_ALLOWED_SCOPES = ["offline_access", "ChannelMessage.Read.All", "ChannelMember.Read.All", "Team.ReadBasic.All", "Channel.ReadBasic.All", "User.Read"] as const;
+/** 회사 메일(ISSUE-2091) — 위임 권한이라 로그인한 사람의 메일만 읽는다. 보내기 · 고치기 권한은 요청하지 않는다. */
+export const MSMAIL_ALLOWED_SCOPES = ["offline_access", "Mail.Read", "User.Read"] as const;
 /** GitLab 수집(ISSUE-312)의 허용 스코프 — read_api 하나: 쓰기 급(api)은 요청 밖이라 즉시 거부다. */
 export const GITLAB_ALLOWED_SCOPES = ["read_api"] as const;
 

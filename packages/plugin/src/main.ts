@@ -40,6 +40,8 @@ import {
   type CanonicalDump,
   type CollectedChange,
   type FileIo,
+  loadConfluencePage,
+  saveConfluencePage,
   type IngestSource,
   type SourceReader,
   type GraphStore,
@@ -83,6 +85,7 @@ import { PLUGIN_VAULT_DIR, obsidianFileIo } from "./obsidian-io.js";
 import { BEAR_DEFAULT_ROOT, bearDbPath, isMacDesktop, nodeBearFs, readBearDbBytes } from "./bear-io.js";
 import { electronFolderPicker } from "./folder-picker.js";
 import { folderSourceReader, nodeFolderFs } from "./source-io.js";
+import { PERSONAL_MOVES, pendingMoves, settleMoves } from "./note-moves.js";
 import { loadRegistryFile } from "./registry-io.js";
 import { PLUGIN_STRINGS, detectLocale, fmt } from "./strings.js";
 import {
@@ -564,7 +567,10 @@ export default class OntoFlowPlugin extends Plugin {
         this.settings.sources.map((s) => s.id),
         retracted,
       );
-      this.workspaceBase = await projectWorkspace(this.hub(), this.store, registry, this.workspaceBase, owns);
+      const place = this.settings.workspaceId;
+      const moved = await pendingMoves(this.io, PLUGIN_VAULT_DIR, place); // 덤프보다 먼저 읽는다 (ISSUE-1683)
+      this.workspaceBase = await projectWorkspace(this.hub(), this.store, registry, this.workspaceBase, owns, moved);
+      await settleMoves(this.io, PLUGIN_VAULT_DIR, place, moved);
       for (const note of retracted) this.workspaceRetracted.delete(note); // 지운 몫이 멤버 스키마에 섰다
     } catch (e) {
       this.workspaceBase = null; // 반쪽 상태 0 — 다음 투영이 멤버 스키마를 새로 적재한다
@@ -773,7 +779,11 @@ export default class OntoFlowPlugin extends Plugin {
         if (sourceId === "onenote" || sourceId === "evernote" || sourceId === "confluence") {
           const kind = sourceId;
           try {
-            await this.hub().synthesizeTo(kind, title, md);
+            const page = await this.hub().synthesizeTo(kind, title, md, kind === "confluence" ? loadConfluencePage(this.store) : null);
+            if (page !== null) {
+              saveConfluencePage(this.store, page);
+              await this.persistCanonical();
+            }
             if (verbose) new Notice(fmt(P.synthDelivered, { dest: kind }));
           } catch (deliverErr) {
             if (verbose) new Notice(fmt(P.synthDeliverSkipped, { dest: kind, msg: why(deliverErr) }));
@@ -885,7 +895,10 @@ export default class OntoFlowPlugin extends Plugin {
     }
     if (changes.length === 0 && vacated.length === 0 && !promoted) return settleUntouched();
     if (changes.length > 0 || vacated.length > 0) {
-      const local = await applyLocal(this.io, PLUGIN_VAULT_DIR, this.store, registry, changes, vacated);
+      const local = await applyLocal(this.io, PLUGIN_VAULT_DIR, this.store, registry, changes, vacated, [
+        ...(this.settings.canonical === "pg" ? [PERSONAL_MOVES] : []),
+        ...(this.settings.workspaceId === null ? [] : [this.settings.workspaceId]),
+      ]);
       // 409 회복의 재처리(persist: false)는 같은 표시를 다시 거두는 것이라 알림을 되풀이하지 않는다.
       if (local.unshared.length > 0 && opts.persist !== false) {
         new Notice(fmt(P.sharesDropped, { n: local.unshared.length }), 10000);

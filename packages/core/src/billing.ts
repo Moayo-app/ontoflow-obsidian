@@ -7,7 +7,7 @@
 // 폐쇄가 서버 모듈을 끌고 온다.
 import type { ProblemKey } from "./problem-code.js";
 import type { Destination } from "./destination.js";
-import type { HubApiKey, McpKey, SlackLink } from "./api-keys.js";
+import type { HubApiKey, McpKey, AiLogin, SlackLink } from "./api-keys.js";
 import type { Passkey } from "./passkey.js";
 import {
   CREDIT_PACK,
@@ -114,6 +114,10 @@ export interface Account {
   apiKeys?: readonly HubApiKey[];
   /** AI 연결 키 (ISSUE-1311) — 원격 MCP 만 연다. `apiKeys` 와 섞지 않는다(`mcp-keys.ts`). */
   mcpKeys?: readonly McpKey[];
+  /** AI 의 로그인 연결 (ISSUE-2079) — 묶인 워크스페이스의 원격 MCP 만 연다(`org-ai.ts`). */
+  aiLogins?: readonly AiLogin[];
+  /** 내 AI 의 원문 찾기를 켠 때 (ISSUE-2006) — 판정은 note-text-consent.ts. */
+  noteText?: { version: string; allowedAt: string };
   /** 웹훅 (ISSUE-2026) — 계정당 하나. 주소는 금고(`webhook`)에 산다. */
   webhook?: AccountWebhook;
   /** 올리기 키 (ISSUE-2016) — 노트 올리기만 연다. `apiKeys` 와 섞지 않는다(`api-keys.ts`). */
@@ -199,6 +203,8 @@ export interface Account {
    * 않는다: 보관의 근거가 이 기록이다.
    */
   clickupKeepConsentAt?: string;
+  /** 회사 메일 연결의 멤버 확인 (ISSUE-2091) — 메일함 전체를 읽는 것, 민감한 글을 가려내려고 잠시 읽는 것, 함께 보이는 범위. 판이 바뀌면 다시 받는다. */
+  mailConsent?: { version: string; acceptedAt: string };
   /** 개인 연결을 닫은 뒤 워크스페이스 대상으로 연결한 업무 도구 (ISSUE-1459) — 개인 데이터베이스로는 가져오지 않는다. */
   workspaceOnlySources?: readonly string[];
   /**
@@ -218,6 +224,8 @@ export interface Account {
    *    산다(#750 「건수만」). 계정에 남는 것은 「물었나」 한 비트뿐이다.
    */
   heardFromPending?: true;
+  /** 콘솔의 회사 워크스페이스 참여 안내에서 「나중에」를 누른 워크스페이스 (ISSUE-2071) — 그 워크스페이스의 안내만 접는다. */
+  joinNoticeLater?: string;
   /**
    * 「새로운 소식」을 마지막으로 확인한 판과 시각 (ISSUE-960) — 콘솔 모달의 「확인」이 적는다.
    * 사람 단위 한 칸이다(워크스페이스 문맥과 무관). **가입 순간**에는 그때의 제품 버전으로
@@ -372,11 +380,12 @@ export function grantSensitiveConsent(account: Account, grantedAt: string): Acco
  * 수집 시작은 확대 문안(v2) 재동의가 선행 조건이다. 동의 범위 밖 처리 0.
  */
 /**
- * C2 자구 (ISSUE-242 AC6 — #221 답변) — 무료 워크스페이스 거래 관계의 §50② 예외 적용 근거:
- * 문서(처리방침·약관)와 화면이 같은 한 문장을 쓴다. 광고성 정보의 축은 별개(opt-in)다.
+ * C2 자구 (ISSUE-242 AC6 — #221 답변 · 조문 정정 ISSUE-974) — 무료 워크스페이스 거래 관계의 근거:
+ * 정보통신망법 제50조 ① 단서 제1호 + 시행령 제61조 ①(거래가 종료된 날부터 6개월 — 법제처 원문 대조 2027-01-02). ②는 수신거부 뒤 전송 금지다.
+ * 워크스페이스 이용약관 제6조 ④와 같은 문장을 쓴다(`b2b.spec.ts` 가 대조). 광고성 정보의 축은 별개(opt-in)다.
  */
 export const MARKETING_TRANSACTIONAL_BASIS =
-  "무료 워크스페이스를 포함한 서비스 이용은 거래 관계이며, 거래 고지(사용량 임계·결제·보안 알림)는 정보통신망법 제50조 제2항(거래 종료 후 6개월 이내)의 예외에 따라 수신동의 없이 발송될 수 있습니다. 광고성 정보는 별도 수신동의 없이는 보내지 않습니다.";
+  "무료 워크스페이스를 포함한 서비스 이용은 거래 관계이며, 거래 고지(사용량 임계·결제·보안 알림)는 정보통신망법 제50조 제1항 제1호(거래가 끝난 날부터 6개월 이내)에 따라 수신동의 없이 발송될 수 있습니다. 광고성 정보는 별도 수신동의 없이는 보내지 않습니다.";
 
 /** 마케팅 수신동의 — opt-in 의 유일한 길: 방법 기록 없는 동의는 서지 않는다 (C3 증빙). */
 export function grantMarketingConsent(account: Account, method: string, now: string): Account {

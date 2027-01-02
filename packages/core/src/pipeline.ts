@@ -24,7 +24,7 @@ import {
 import { judgePromotions, promotionTargets, type PromotionCandidate, type PromotionTarget } from "./promote.js";
 import type { Observation, Registry } from "./registry.js";
 import type { EdgeRetract, EdgeWrite, NormalizationDictionary } from "./store.js";
-import { workEngineModelFor } from "./work-engine.js";
+import { isWorkSourceNote } from "./work-sources.js";
 
 // 정규화가 응답에 더하는 것 — 둘 다 정본 면의 입력 재료다.
 export interface NormalizedExtras {
@@ -53,6 +53,8 @@ export interface ProcessOptions {
   deferPromotion?: boolean;
   /** 정규화 단이 미리 묻는 이름 수 (ISSUE-1822) — 기본 1(하나씩). 품질 기록은 넘기지 않는다. */
   nameLookahead?: number;
+  /** 노트마다의 앞선 메일 (ISSUE-2097) — 허브의 가져오기만 싣는다. */
+  threads?: ReadonlyMap<string, string>;
 }
 
 async function promotionOf(
@@ -115,13 +117,12 @@ function dedupeBy<T>(items: readonly T[], key: (item: T) => string): T[] {
 /**
  * 업무 글에만 나온 이름 (ISSUE-1952) — 새 이름이면 엔진에 묻지 않고 따로 둔다. 업무 글 85장으로 재니(#1947) 엔진이 합친
  * 쌍의 약 절반이 서로 다른 것이었고, 합친 뒤 정답과 맞는 관계가 는 회가 없었다. 개인 노트에도 나온 이름은 전처럼 묻는다.
- * 업무 글만 가져올 때 r2 로 되돌리는 약 6분도 없어진다 — 이 판정이 늘 r2 를 부르기 때문이다(#1940).
- */
+ * */
 function namesOnlyInWorkNotes(items: readonly { s: string; o: string; note: string | null }[]): Set<string> {
   const work = new Set<string>();
   const others = new Set<string>();
   for (const { s, o, note } of items) {
-    const into = note !== null && workEngineModelFor(note) !== null ? work : others;
+    const into = note !== null && isWorkSourceNote(note) ? work : others;
     into.add(s.trim()).add(o.trim());
   }
   for (const name of others) work.delete(name);
@@ -183,7 +184,7 @@ export async function processIncremental(
   concurrency?: number,
   options?: ProcessOptions,
 ): Promise<PipelineIncrementalResponse> {
-  const extracted = await extractIncremental(engine, request, onNote, concurrency);
+  const extracted = await extractIncremental(engine, request, onNote, concurrency, options?.threads);
   const dictionary = withNames(
     request.dictionary ?? emptyDictionary(),
     (request.context ?? []).flatMap((e) => [e.s, e.o]),
@@ -244,7 +245,7 @@ export async function processReindex(
   concurrency?: number,
   options?: ProcessOptions,
 ): Promise<PipelineReindexResponse> {
-  const extracted = await extractReindex(engine, request, onNote, concurrency);
+  const extracted = await extractReindex(engine, request, onNote, concurrency, undefined, options?.threads);
   const normalized = await normalizeReindexEdges(engine, extracted.edges, request.dictionary, onName, options?.nameLookahead);
   const promoted = await promotionOf(engine, request.registry, normalized.edges, extracted.proposals, normalized.resolutions, concurrency, options);
   return {
